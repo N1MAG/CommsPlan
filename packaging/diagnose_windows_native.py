@@ -51,6 +51,48 @@ def _ci_paths(app, workspace):
     return app, workspace, runner
 
 
+def _installed_target(built_app, runner):
+    """Bind a canonical overflow log to its exact disposable runtime/profile."""
+    candidates = [(runner / "FreqInOutInstalled/CommsPlan.exe", runner / "fio-installed-smoke"),
+                  (built_app, runner / "fio-unpacked-smoke")]
+    for baseline in ("2.0.4", "2.0.11"):
+        base = runner / "commsplan-native-upgrade" / baseline
+        for name in ("synthetic-station", "lock-old-first", "lock-new-first", "corrupt", "partial", "restored-station"):
+            candidates.append((base / "Installed/CommsPlan.exe", base / name))
+    failures = []
+    for app, profile in candidates:
+        trace = profile / "packaged-smoke-faults.log"
+        _reject_reparse_ancestors(trace)
+        if trace.is_file() and "Windows fatal exception: stack overflow" in trace.read_text(errors="replace"):
+            failures.append((trace.stat().st_mtime_ns, app, profile))
+    if not failures:
+        raise RuntimeError("No canonical overflow evidence identifies a replay target")
+    _, app, profile = max(failures, key=lambda item: item[0])
+    _reject_reparse_ancestors(app)
+    _reject_reparse_ancestors(profile)
+    if not app.is_file() or not (profile / "config").is_dir():
+        raise RuntimeError("The runtime/profile that produced the overflow is no longer available")
+    if hashlib.sha256(app.read_bytes()).hexdigest() != hashlib.sha256(built_app.read_bytes()).hexdigest():
+        raise RuntimeError("Installed diagnostic target does not match the just-built executable")
+    return app.resolve(strict=True), profile.resolve(strict=True)
+
+
+def _payload_comparison(built_app, installed_app):
+    def inventory(root):
+        result = {}
+        for node in root.rglob("*"):
+            _reject_reparse_ancestors(node)
+            if node.is_file():
+                result[node.relative_to(root).as_posix()] = hashlib.sha256(node.read_bytes()).hexdigest()
+        return result
+    built = inventory(built_app.parent)
+    installed = built if installed_app == built_app else inventory(installed_app.parent)
+    return {"built_files": len(built), "installed_files": len(installed),
+            "missing": sorted(set(built) - set(installed)),
+            "different": sorted(name for name in built.keys() & installed.keys() if built[name] != installed[name]),
+            "extra": sorted(set(installed) - set(built))}
+
+
 def _copy_fixture(source, destination):
     destination = Path(destination)
     if source is None:
@@ -150,7 +192,7 @@ def _attempt(debugger, app, source, work, number, *, debugger_sha256):
     symbols.mkdir()
     native_log = root / "native-stack.log"
     normal_launch = number == 2
-    argv = [str(debugger), "-G", "-y", str(symbols), "-logo", str(native_log),
+    argv = [str(debugger), "-hd", "-G", "-y", str(symbols), "-logo", str(native_log),
             "-cf", str(commands), str(app), *([] if normal_launch else ["--smoke-test"]), "--no-startup-launch"]
     owned = set()
     reason = "deadline"
@@ -215,13 +257,24 @@ def main():
             or hashlib.sha256(debugger.read_bytes()).hexdigest() != args.debugger_sha256):
         raise RuntimeError("Debugger must match the workflow-verified Microsoft signature receipt")
     work.mkdir(parents=True, exist_ok=False)
-    source = next((path for path in (
-        runner / "commsplan-native-upgrade/2.0.4/pre-upgrade-profile",
-        runner / "commsplan-native-upgrade/2.0.11/pre-upgrade-profile",
-        runner / "fio-installed-smoke", runner / "fio-unpacked-smoke") if (path / "config").is_dir()), None)
-    if source is not None and not source.resolve().is_relative_to(runner):
-        raise RuntimeError("Fixture must remain under RUNNER_TEMP")
+    built_app = app
+    try:
+        app, source = _installed_target(built_app, runner)
+        payload = _payload_comparison(built_app, app)
+        if not source.resolve().is_relative_to(runner):
+            raise RuntimeError("Fixture must remain under RUNNER_TEMP")
+    except (OSError, RuntimeError) as error:
+        result = {"kind": "diagnostic-only-not-qualification", "state": "unavailable",
+                  "built_app": str(built_app), "error": str(error), "attempts": []}
+        (work / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        print(json.dumps(result, indent=2))
+        return
     result = {"kind": "diagnostic-only-not-qualification", "app": str(app),
+              "built_app": str(built_app), "payload_comparison": payload,
+              "overflow_evidence": {"path": str(source / "packaged-smoke-faults.log"),
+                                    "sha256": hashlib.sha256((source / "packaged-smoke-faults.log").read_bytes()).hexdigest(),
+                                    "mtime_ns": (source / "packaged-smoke-faults.log").stat().st_mtime_ns},
+              "fixture_kind": "cold-post-failure-config-and-messages-copy",
               "app_sha256": hashlib.sha256(app.read_bytes()).hexdigest(),
               "debugger_sha256": hashlib.sha256(debugger.read_bytes()).hexdigest(), "attempts": []}
     for number in (1, 2):
