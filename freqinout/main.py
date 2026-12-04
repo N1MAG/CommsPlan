@@ -224,6 +224,51 @@ def _run_existing_station_upgrade_gate(*, before_dialog=None) -> bool:
     return upgraded
 
 
+def _enable_ci_smoke_fault_trace(*, smoke_test: bool) -> bool:
+    """Retain Python thread frames on fatal faults in an opted-in CI smoke profile."""
+    if (not smoke_test or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("COMMSPLAN_CI_FAULT_TRACE") != "1"
+            or not os.environ.get("FREQINOUT_CONFIG_DIR", "").strip()):
+        return False
+    import atexit
+    import faulthandler
+    stream = None
+    handler_attempted = False
+    try:
+        root = get_config_dir()
+        root.mkdir(parents=True, exist_ok=True)
+        stream = (root / "packaged-smoke-faults.log").open("a", encoding="utf-8")
+        stream.write(f"CI smoke native fault trace enabled; pid={os.getpid()}\n")
+        stream.flush()
+        handler_attempted = True
+        faulthandler.enable(file=stream, all_threads=True)
+    except (OSError, RuntimeError, ValueError):
+        # CPython may install the descriptor before enable() raises. Revoke it
+        # before closing; an earlier I/O failure must not disable another trace.
+        if handler_attempted:
+            try:
+                faulthandler.disable()
+            except (OSError, RuntimeError):
+                pass
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+        log.exception("CI smoke native fault trace could not be enabled")
+        return False
+
+    # faulthandler retains a descriptor, not the Python stream. Keep it open
+    # through Qt/Python shutdown, including smoke-mode SystemExit paths.
+    def close_trace():
+        try:
+            faulthandler.disable()
+        finally:
+            stream.close()
+    atexit.register(close_trace)
+    return True
+
+
 def _mark_packaged_smoke_test_ready(app: QApplication, window=None) -> None:
     """Publish packaging readiness after the usable shell has initialized."""
 
@@ -295,6 +340,7 @@ def main():
         updater.run_interactive_update()
         return
 
+    _enable_ci_smoke_fault_trace(smoke_test=args.smoke_test)
     _set_windows_app_user_model_id()
     log.info("Qt Quick graphics backend: %s", _qt_quick_backend or "platform default")
     stage_started = time.perf_counter()

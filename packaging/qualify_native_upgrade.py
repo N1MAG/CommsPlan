@@ -166,6 +166,8 @@ def launch(executable, profile, work, label, *, expected=0):
     marker = profile/"packaged-smoke-test.ok"
     marker.unlink(missing_ok=True)
     env = dict(os.environ,FREQINOUT_CONFIG_DIR=str(profile),FREQINOUT_ALLOW_EXTERNAL_RUNTIME_ENV="1",QT_QPA_PLATFORM="offscreen",FREQINOUT_HARD_EXIT="0")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        env["COMMSPLAN_CI_FAULT_TRACE"] = "1"
     output = work/(label+".log")
     with output.open("wb") as handle:
         proc = subprocess.Popen([str(executable),"--smoke-test"],env=env,stdout=handle,stderr=subprocess.STDOUT)
