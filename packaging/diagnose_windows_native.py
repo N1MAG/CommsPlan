@@ -55,10 +55,11 @@ def _installed_target(built_app, runner):
     """Bind a canonical overflow log to its exact disposable runtime/profile."""
     candidates = [(runner / "FreqInOutInstalled/CommsPlan.exe", runner / "fio-installed-smoke"),
                   (built_app, runner / "fio-unpacked-smoke")]
-    for baseline in ("2.0.4", "2.0.11"):
-        base = runner / "commsplan-native-upgrade" / baseline
-        for name in ("synthetic-station", "lock-old-first", "lock-new-first", "corrupt", "partial", "restored-station"):
-            candidates.append((base / "Installed/CommsPlan.exe", base / name))
+    for workspace in ("commsplan-native-upgrade", "commsplan-native-desktop-upgrade"):
+        for baseline in ("2.0.4", "2.0.11"):
+            base = runner / workspace / baseline
+            for name in ("synthetic-station", "lock-old-first", "lock-new-first", "corrupt", "partial", "restored-station"):
+                candidates.append((base / "Installed/CommsPlan.exe", base / name))
     failures = []
     for app, profile in candidates:
         trace = profile / "packaged-smoke-faults.log"

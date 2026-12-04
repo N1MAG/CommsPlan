@@ -179,10 +179,43 @@ def _record_launch_failure(proc, executable, profile, work, label, *, reason, st
     return path
 
 
-def launch(executable, profile, work, label, *, expected=0):
+def _qualification_qpa_platform():
+    if (sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("COMMSPLAN_CI_NATIVE_WINDOWS_QPA") == "1"):
+        return "windows"
+    return "offscreen"
+
+
+def _verify_candidate_qt_runtime(proc, executable, profile, work, label):
+    if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    receipt = profile / "packaged-qt-runtime.json"
+    try:
+        value = json.loads(receipt.read_text(encoding="utf-8"))
+        if (not isinstance(value, dict) or type(value.get("pid")) is not int
+                or any(not isinstance(value.get(key), str) or not value[key].strip()
+                       for key in ("platform", "qt", "pyside", "qt_core"))):
+            raise ValueError("Qt runtime receipt has an invalid schema")
+        if value["pid"] != proc.pid or value["platform"] != _qualification_qpa_platform():
+            raise ValueError("Qt runtime receipt does not match this process/backend")
+        if not Path(value["qt_core"]).resolve().is_relative_to(Path(executable).parent.resolve()):
+            raise ValueError("Qt binding loaded outside the installed candidate")
+        constraints = (ROOT / "packaging/constraints/windows-x86_64.txt").read_text(encoding="utf-8")
+        binding = re.search(r"(?m)^PySide6==([0-9.]+)$", constraints)
+        if (binding is None or value["pyside"] != binding.group(1)
+                or value["qt"] != ".".join(binding.group(1).split(".")[:3])):
+            raise ValueError("Loaded Qt/bindings do not match the Windows runtime pin")
+    except (OSError, ValueError) as error:
+        raise RuntimeError("Candidate Qt runtime could not be verified: " + str(error)) from error
+    (work / (label + "-qt-runtime.json")).write_text(json.dumps(value, indent=2), encoding="utf-8")
+
+
+def launch(executable, profile, work, label, *, expected=0, candidate=False):
     marker = profile/"packaged-smoke-test.ok"
     marker.unlink(missing_ok=True)
-    env = dict(os.environ,FREQINOUT_CONFIG_DIR=str(profile),FREQINOUT_ALLOW_EXTERNAL_RUNTIME_ENV="1",QT_QPA_PLATFORM="offscreen",FREQINOUT_HARD_EXIT="0")
+    runtime_receipt = profile / "packaged-qt-runtime.json"
+    runtime_receipt.unlink(missing_ok=True)
+    env = dict(os.environ,FREQINOUT_CONFIG_DIR=str(profile),FREQINOUT_ALLOW_EXTERNAL_RUNTIME_ENV="1",QT_QPA_PLATFORM=_qualification_qpa_platform(),FREQINOUT_HARD_EXIT="0")
     if os.environ.get("GITHUB_ACTIONS") == "true":
         env["COMMSPLAN_CI_FAULT_TRACE"] = "1"
     output = work/(label+".log")
@@ -213,6 +246,11 @@ def launch(executable, profile, work, label, *, expected=0):
                 except subprocess.TimeoutExpired:
                     fail("shutdown-failure", "application did not shut down after readiness")
                 if code != 0: fail("shutdown-failure", "application failed shutdown after readiness")
+            if candidate:
+                try:
+                    _verify_candidate_qt_runtime(proc, executable, profile, work, label)
+                except RuntimeError as error:
+                    fail("qt-runtime-unverified", str(error))
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -267,13 +305,14 @@ def stop_test_process(proc, profile):
         lock.unlink()
 
 
-def active_application(executable, profile, work, label):
+def active_application(executable, profile, work, label, *, candidate=False):
     started = time.monotonic()
+    (profile / "packaged-qt-runtime.json").unlink(missing_ok=True)
     offsets = {
         path: path.stat().st_size if path.exists() else 0
         for path in (profile/"commsplan.log", profile/"freqinout.log")
     }
-    env = dict(os.environ,FREQINOUT_CONFIG_DIR=str(profile),FREQINOUT_ALLOW_EXTERNAL_RUNTIME_ENV="1",QT_QPA_PLATFORM="offscreen",FREQINOUT_HARD_EXIT="0",FREQINOUT_PERF_METRICS="1")
+    env = dict(os.environ,FREQINOUT_CONFIG_DIR=str(profile),FREQINOUT_ALLOW_EXTERNAL_RUNTIME_ENV="1",QT_QPA_PLATFORM=_qualification_qpa_platform(),FREQINOUT_HARD_EXIT="0",FREQINOUT_PERF_METRICS="1")
     if os.environ.get("GITHUB_ACTIONS") == "true":
         env["COMMSPLAN_CI_FAULT_TRACE"] = "1"
         env["COMMSPLAN_CI_ACTIVE_FAULT_TRACE"] = "1"
@@ -290,6 +329,8 @@ def active_application(executable, profile, work, label):
             if any(path.exists() and b" started." in path.read_bytes()[offset:] for path, offset in offsets.items()):
                 if int((profile/"freqinout.lock").read_text().splitlines()[0]) != proc.pid:
                     raise RuntimeError("Active test application did not own its profile lock")
+                if candidate:
+                    _verify_candidate_qt_runtime(proc, executable, profile, work, label)
                 return proc, env
             time.sleep(.1)
         raise RuntimeError("Active application readiness failed: "+label)
@@ -304,11 +345,11 @@ def active_application(executable, profile, work, label):
         raise
 
 
-def check_running_refusal(executable, package, profile, work, baseline, *, uninstall=False):
+def check_running_refusal(executable, package, profile, work, baseline, *, uninstall=False, candidate=False):
     if sys.platform == "darwin": return  # Manual DMG procedure is separately governed.
     started = time.monotonic()
     label = "active-"+("uninstall" if uninstall else executable.name)
-    proc, _ = active_application(executable,profile,work,label)
+    proc, _ = active_application(executable,profile,work,label,candidate=candidate)
     try:
         installed_root = executable.parent if sys.platform == "win32" else Path("/opt/freqinout/FreqInOut")
         installed = hashes(installed_root)
@@ -332,11 +373,11 @@ def check_running_refusal(executable, package, profile, work, baseline, *, unins
     finally: stop_test_process(proc,profile)
 
 
-def check_shared_lock(first, second, pristine, work, label):
+def check_shared_lock(first, second, pristine, work, label, *, first_is_candidate=False, second_is_candidate=False):
     profile = work/label
     shutil.copytree(pristine,profile,ignore=shutil.ignore_patterns("backups","freqinout.lock","packaged-smoke-test.ok",".commsplan-packaged-startup.json"))
     before = snapshot(profile)
-    owner, env = active_application(first,profile,work,label+"-owner")
+    owner, env = active_application(first,profile,work,label+"-owner",candidate=first_is_candidate)
     contender = None
     try:
         perf = profile/"perf_metrics.log"
@@ -352,6 +393,8 @@ def check_shared_lock(first, second, pristine, work, label):
         if int((profile/"freqinout.lock").read_text().splitlines()[0]) != owner.pid or (profile/"packaged-smoke-test.ok").exists():
             raise RuntimeError("Concurrent old/new applications gained profile control")
         if snapshot(profile,before) != before: raise RuntimeError("Concurrent launch changed protected station rows")
+        if second_is_candidate:
+            _verify_candidate_qt_runtime(contender, second, profile, work, label+"-contender")
     finally:
         if contender is not None: stop_test_process(contender,profile)
         stop_test_process(owner,profile)
@@ -451,16 +494,16 @@ def qualify(package, workspace, *, allow_local_macos=False, baseline="2.0.4"):
     candidate = install_package(package,work)
     candidate_identity = (_record_windows_runtime_identity(candidate, work, "candidate-initial")
                           if sys.platform == "win32" else None)
-    launch(candidate,profile,work,"candidate-upgrade")
+    launch(candidate,profile,work,"candidate-upgrade",candidate=True)
     receipt = json.loads((profile/".commsplan-packaged-startup.json").read_text())
     backup = Path(receipt["backup"])
     if receipt["state"] != "verified-backup" or receipt["version"] != validated_version(ROOT) or hashes(backup/"config") != before:
         raise RuntimeError("Packaged backup did not capture exact pre-schema config bytes")
     if snapshot(profile,before_rows) != before_rows: raise RuntimeError("Upgrade changed protected station rows")
-    check_shared_lock(old_copy,candidate,pristine,work,"lock-old-first")
-    check_shared_lock(candidate,old_copy,pristine,work,"lock-new-first")
-    check_running_refusal(candidate,package,profile,work,before_rows)
-    launch(candidate,profile,work,"candidate-repeat")
+    check_shared_lock(old_copy,candidate,pristine,work,"lock-old-first",second_is_candidate=True)
+    check_shared_lock(candidate,old_copy,pristine,work,"lock-new-first",first_is_candidate=True)
+    check_running_refusal(candidate,package,profile,work,before_rows,candidate=True)
+    launch(candidate,profile,work,"candidate-repeat",candidate=True)
     if json.loads((profile/".commsplan-packaged-startup.json").read_text()) != receipt:
         raise RuntimeError("Repeat startup did not reuse the verified backup")
     if (profile/"messages/retained-message.txt").read_bytes() != message: raise RuntimeError("Upgrade changed retained message")
@@ -470,7 +513,7 @@ def qualify(package, workspace, *, allow_local_macos=False, baseline="2.0.4"):
         if scenario == "corrupt": (damaged/"config/freqinout.db").write_bytes(b"invalid database")
         else: (damaged/"config/freqinout_nets.db").unlink()
         unchanged = hashes(damaged/"config")
-        launch(candidate,damaged,work,scenario+"-refusal",expected=2)
+        launch(candidate,damaged,work,scenario+"-refusal",expected=2,candidate=True)
         if hashes(damaged/"config") != unchanged: raise RuntimeError("Refused profile was changed")
     restored = work/"restored-station"
     shutil.copytree(profile,restored,ignore=shutil.ignore_patterns("config","backups","freqinout.lock","packaged-smoke-test.ok",".commsplan-packaged-startup.json"))
@@ -493,8 +536,8 @@ def qualify(package, workspace, *, allow_local_macos=False, baseline="2.0.4"):
         reinstalled_identity = _record_windows_runtime_identity(candidate, work, "candidate-reinstalled")
         if reinstalled_identity != candidate_identity:
             raise RuntimeError("Windows reinstall changed candidate runtime payload; inspect runtime-identity and install logs")
-    launch(candidate,profile,work,"candidate-after-rollback")
-    check_running_refusal(candidate,package,profile,work,before_rows,uninstall=True)
+    launch(candidate,profile,work,"candidate-after-rollback",candidate=True)
+    check_running_refusal(candidate,package,profile,work,before_rows,uninstall=True,candidate=True)
     if sys.platform == "win32":
         checked([candidate.parent/"unins000.exe","/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART"])
     elif sys.platform.startswith("linux"):
@@ -503,7 +546,7 @@ def qualify(package, workspace, *, allow_local_macos=False, baseline="2.0.4"):
         shutil.rmtree(work/"Applications/CommsPlan.app")
     if (profile/"messages/retained-message.txt").read_bytes() != message: raise RuntimeError("Uninstall changed profile message")
     if snapshot(profile,before_rows) != before_rows: raise RuntimeError("Uninstall changed station databases")
-    result = {"status":"passed","baseline_version":baseline,"historical_commit":selected["commit"],"historical_asset_id":asset_id,"historical_sha256":expected,"candidate_sha256":digest(package),"platform":key,"protected_rows":{k:len(v[1]) for k,v in before_rows.items()},"backup":str(backup),"scope":"disposable synthetic native install, populated upgrade/reopen, corrupt/partial refusal, backup restore/old executable rollback, uninstall preservation; no hardware or live credentials"}
+    result = {"status":"passed","qt_platform_request":_qualification_qpa_platform(),"baseline_version":baseline,"historical_commit":selected["commit"],"historical_asset_id":asset_id,"historical_sha256":expected,"candidate_sha256":digest(package),"platform":key,"protected_rows":{k:len(v[1]) for k,v in before_rows.items()},"backup":str(backup),"scope":"disposable synthetic native install, populated upgrade/reopen, corrupt/partial refusal, backup restore/old executable rollback, uninstall preservation; no hardware or live credentials"}
     shutil.copy2(backup/"manifest.json",work/"backup-manifest.json")
     (work/"protected-snapshot.json").write_text(json.dumps(before_rows,indent=2)+"\n")
     (work/"result.json").write_text(json.dumps(result,indent=2)+"\n")

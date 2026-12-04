@@ -218,16 +218,38 @@ jobs:
           --package "CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup-unsigned.exe"
           --workspace "${{ runner.temp }}/commsplan-native-upgrade"
 
+      - name: Qualify native Windows desktop upgrades and rollback
+        id: windows_native_qualification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMSPLAN_CI_NATIVE_WINDOWS_QPA: "1"
+        run: >-
+          python packaging/qualify_native_upgrade.py
+          --package "CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup-unsigned.exe"
+          --workspace "${{ runner.temp }}/commsplan-native-desktop-upgrade"
+
+      - name: Retain native Windows desktop qualification evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CommsPlan-${{ needs.verify.outputs.version }}-windows-native-desktop-upgrade-evidence
+          path: |
+            ${{ runner.temp }}/commsplan-native-desktop-upgrade/**/*.json
+            ${{ runner.temp }}/commsplan-native-desktop-upgrade/**/*.log
+          if-no-files-found: warn
+          retention-days: 3
+
       - name: Capture isolated native Windows stack on overflow
         if: >-
           failure() && needs.verify.outputs.production == 'false' &&
           (steps.windows_unpacked_smoke.outcome == 'failure' ||
            steps.windows_installed_smoke.outcome == 'failure' ||
-           steps.windows_upgrade_qualification.outcome == 'failure')
+           steps.windows_upgrade_qualification.outcome == 'failure' ||
+           steps.windows_native_qualification.outcome == 'failure')
         shell: pwsh
         run: |
           $app = Join-Path (Get-Location) 'dist/CommsPlan/CommsPlan.exe'
-          $roots = @('fio-unpacked-smoke','fio-installed-smoke','commsplan-native-upgrade') |
+          $roots = @('fio-unpacked-smoke','fio-installed-smoke','commsplan-native-upgrade','commsplan-native-desktop-upgrade') |
             ForEach-Object { Join-Path $env:RUNNER_TEMP $_ }
           $overflow = @($roots | Where-Object { Test-Path $_ } | ForEach-Object {
             Get-ChildItem $_ -Filter 'packaged-smoke-faults.log' -Recurse -ErrorAction SilentlyContinue |
@@ -492,6 +514,27 @@ jobs:
           python packaging/qualify_native_upgrade.py
           --package "CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup.exe"
           --workspace "${{ runner.temp }}/commsplan-native-upgrade"
+
+      - name: Qualify native Windows desktop upgrades and rollback
+        id: windows_native_qualification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMSPLAN_CI_NATIVE_WINDOWS_QPA: "1"
+        run: >-
+          python packaging/qualify_native_upgrade.py
+          --package "CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup.exe"
+          --workspace "${{ runner.temp }}/commsplan-native-desktop-upgrade"
+
+      - name: Retain native Windows desktop qualification evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CommsPlan-${{ needs.verify.outputs.version }}-windows-native-desktop-upgrade-evidence
+          path: |
+            ${{ runner.temp }}/commsplan-native-desktop-upgrade/**/*.json
+            ${{ runner.temp }}/commsplan-native-desktop-upgrade/**/*.log
+          if-no-files-found: warn
+          retention-days: 3
 
       - name: Retain native upgrade qualification evidence
         if: always()

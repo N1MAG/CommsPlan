@@ -269,6 +269,25 @@ def _enable_ci_smoke_fault_trace(*, smoke_test: bool, active_qualification: bool
     return True
 
 
+def _record_ci_qt_runtime(app, *, enabled: bool) -> bool:
+    """Record actual backend identity only for an explicitly traced CI profile."""
+    if (not enabled or sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("COMMSPLAN_CI_FAULT_TRACE") != "1"
+            or not os.environ.get("FREQINOUT_CONFIG_DIR", "").strip()):
+        return False
+    try:
+        import json
+        import PySide6
+        from PySide6 import QtCore
+        value = {"pid": os.getpid(), "platform": app.platformName(), "qt": QtCore.qVersion(),
+                 "pyside": PySide6.__version__, "qt_core": str(QtCore.__file__)}
+        (get_config_dir() / "packaged-qt-runtime.json").write_text(json.dumps(value, indent=2), encoding="utf-8")
+        return True
+    except (OSError, RuntimeError, ValueError):
+        log.exception("CI Qt runtime identity could not be recorded")
+        return False
+
+
 def _mark_packaged_smoke_test_ready(app: QApplication, window=None) -> None:
     """Publish packaging readiness after the usable shell has initialized."""
 
@@ -340,7 +359,7 @@ def main():
         updater.run_interactive_update()
         return
 
-    _enable_ci_smoke_fault_trace(
+    ci_fault_trace = _enable_ci_smoke_fault_trace(
         smoke_test=args.smoke_test,
         active_qualification=os.environ.get("COMMSPLAN_CI_ACTIVE_FAULT_TRACE") == "1",
     )
@@ -348,6 +367,7 @@ def main():
     log.info("Qt Quick graphics backend: %s", _qt_quick_backend or "platform default")
     stage_started = time.perf_counter()
     app = QApplication(sys.argv)
+    _record_ci_qt_runtime(app, enabled=ci_fault_trace)
     retain_application_thread(app)
     install_scrollable_form_wheel_filter(app)
     _apply_application_identity(app)
