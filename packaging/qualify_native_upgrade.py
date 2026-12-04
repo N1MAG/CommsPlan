@@ -148,6 +148,20 @@ $events |
         return {"available": False, "error": str(error)}
 
 
+def _macos_process_sample(proc, work, label):
+    """Sample only this still-running isolated CI child, after its failure fence."""
+    if sys.platform != "darwin" or os.environ.get("GITHUB_ACTIONS") != "true" or proc.poll() is not None:
+        return {"available": False, "reason": "not-live-macos-ci-child"}
+    path = work / (label + "-sample.log")
+    try:
+        result = subprocess.run(["/usr/bin/sample", str(proc.pid), "1", "10", "-file", str(path)],
+                                capture_output=True, text=True, timeout=10)
+        return {"available": result.returncode == 0 and path.is_file(), "returncode": result.returncode,
+                "path": str(path), "stderr": result.stderr[-4000:]}
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"available": False, "error": str(error)}
+
+
 def _record_launch_failure(proc, executable, profile, work, label, *, reason, started):
     """Preserve the actual pre-cleanup exit state instead of calling it a timeout."""
     code = proc.poll()
@@ -157,6 +171,8 @@ def _record_launch_failure(proc, executable, profile, work, label, *, reason, st
              "executable": str(executable), "profile": str(profile),
              "windows_crash_events": (_windows_crash_events(executable, started) if code is not None
                                       else {"available": False, "reason": "process-still-running"})}
+    if code is None and sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") == "true":
+        value["macos_process_sample"] = _macos_process_sample(proc, work, label)
     path = work / (label + "-failure.json")
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
     return path

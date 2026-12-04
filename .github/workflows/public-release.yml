@@ -107,6 +107,7 @@ jobs:
           python build_executable.py
 
       - name: Smoke-test unpacked application
+        id: windows_unpacked_smoke
         shell: pwsh
         env:
           FREQINOUT_CONFIG_DIR: ${{ runner.temp }}\fio-unpacked-smoke
@@ -146,6 +147,7 @@ jobs:
           Copy-Item ".\Output\CommsPlan-Setup.exe" ".\CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup-unsigned.exe"
 
       - name: Install, launch, and uninstall completed installer
+        id: windows_installed_smoke
         shell: pwsh
         env:
           FREQINOUT_CONFIG_DIR: ${{ runner.temp }}\fio-installed-smoke
@@ -206,12 +208,52 @@ jobs:
           retention-days: 3
 
       - name: Qualify populated historical and current-public upgrades and rollback
+        id: windows_upgrade_qualification
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
           python packaging/qualify_native_upgrade.py
           --package "CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup-unsigned.exe"
           --workspace "${{ runner.temp }}/commsplan-native-upgrade"
+
+      - name: Capture isolated native Windows stack on overflow
+        if: >-
+          failure() && needs.verify.outputs.production == 'false' &&
+          (steps.windows_unpacked_smoke.outcome == 'failure' ||
+           steps.windows_installed_smoke.outcome == 'failure' ||
+           steps.windows_upgrade_qualification.outcome == 'failure')
+        shell: pwsh
+        run: |
+          $app = Join-Path (Get-Location) 'dist/CommsPlan/CommsPlan.exe'
+          $roots = @('fio-unpacked-smoke','fio-installed-smoke','commsplan-native-upgrade') |
+            ForEach-Object { Join-Path $env:RUNNER_TEMP $_ }
+          $overflow = @($roots | Where-Object { Test-Path $_ } | ForEach-Object {
+            Get-ChildItem $_ -Filter 'packaged-smoke-faults.log' -Recurse -ErrorAction SilentlyContinue |
+              Select-String -SimpleMatch 'Windows fatal exception: stack overflow'
+          })
+          if (-not (Test-Path $app) -or $overflow.Count -eq 0) {
+            Write-Host 'No matching stack-overflow smoke evidence; native replay not run.'
+            exit 0
+          }
+          & ./packaging/prepare_windows_native_debugger.ps1
+          $setup = Get-Content (Join-Path $env:RUNNER_TEMP 'commsplan-debugger-setup/result.json') -Raw | ConvertFrom-Json
+          if ($setup.state -eq 'ready') {
+            python packaging/diagnose_windows_native.py --app "$app" --debugger "$($setup.cdb_path)" --debugger-sha256 "$($setup.cdb_sha256)" --workspace "$env:RUNNER_TEMP/commsplan-native-debug"
+          } else {
+            Write-Host "Native debugger unavailable: $($setup.reason)"
+          }
+
+      - name: Retain isolated native Windows diagnostic evidence
+        if: always() && needs.verify.outputs.production == 'false'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CommsPlan-${{ needs.verify.outputs.version }}-windows-native-stack-evidence
+          path: |
+            ${{ runner.temp }}/commsplan-native-debug/**/*.log
+            ${{ runner.temp }}/commsplan-native-debug/**/*.json
+            ${{ runner.temp }}/commsplan-debugger-setup/**/*.json
+          if-no-files-found: warn
+          retention-days: 3
 
       - name: Retain native upgrade qualification evidence
         if: always()
