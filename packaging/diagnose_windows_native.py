@@ -121,7 +121,8 @@ def _owned_identity(process):
 
 
 def _stop_owned(proc, owned):
-    # CDB was launched without detach/-pd; Windows kills its debuggees when it
+    # CDB owns only the launched CP target (no child-process debugging), without
+    # detach/-pd; Windows kills its debuggee when it
     # exits. The independently recorded PID/time/image fence also reaps any
     # observed target still alive; never kill by executable name alone.
     if proc.poll() is None:
@@ -149,7 +150,7 @@ def _attempt(debugger, app, source, work, number, *, debugger_sha256):
     symbols.mkdir()
     native_log = root / "native-stack.log"
     normal_launch = number == 2
-    argv = [str(debugger), "-o", "-G", "-y", str(symbols), "-logo", str(native_log),
+    argv = [str(debugger), "-G", "-y", str(symbols), "-logo", str(native_log),
             "-cf", str(commands), str(app), *([] if normal_launch else ["--smoke-test"]), "--no-startup-launch"]
     owned = set()
     reason = "deadline"
@@ -181,10 +182,15 @@ def _attempt(debugger, app, source, work, number, *, debugger_sha256):
                 time.sleep(0.1)
             if proc.poll() is not None: reason = "debugger-exited"
         finally:
+            debugger_exit_before_cleanup = proc.poll()
             _stop_owned(proc, owned)
     text = native_log.read_text(errors="replace") if native_log.exists() else ""
+    captured = _captured_stack(text)
+    if not captured and debugger_exit_before_cleanup not in (None, 0):
+        reason = "diagnostic-unavailable"
     result = {"attempt": number, "normal_launch": normal_launch, "elapsed_seconds": round(time.monotonic() - started, 3),
-              "reason": reason, "captured_stack": _captured_stack(text), "debugger_returncode": proc.returncode,
+              "reason": reason, "captured_stack": captured, "debugger_returncode": proc.returncode,
+              "debugger_exit_before_cleanup": debugger_exit_before_cleanup,
               "profile": str(profile), "source_fixture": str(source) if source else None,
               "commands": COMMANDS, "argv": argv,
               "owned_target_pids": sorted(pid for pid, _, _ in owned), "log": str(native_log)}
