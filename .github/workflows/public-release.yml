@@ -20,6 +20,8 @@ concurrency:
 
 env:
   PYTHON_VERSION: "3.11"
+  # The app additionally requires --smoke-test and an explicit isolated profile.
+  COMMSPLAN_CI_FAULT_TRACE: "1"
 
 jobs:
   verify:
@@ -121,8 +123,10 @@ jobs:
             $process.Refresh()
           }
           if (-not (Test-Path $marker)) {
+            $process.Refresh()
+            $exitStatus = if ($process.HasExited) { [string]$process.ExitCode } else { "still-running" }
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-            throw "Unpacked smoke test did not report readiness within 120 seconds"
+            throw "Unpacked smoke test did not report readiness; exit=$exitStatus (deadline 120 seconds)"
           }
           if ($process.HasExited) {
             if ($process.ExitCode -ne 0) { throw "Unpacked smoke test exited unexpectedly: $($process.ExitCode)" }
@@ -169,8 +173,10 @@ jobs:
             $smoke.Refresh()
           }
           if (-not (Test-Path $marker)) {
+            $smoke.Refresh()
+            $exitStatus = if ($smoke.HasExited) { [string]$smoke.ExitCode } else { "still-running" }
             Stop-Process -Id $smoke.Id -Force -ErrorAction SilentlyContinue
-            throw "Installed smoke test did not report readiness within 120 seconds"
+            throw "Installed smoke test did not report readiness; exit=$exitStatus (deadline 120 seconds)"
           }
           if ($smoke.HasExited) {
             if ($smoke.ExitCode -ne 0) { throw "Installed smoke test exited unexpectedly: $($smoke.ExitCode)" }
@@ -185,6 +191,19 @@ jobs:
           if (-not (Test-Path (Join-Path $env:FREQINOUT_CONFIG_DIR "retain-after-uninstall.txt"))) {
             throw "Windows uninstall removed operator profile data"
           }
+
+      - name: Retain isolated Windows startup diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CommsPlan-${{ needs.verify.outputs.version }}-windows-startup-evidence
+          path: |
+            ${{ runner.temp }}/fio-unpacked-smoke/**/*.log
+            ${{ runner.temp }}/fio-unpacked-smoke/**/*.json
+            ${{ runner.temp }}/fio-installed-smoke/**/*.log
+            ${{ runner.temp }}/fio-installed-smoke/**/*.json
+          if-no-files-found: warn
+          retention-days: 3
 
       - name: Qualify populated historical and current-public upgrades and rollback
         env:
@@ -301,8 +320,10 @@ jobs:
             $smoke.Refresh()
           }
           if (-not (Test-Path $marker)) {
+            $smoke.Refresh()
+            $exitStatus = if ($smoke.HasExited) { [string]$smoke.ExitCode } else { "still-running" }
             Stop-Process -Id $smoke.Id -Force -ErrorAction SilentlyContinue
-            throw "Unpacked smoke test did not report readiness within 120 seconds"
+            throw "Unpacked smoke test did not report readiness; exit=$exitStatus (deadline 120 seconds)"
           }
           if ($smoke.HasExited) {
             if ($smoke.ExitCode -ne 0) { throw "Unpacked smoke test exited unexpectedly: $($smoke.ExitCode)" }
@@ -386,8 +407,10 @@ jobs:
             $smoke.Refresh()
           }
           if (-not (Test-Path $marker)) {
+            $smoke.Refresh()
+            $exitStatus = if ($smoke.HasExited) { [string]$smoke.ExitCode } else { "still-running" }
             Stop-Process -Id $smoke.Id -Force -ErrorAction SilentlyContinue
-            throw "Installed smoke test did not report readiness within 120 seconds"
+            throw "Installed smoke test did not report readiness; exit=$exitStatus (deadline 120 seconds)"
           }
           if ($smoke.HasExited) {
             if ($smoke.ExitCode -ne 0) { throw "Installed smoke test exited unexpectedly: $($smoke.ExitCode)" }
@@ -402,6 +425,19 @@ jobs:
           if (-not (Test-Path (Join-Path $env:FREQINOUT_CONFIG_DIR "retain-after-uninstall.txt"))) {
             throw "Windows uninstall removed operator profile data"
           }
+
+      - name: Retain isolated Windows startup diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CommsPlan-${{ needs.verify.outputs.version }}-windows-startup-evidence
+          path: |
+            ${{ runner.temp }}/fio-unpacked-smoke/**/*.log
+            ${{ runner.temp }}/fio-unpacked-smoke/**/*.json
+            ${{ runner.temp }}/fio-installed-smoke/**/*.log
+            ${{ runner.temp }}/fio-installed-smoke/**/*.json
+          if-no-files-found: warn
+          retention-days: 3
 
       - name: Qualify populated historical and current-public upgrades and rollback
         env:
