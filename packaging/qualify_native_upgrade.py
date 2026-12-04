@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -356,14 +357,25 @@ def check_shared_lock(first, second, pristine, work, label):
         stop_test_process(owner,profile)
 
 
-def _record_windows_runtime_identity(executable, work, label):
-    """Compare fixed payload bytes before/after reinstall, excluding Inno records."""
-    names = (Path(executable).name, "FreqInOut.exe", "_internal/base_library.zip",
-             "_internal/python311.dll", "_internal/PySide6/QtCore.pyd",
-             "_internal/PySide6/Qt6Core.dll", "_internal/commsplan-product.json")
-    root = Path(executable).parent
-    value = {name: digest(root / name) if (root / name).is_file() else None for name in names}
-    (work / (label + "-runtime-identity.json")).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+def _record_windows_runtime_identity(executable, work, label, *, reference_root=None):
+    """Require every installed payload byte to match the just-built frozen tree."""
+    reference = Path(reference_root) if reference_root is not None else ROOT / "dist/CommsPlan"
+    expected = hashes(reference)
+    if "CommsPlan.exe" not in expected:
+        raise RuntimeError("Built Windows reference payload is missing")
+    expected["FreqInOut.exe"] = expected["CommsPlan.exe"]
+    installed = hashes(Path(executable).parent)
+    missing = sorted(set(expected) - set(installed))
+    different = sorted(name for name in expected.keys() & installed.keys() if expected[name] != installed[name])
+    extra = sorted(set(installed) - set(expected))
+    unexpected_extra = [name for name in extra if name not in {"CommsPlan.ico", "FreqInOut.ico"}
+                        and not re.fullmatch(r"unins[0-9]{3}\.(exe|dat|msg)", name, re.IGNORECASE)]
+    value = {name: installed.get(name) for name in expected}
+    report = {"expected": expected, "installed": value, "missing": missing, "different": different,
+              "extra": extra, "unexpected_extra": unexpected_extra}
+    (work / (label + "-runtime-identity.json")).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if missing or different or unexpected_extra:
+        raise RuntimeError("Installed Windows payload differs from the built reference: " + ", ".join(missing + different + unexpected_extra))
     return value
 
 
@@ -428,6 +440,7 @@ def qualify(package, workspace, *, allow_local_macos=False, baseline="2.0.4"):
         retained = work/"retained-old-runtime"
         shutil.copytree(old_root,retained,symlinks=True)
         old_copy = retained/(selected["product"]+(".exe" if sys.platform == "win32" else ""))
+        retained_identity = hashes(retained) if sys.platform == "win32" else None
     else:
         retained = work/"retained-old-runtime.app"
         shutil.copytree(old.parents[2],retained,symlinks=True)
@@ -463,7 +476,15 @@ def qualify(package, workspace, *, allow_local_macos=False, baseline="2.0.4"):
     shutil.copytree(profile,restored,ignore=shutil.ignore_patterns("config","backups","freqinout.lock","packaged-smoke-test.ok",".commsplan-packaged-startup.json"))
     shutil.copytree(backup/"config",restored/"config")
     if hashes(restored/"config") != before: raise RuntimeError("Cold restore did not retain backup bytes")
-    rollback = install_package(historical,work,old=True,baseline=baseline)
+    # Windows rollback follows the documented retained-folder route. Overlaying
+    # an old installer can retain newer DLLs and is not an exact old runtime.
+    if sys.platform == "win32":
+        if hashes(retained) != retained_identity:
+            raise RuntimeError("Retained historical Windows runtime changed before rollback")
+        (work/"rollback-retained-runtime.json").write_text(json.dumps(retained_identity, indent=2), encoding="utf-8")
+        rollback = old_copy
+    else:
+        rollback = install_package(historical,work,old=True,baseline=baseline)
     launch(rollback,restored,work,"old-"+baseline+"-rollback")
     if snapshot(restored,before_rows) != before_rows: raise RuntimeError("Old executable rollback changed station rows")
     # Reinstall the candidate to exercise a real package uninstall after rollback.

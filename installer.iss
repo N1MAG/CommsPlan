@@ -31,8 +31,10 @@ VersionInfoVersion={#MyAppVersion}
 SetupIconFile="assets\CommsPlan.ico"
 
 [Files]
-; Install the built app folder; exclude git/venv/logs/db/config files
-Source: "dist\CommsPlan\*"; DestDir: "{app}"; Flags: recursesubdirs; Excludes: ".git*;*.pdb;*.obj;__pycache__\*;venv\*;.venv\*;*.log;*.db;config\config.json;freqinout\logs\*"
+; Install the exact qualified frozen payload. FreqInOut.spec selects bundled
+; reference data; operator settings and databases live outside this tree.
+; Version metadata alone cannot identify an exact Python/Qt build.
+Source: "dist\CommsPlan\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 ; Same signed build under the historical path keeps old shortcuts/pins working.
 ; Never leave the historical binary paired with a replaced _internal runtime.
 Source: "dist\CommsPlan\CommsPlan.exe"; DestDir: "{app}"; DestName: "FreqInOut.exe"; Flags: ignoreversion

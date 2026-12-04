@@ -131,7 +131,7 @@ def _copy_fixture(source, destination):
     return destination
 
 
-def _child_environment(profile, root):
+def _child_environment(profile, root, *, qpa_platform="offscreen"):
     root = Path(root)
     allowed = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432"}
     env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
@@ -143,7 +143,7 @@ def _child_environment(profile, root):
         path.mkdir(parents=True, exist_ok=True)
         env[name] = str(path)
     env.update(FREQINOUT_CONFIG_DIR=str(profile), FREQINOUT_ALLOW_EXTERNAL_RUNTIME_ENV="1",
-               FREQINOUT_HARD_EXIT="0", QT_QPA_PLATFORM="offscreen", GITHUB_ACTIONS="true",
+               FREQINOUT_HARD_EXIT="0", QT_QPA_PLATFORM=qpa_platform, GITHUB_ACTIONS="true",
                COMMSPLAN_CI_FAULT_TRACE="1", COMMSPLAN_CI_ACTIVE_FAULT_TRACE="1")
     return env
 
@@ -191,9 +191,9 @@ def _attempt(debugger, app, source, work, number, *, debugger_sha256):
     symbols = root / "symbols"
     symbols.mkdir()
     native_log = root / "native-stack.log"
-    normal_launch = number == 2
+    qpa_platform = "offscreen" if number == 1 else "windows"
     argv = [str(debugger), "-hd", "-G", "-y", str(symbols), "-logo", str(native_log),
-            "-cf", str(commands), str(app), *([] if normal_launch else ["--smoke-test"]), "--no-startup-launch"]
+            "-cf", str(commands), str(app), "--no-startup-launch"]
     owned = set()
     reason = "deadline"
     ready_at = None
@@ -201,7 +201,7 @@ def _attempt(debugger, app, source, work, number, *, debugger_sha256):
     with (root / "debugger-console.log").open("wb") as output:
         if hashlib.sha256(debugger.read_bytes()).hexdigest() != debugger_sha256:
             raise RuntimeError("Debugger bytes changed after Microsoft signature verification")
-        proc = subprocess.Popen(argv, env=_child_environment(profile, root), cwd=root,
+        proc = subprocess.Popen(argv, env=_child_environment(profile, root, qpa_platform=qpa_platform), cwd=root,
                                 stdout=output, stderr=subprocess.STDOUT)
         try:
             while proc.poll() is None and time.monotonic() - started < 120:
@@ -210,14 +210,12 @@ def _attempt(debugger, app, source, work, number, *, debugger_sha256):
                         if child.exe().casefold() == str(app).casefold(): owned.add(_owned_identity(child))
                 except psutil.NoSuchProcess:
                     pass
-                ready = (profile / "packaged-smoke-test.ok").exists()
-                if normal_launch:
-                    ready = any(path.is_file() and b"CommsPlan started." in path.read_bytes()
-                                for path in (profile / "commsplan.log", profile / "freqinout.log"))
+                ready = any(path.is_file() and b"CommsPlan started." in path.read_bytes()
+                            for path in (profile / "commsplan.log", profile / "freqinout.log"))
                 if ready and ready_at is None:
                     ready_at = time.monotonic()
                 # Earlier faults occurred after the first usable shell. Keep the
-                # owned debuggee alive briefly, including a normal second launch.
+                # owned debuggee alive briefly in both platform-driver comparisons.
                 if ready_at is not None and time.monotonic() - ready_at >= 15:
                     reason = "ready-without-observed-fault"
                     break
@@ -230,7 +228,7 @@ def _attempt(debugger, app, source, work, number, *, debugger_sha256):
     captured = _captured_stack(text)
     if not captured and debugger_exit_before_cleanup not in (None, 0):
         reason = "diagnostic-unavailable"
-    result = {"attempt": number, "normal_launch": normal_launch, "elapsed_seconds": round(time.monotonic() - started, 3),
+    result = {"attempt": number, "normal_launch": True, "qpa_platform": qpa_platform, "elapsed_seconds": round(time.monotonic() - started, 3),
               "reason": reason, "captured_stack": captured, "debugger_returncode": proc.returncode,
               "debugger_exit_before_cleanup": debugger_exit_before_cleanup,
               "profile": str(profile), "source_fixture": str(source) if source else None,
@@ -281,10 +279,11 @@ def main():
         try:
             attempt = _attempt(debugger, app, source, work, number, debugger_sha256=args.debugger_sha256)
         except (OSError, RuntimeError, subprocess.SubprocessError, psutil.Error) as error:
-            attempt = {"attempt": number, "captured_stack": False, "reason": "diagnostic-unavailable",
+            attempt = {"attempt": number, "qpa_platform": "offscreen" if number == 1 else "windows",
+                       "captured_stack": False, "reason": "diagnostic-unavailable",
                        "error": str(error)}
         result["attempts"].append(attempt)
-        if attempt["captured_stack"] or attempt["reason"] == "diagnostic-unavailable": break
+        if attempt["reason"] == "diagnostic-unavailable": break
     result["state"] = ("captured-stack" if any(a["captured_stack"] for a in result["attempts"]) else
                        "unavailable" if any(a["reason"] == "diagnostic-unavailable" for a in result["attempts"]) else
                        "not-reproduced")

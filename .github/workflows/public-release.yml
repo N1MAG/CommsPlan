@@ -20,7 +20,7 @@ concurrency:
 
 env:
   PYTHON_VERSION: "3.11"
-  # The app additionally requires --smoke-test and an explicit isolated profile.
+  # The app additionally requires smoke or explicit active-qualification mode and an isolated profile.
   COMMSPLAN_CI_FAULT_TRACE: "1"
 
 jobs:
@@ -161,10 +161,12 @@ jobs:
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir"
           ) -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+          New-Item -ItemType Directory -Force -Path $env:FREQINOUT_CONFIG_DIR | Out-Null
+          python -c "import runpy,sys; from pathlib import Path; m=runpy.run_path('packaging/qualify_native_upgrade.py'); m['_record_windows_runtime_identity'](Path(sys.argv[1])/'CommsPlan.exe',Path(sys.argv[2]),'installed-smoke')" "$installDir" "$env:FREQINOUT_CONFIG_DIR"
+          if ($LASTEXITCODE -ne 0) { throw "Installed Windows payload does not match the built runtime" }
           $canonicalHash = (Get-FileHash (Join-Path $installDir "CommsPlan.exe") -Algorithm SHA256).Hash
           $legacyHash = (Get-FileHash (Join-Path $installDir "FreqInOut.exe") -Algorithm SHA256).Hash
           if ($canonicalHash -ne $legacyHash) { throw "Legacy launcher does not match the installed CommsPlan build" }
-          New-Item -ItemType Directory -Force -Path $env:FREQINOUT_CONFIG_DIR | Out-Null
           Set-Content (Join-Path $env:FREQINOUT_CONFIG_DIR "retain-after-uninstall.txt") "retain"
           $marker = Join-Path $env:FREQINOUT_CONFIG_DIR "packaged-smoke-test.ok"
           Remove-Item $marker -Force -ErrorAction SilentlyContinue
@@ -435,10 +437,12 @@ jobs:
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir"
           ) -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+          New-Item -ItemType Directory -Force -Path $env:FREQINOUT_CONFIG_DIR | Out-Null
+          python -c "import runpy,sys; from pathlib import Path; m=runpy.run_path('packaging/qualify_native_upgrade.py'); m['_record_windows_runtime_identity'](Path(sys.argv[1])/'CommsPlan.exe',Path(sys.argv[2]),'installed-smoke')" "$installDir" "$env:FREQINOUT_CONFIG_DIR"
+          if ($LASTEXITCODE -ne 0) { throw "Installed Windows payload does not match the built runtime" }
           $canonicalHash = (Get-FileHash (Join-Path $installDir "CommsPlan.exe") -Algorithm SHA256).Hash
           $legacyHash = (Get-FileHash (Join-Path $installDir "FreqInOut.exe") -Algorithm SHA256).Hash
           if ($canonicalHash -ne $legacyHash) { throw "Legacy launcher does not match the installed CommsPlan build" }
-          New-Item -ItemType Directory -Force -Path $env:FREQINOUT_CONFIG_DIR | Out-Null
           Set-Content (Join-Path $env:FREQINOUT_CONFIG_DIR "retain-after-uninstall.txt") "retain"
           $marker = Join-Path $env:FREQINOUT_CONFIG_DIR "packaged-smoke-test.ok"
           Remove-Item $marker -Force -ErrorAction SilentlyContinue
