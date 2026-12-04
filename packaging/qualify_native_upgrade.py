@@ -110,6 +110,58 @@ def seed_profile(work, *, baseline="2.0.4"):
     return profile
 
 
+def _windows_crash_events(executable, started):
+    """Read bounded matching Windows CI events; never query an operator machine."""
+    if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
+        return {"available": False, "reason": "not-windows-ci"}
+    environment = dict(os.environ,
+        COMMSPLAN_QUALIFY_EXECUTABLE_NAME=Path(executable).name,
+        COMMSPLAN_QUALIFY_EVENT_SECONDS=str(min(600, int(time.monotonic() - started) + 5)))
+    script = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$start = (Get-Date).AddSeconds(-[int]$env:COMMSPLAN_QUALIFY_EVENT_SECONDS)
+$pattern = [regex]::Escape($env:COMMSPLAN_QUALIFY_EXECUTABLE_NAME)
+try {
+  $events = @(Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$start; Id=1000,1001,1002} -MaxEvents 50 -ErrorAction Stop)
+} catch {
+  if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $events = @() } else { throw }
+}
+$events |
+  Where-Object { $_.Message -match $pattern } | Select-Object -First 20 Id,ProviderName,Message,
+    @{Name='time_created_utc';Expression={$_.TimeCreated.ToUniversalTime().ToString('o')}} |
+  ConvertTo-Json -Depth 4
+"""
+    try:
+        result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            env=environment, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+        if result.returncode != 0:
+            return {"available": False, "query_returncode": result.returncode,
+                    "events": [], "stderr": result.stderr[-6000:], "error": "event-query-failed"}
+        events = json.loads(result.stdout) if result.stdout.strip() else []
+        if isinstance(events, dict): events = [events]
+        if not isinstance(events, list) or not all(isinstance(event, dict) for event in events):
+            raise ValueError("Windows event query did not return event objects")
+        return {"available": True, "query_returncode": result.returncode,
+                "match_scope": "executable-name-candidates-not-causal-attribution",
+                "events": events, "stderr": result.stderr[-6000:]}
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        return {"available": False, "error": str(error)}
+
+
+def _record_launch_failure(proc, executable, profile, work, label, *, reason, started):
+    """Preserve the actual pre-cleanup exit state instead of calling it a timeout."""
+    code = proc.poll()
+    value = {"reason": reason, "pid": proc.pid, "returncode": code,
+             "returncode_hex": None if code is None else f"0x{code & 0xffffffff:08x}",
+             "elapsed_seconds": round(time.monotonic() - started, 3),
+             "executable": str(executable), "profile": str(profile),
+             "windows_crash_events": (_windows_crash_events(executable, started) if code is not None
+                                      else {"available": False, "reason": "process-still-running"})}
+    path = work / (label + "-failure.json")
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def launch(executable, profile, work, label, *, expected=0):
     marker = profile/"packaged-smoke-test.ok"
     marker.unlink(missing_ok=True)
@@ -117,18 +169,31 @@ def launch(executable, profile, work, label, *, expected=0):
     output = work/(label+".log")
     with output.open("wb") as handle:
         proc = subprocess.Popen([str(executable),"--smoke-test"],env=env,stdout=handle,stderr=subprocess.STDOUT)
-        deadline = time.monotonic()+120
+        started = time.monotonic()
+        deadline = started+120
+        def fail(reason, detail):
+            receipt = _record_launch_failure(proc, executable, profile, work, label, reason=reason, started=started)
+            raise RuntimeError(f"{label}: {detail}; exit={proc.poll()}; see {output} and {receipt}")
         try:
             while proc.poll() is None and not marker.exists() and time.monotonic()<deadline:
                 time.sleep(.1)
             if expected:
-                proc.wait(timeout=max(1,deadline-time.monotonic()))
+                try:
+                    proc.wait(timeout=max(1,deadline-time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    fail("readiness-timeout", f"expected refusal {expected} did not finish")
                 if proc.returncode != expected or marker.exists():
-                    raise RuntimeError(f"{label}: expected refusal {expected}, got {proc.returncode}; see {output}")
+                    fail("unexpected-exit", f"expected refusal {expected}, got {proc.returncode}")
             elif not marker.exists():
-                raise RuntimeError(f"{label}: application not ready; see {output}")
+                if proc.poll() is None:
+                    fail("readiness-timeout", "application did not report readiness within 120 seconds")
+                fail("exited-before-ready", "application exited before reporting readiness")
             elif sys.platform != "win32":
-                if proc.wait(timeout=30) != 0: raise RuntimeError(f"{label}: shutdown failed; see {output}")
+                try:
+                    code = proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    fail("shutdown-failure", "application did not shut down after readiness")
+                if code != 0: fail("shutdown-failure", "application failed shutdown after readiness")
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -247,11 +312,27 @@ def check_shared_lock(first, second, pristine, work, label):
         stop_test_process(owner,profile)
 
 
+def _record_windows_runtime_identity(executable, work, label):
+    """Compare fixed payload bytes before/after reinstall, excluding Inno records."""
+    names = (Path(executable).name, "FreqInOut.exe", "_internal/base_library.zip",
+             "_internal/python311.dll", "_internal/PySide6/QtCore.pyd",
+             "_internal/PySide6/Qt6Core.dll", "_internal/commsplan-product.json")
+    root = Path(executable).parent
+    value = {name: digest(root / name) if (root / name).is_file() else None for name in names}
+    (work / (label + "-runtime-identity.json")).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    return value
+
+
 def install_package(package, work, *, old=False, baseline="2.0.4"):
     product = BASELINES[baseline]["product"] if old else "CommsPlan"
     if sys.platform == "win32":
         appdir = work/"Installed"
-        checked([package,"/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART",f"/DIR={appdir}"])
+        index = 1
+        install_log = work / f"install-{index}-{product}.log"
+        while install_log.exists():
+            index += 1
+            install_log = work / f"install-{index}-{product}.log"
+        checked([package,"/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART",f"/DIR={appdir}",f"/LOG={install_log}"])
         return appdir/(product+".exe")
     if sys.platform.startswith("linux"):
         checked(["sudo","apt-get","install","--yes","--allow-downgrades",package])
@@ -311,6 +392,8 @@ def qualify(package, workspace, *, allow_local_macos=False, baseline="2.0.4"):
     before = hashes(profile/"config")
     message = (profile/"messages/retained-message.txt").read_bytes()
     candidate = install_package(package,work)
+    candidate_identity = (_record_windows_runtime_identity(candidate, work, "candidate-initial")
+                          if sys.platform == "win32" else None)
     launch(candidate,profile,work,"candidate-upgrade")
     receipt = json.loads((profile/".commsplan-packaged-startup.json").read_text())
     backup = Path(receipt["backup"])
@@ -341,6 +424,10 @@ def qualify(package, workspace, *, allow_local_macos=False, baseline="2.0.4"):
     if snapshot(restored,before_rows) != before_rows: raise RuntimeError("Old executable rollback changed station rows")
     # Reinstall the candidate to exercise a real package uninstall after rollback.
     candidate = install_package(package,work)
+    if candidate_identity is not None:
+        reinstalled_identity = _record_windows_runtime_identity(candidate, work, "candidate-reinstalled")
+        if reinstalled_identity != candidate_identity:
+            raise RuntimeError("Windows reinstall changed candidate runtime payload; inspect runtime-identity and install logs")
     launch(candidate,profile,work,"candidate-after-rollback")
     check_running_refusal(candidate,package,profile,work,before_rows,uninstall=True)
     if sys.platform == "win32":
