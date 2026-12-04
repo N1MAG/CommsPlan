@@ -197,6 +197,7 @@ def build_intel_filter_rollup(
 def focus_source_values(focus: object) -> tuple[str, ...]:
     focus_key = str(focus or "all").strip().lower()
     mapping = {
+        "local_ncs": ("local_ncs",),
         "forms": ("flmsg", "flamp"),
         "spotter": ("spotter", "js8"),
         # CommStat may be projected either from its fused artifact store or

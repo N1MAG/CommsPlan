@@ -7,6 +7,9 @@ class ActivePageStack(QStackedWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._height_pending=False
+        self._height_timer=QTimer(self)
+        self._height_timer.setSingleShot(True)
+        self._height_timer.timeout.connect(self._publish_height)
         self.currentChanged.connect(self._schedule_height)
 
     def addWidget(self, widget):  # noqa: N802
@@ -21,7 +24,7 @@ class ActivePageStack(QStackedWidget):
     def _schedule_height(self,*_args):
         if not self._height_pending:
             self._height_pending=True
-            QTimer.singleShot(0,self._publish_height)
+            self._height_timer.start(0)
 
     def _publish_height(self):
         self._height_pending=False

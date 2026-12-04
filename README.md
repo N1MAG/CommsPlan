@@ -2,24 +2,16 @@
   <img src="assets/CommsPlan_logo.png" alt="CommsPlan logo" width="150">
 </p>
 
-# CommsPlan 2.0.11
-
-See the [CommsPlan release page](https://github.com/N1MAG/CommsPlan/releases/latest)
-for available platform packages, checksums, and release notes.
-
-### CommsPlan makes your comms plan work.
+# CommsPlan
 
 **Where to be. When to be there. What to do when you’re there.**
 
-Bring your frequency plans, operating schedules, radio tools, and message
-intelligence together in one workspace. Plan your operating windows, see what
-comes next, and find useful information in the traffic—with the original
-messages close at hand. One radio is enough; add more when you need them.
+CommsPlan is an amateur-radio station workspace for frequency plans, net
+operations and message review. Start with one radio, or manage separate plans,
+applications and operating settings for several radios.
 
-Comms Unity means bringing the pieces together: your plans, radios, applications,
-and traffic working toward a common purpose. CommsPlan works with FLRig, FLDigi,
-FLMsg, FLAmp, JS8Call, VarAC, VARA, MeshCore, and Meshtastic while keeping their
-own controls available to you.
+CommsPlan works with FLRig, FLDigi, FLMsg, FLAmp, JS8, VarAC, VARA,
+MeshCore and Meshtastic. Each companion keeps its own controls.
 
 <p align="center">
   <img src="docs/images/readme-2.0/ops-center.png" alt="CommsPlan Ops Center showing multi-radio activity, schedules, traffic, and operational awareness">
@@ -30,84 +22,26 @@ exercise messages. Radio readbacks and green Mesh connection status are simulate
 for illustration; no live radio or Mesh connection was used. Detail images show
 the individual workspaces.*
 
-## What is new in 2.0.11
+## CommsPlan 2.1.0 candidate overview
 
-- **VarAC BBS:** an authorized location stays open on the next refresh, helper downloads retain their transfer files, and the access summary shows the current allowlist count.
-- **Diagnostics:** export runs in the background, captures consistent SQLite snapshots, and dates ZIP entries using their capture times.
-
-## What was new in 2.0.10
-
-- **Plan Builder:** save a plan, choose radios, and review each proposed assignment in one guided workflow.
-- **RF Guard:** go directly to the affected finding and open the named repair action.
-- **Scheduling:** retain permission through restarts and save Daily, Net, and SOP schedules in the background.
-
-## What was new in 2.0.9
-
-- **JS8 net control:** scan a full-width station intelligence table with decoded
-  Spotter/CommStat summaries, topics, state, region and group filters. View the
-  underlying traffic, mark follow-up, or exclude and restore local working items.
-- **Nimble net messaging:** choose Expect forms and group/station targets as the
-  net develops, reuse saved text, compose a saved form, and review Sent activity.
-  Submission to JS8Call is recorded separately from RF transmission or delivery.
-- **Local frequency references:** import CHIRP, RepeaterBook and BTECH CSV/TSV
-  exports into Frequency Catalog, review the programming details, and add selected
-  entries to new or existing Local Comms Groups for Local SOP use.
-- **Prepare from Ops:** open the intended net occurrence on the selected radio
-  and service, check or repair setup, and retain your draft. Start remains an
-  explicit operator action; preparation does not tune or transmit.
-- **Clearer planning:** the assigned-plan outlook separates the current window
-  from the next change. Background loading, recovery actions and stable refreshes
-  keep schedule work and retained edits usable.
-- **Group tuning:** manual QSY uses the exact configuration's saved Auto-Tune
-  setting. Protected configuration edits, clearer save feedback and expanded
-  JS8Call, VarAC, MAGNET and AMRRON frequency choices support setup.
-- **Subspace awareness:** inspect reported-hearing context and safely review
-  captured received files while retaining source and uncertainty information.
-
-## JS8 net control: collect, understand and respond
-
-Keep the information needed to direct a net in one working view. Callsigns can
-belong to multiple groups; state and FEMA-region context use the roster with
-Call Finder fallback. Decoded summaries help identify topics and follow-up work,
-and View keeps the source traffic close at hand. Relevant direct and relayed
-reports remain available with decoded details and relay attribution. RX SNR shows
-what your receiver heard; a reading marked via a relay describes that relay link.
-Generic SNR?, message-query and hearing exchanges stay outside substantive traffic.
-
-![JS8 NCS station intelligence with decoded exercise reports and group, state and region filters](docs/images/readme-2.0/js8-ncs.png)
-
-*Current application UI with fictional demonstration traffic and simulated RX
-SNR values. No live radio, transmission or confirmed delivery is represented.*
-
-Queries and acknowledgements stay inside NCS. Compose switches back to Traffic
-without losing the draft. A separate editable **MSG_NAME | Message content**
-library provides repeatable announcements across nets, and Sent activity shows
-exact destinations and factual submission results. Spotter's **Use for nets**
-checkbox and optional group relevance guide the available form tools without
-restricting incoming participation to a particular response.
-
-## Import local frequencies and use them in a group
-
-Open **Resources → Frequencies → Frequency Catalog → Import radio files…** and choose one or
-more CSV/TSV exports. CommsPlan recognizes CHIRP, RepeaterBook and BTECH layouts
-and common column names. Choose the intended service, review warnings and RX/TX,
-mode and tone details, and uncheck unwanted records; valid records start selected.
-Use **Column mapping…** for unfamiliar generic headers or explicit MHz/Hz units.
-Exact normalized duplicates are skipped; different versions may remain separate.
-Radio programming JSON, Excel workbooks and binary radio images are not supported;
-CommsPlan catalog-exchange JSON uses the separate Import / Export workflow.
-
-In **Local Comms Groups**, choose **Add Configuration**, enter the **Group** name,
-then **Add from catalog…** in the configuration editor. Search, check the desired
-frequencies and add them to that group. This also works for a new unsaved group.
-Each selection becomes a saved programming reference. Use **Review catalog
-changes…** to accept later source changes deliberately.
-
-In a Local SOP action, select the group, then choose **Assigned frequency** on
-**What** and **Insert frequency reference** to put the programming details into
-Procedure. Existing SOP text stays as saved. These references help operators
-program a radio manually; importing or assigning them does not program a radio,
-create a Local Net schedule or activate scheduler control.
+- **Message Intelligence** builds reports from filtered received traffic.
+  Review the source evidence, revise the draft and open it in Compose for a
+  final check. [Message Intelligence guide](docs/guide.html#messages-intelligence)
+- **Plan Builder and Today** show your operating week and upcoming work,
+  including optional station-local reminders. Review radio assignments after
+  saving a plan. [Plan Builder](docs/guide.html#freqplanner) · [Today](docs/guide.html#controlfreq-today)
+- **SOP Builder** lets you review imported procedures, save a local revision,
+  adopt it for reminders and track work for each destination.
+  [SOP Builder](docs/guide.html#sop-builder)
+- **Resources** includes published calling and mode frequencies and regional
+  band-plan guidance. The Net Directory has selected meetings for all 50
+  states and DC. Review the publisher and geographic scope before choosing a
+  frequency or using a meeting in a plan. The timezone and phonetic tools work
+  offline.
+  [Frequency Catalog and Net Directory](docs/guide.html#tools-resources) · [Reference tools](docs/guide.html#reference-tools)
+- **BBS and net control** support reusable location access policies, a caller
+  preview, and separate operator workspaces for JS8 and FLDigi / SSB.
+  [BBS](docs/guide.html#fio-bbs) · [Net control](docs/guide.html#ncs-fldigi-ssb)
 
 ## One operating picture for the station
 
@@ -128,7 +62,7 @@ can move from configuration to a live, explainable operating picture:
 - **Plans and scheduling:** build reusable Frequency Plans from HF Daily, HF
   Nets, and SOP layers, assign them to radios, and review the resulting windows
   in Ops Center before guarded scheduler actions occur.
-- **Messages and Compose:** review JS8Call, Spotter, CommStat, FLMsg, FLAmp,
+- **Messages and Compose:** review JS8, Spotter, CommStat, FLMsg, FLAmp,
   VarAC, Mesh, and BBS traffic in one inbox, then stage supported outbound forms,
   files, messages, and local-mesh traffic from one workspace.
 - **Map and mesh:** use the offline map for station, regional, path, traffic,
@@ -146,10 +80,22 @@ software:
 
 - **Fast Light:** FLRig provides radio control, FLDigi supports digital-mode
   operation, and FLMsg and FLAmp support structured messages and file transfer.
-- **JS8Call:** provides weak-signal keyboard messaging, store-and-forward
+- **JS8:** provides weak-signal keyboard messaging, store-and-forward
   capabilities, and relay communication using JS8.
 - **VarAC and VARA:** provide chat, messaging, file transfer, BBS, and related
   services.
+
+**Optional JS8 Autoreply coordination.** The native automatic-reply controls are
+provided by [JS8 Subspace](https://github.com/avantol/Subspace-MAGTG/releases).
+For the Autoreply switch, CommsPlan allows writes only on exact builds 4.1.0.521
+and 4.1.0.524 after verifying the connected endpoint and a correlated readback.
+An unavailable or unqualified Autoreply capability shows **Partial** and leaves
+that switch alone. Other connection problems show their own reason. Basic JS8
+messaging and VarAC coordination have separate readiness checks. The .524 write
+qualification used an RF-disabled Mac source build; publisher Linux and Windows
+binaries still need native hold qualification. The supplementary JS8 Subspace SWR
+transmitter-stop path remains qualified only for 4.1.0.521.
+See [TX Coordination](docs/guide.html#settings-tx-coordination-setup) for setup.
 
 CommsPlan helps bring these independently useful applications together as a
 coordinated station. It can discover and configure application instances,
@@ -202,13 +148,13 @@ message summaries, topics, locations, status and attention cues, and suggested
 routing context so operators can scan the inbox and map without losing the original
 message, source, radio, endpoint, or receive-path evidence.
 
-The library can include JS8Call, built-in CommsPlan Spotter traffic, reviewed
+The library can include JS8, built-in CommsPlan Spotter traffic, reviewed
 JS8Spotter imports, CommStat, FLMsg, FLAmp, VarAC, BBS, MeshCore, and
 Meshtastic traffic. CommStat artifacts and
 JS8-delivered CommStat reports retain their status and brevity context when
 available; source labels preserve the difference between RF, Internet-assisted,
 and imported evidence. Compose stages only the capabilities supported by the
-selected application and transport, including FLMsg/FLAmp, JS8Call, CommStat
+selected application and transport, including FLMsg/FLAmp, JS8, CommStat
 RF, Spotter forms, VarAC files, and qualified Local Mesh sends.
 
 ![Messages inbox with fictional multi-transport exercise traffic](docs/images/readme-2.0/messages.png)
@@ -224,7 +170,7 @@ The optional external **External Spotter/JS8Spotter** companion keeps its own
 installation, profile, and application identity. CommsPlan can launch a
 configured external companion or import its selected data explicitly; it does
 not rename that companion to CommsPlan Spotter. Built-in responses and forms
-use the existing guarded JS8Call path, with the selected radio, target, policy,
+use the existing guarded JS8 path, with the selected radio, target, policy,
 and payload visible before a send.
 
 ## Offline operational map
@@ -238,19 +184,7 @@ decision support rather than a guarantee of current propagation or delivery.
 
 ![Offline operational map with station and regional context](docs/images/readme-2.0/operational-map.png)
 
-## Accumulated setup fixes
-
-This release fixes fresh FLRig-only radio saves, supports independent Fast Light
-application choices, and keeps Save and Cancel reachable when application setup
-shows suggestions or validation messages in a compact window. Component-specific
-**Find again…** refreshes discovery; installed application choices and native
-profiles remain separate. Fast Light message/ICS and RX/TX data folders can be
-shared intentionally between radios without blocking configuration. Independent
-control endpoints and native configuration identities still require review.
-
-## Established station tools
-
-CommsPlan includes these established station tools:
+## Offline reference and station setup tools
 
 - **Call Finder:** search offline FCC amateur and GMRS records and Canadian
   ISED amateur records, with optional U.S. and Canadian postal-reference estimates.
@@ -264,13 +198,13 @@ CommsPlan includes these established station tools:
   through radio, application, operating behavior, schedule, and final review.
   Radio and software editors save their own scope, retain the last committed
   view if saving fails, and show Complete, Review, Not checked, Unsaved, or
-  Optional status with a reason. Assign a valid Frequency Plan to follow it automatically after validation;
-  Pause/Resume and per-radio source choices keep operator control explicit.
+  Optional status with a reason. Review scheduling per radio before explicitly
+  enabling it; disable is available from that radio's schedule controls.
 - **Forms Library:** preview selected forms or a folder, then explicitly import
   valid new forms into the station library. Existing duplicates are reported
   and skipped; merely browsing a folder does not copy its files.
-- **Map references:** the native map uses Qt Location and includes bundled
-  worldwide geography for offline use, category and text search, and a saved starting area. Optional license
+- **Map references:** the map includes bundled worldwide geography for offline
+  use, category and text search, and a saved starting area. Optional license
   references can be searched and displayed using postal estimates after their
   source datasets are loaded. A reference is an estimate, not evidence of a
   station's current location or activity.
@@ -280,20 +214,30 @@ CommsPlan includes these established station tools:
 
 ### Release qualification
 
-Native package availability and automated build, install/upgrade and startup
-results are reported on the release page. Those checks do not establish every
+This local 2.1.0 candidate has not been published. Native package qualification,
+installed Linux operator acceptance, native VarAC enforcement, live SWR RF-off,
+live FLAmp RF delivery and sustained Mint performance remain pending.
+
+For published releases, native package availability and automated build,
+install/upgrade and startup results are reported on the release page. Those checks do not establish every
 physical-radio, operating-system or display configuration. Python 3.11 is the
 tested and recommended interpreter; the broader Python 3.10 through 3.13
 compatibility range has not been clean-host qualified in full.
-Production-size Linux Local Nets performance, populated interactive shutdown and the new Plan Builder/Ops two-radio and soak matrix remain unqualified.
+
+A macOS/PySide test covering Compose comment wrapping and preserving oversized
+saved text reproduced a segmentation fault. The cause of an earlier low-zoom
+map grid failure remains unconfirmed after it passed a follow-up run. See the
+[changelog](CHANGELOG.md) for release-specific qualification and limits.
 
 ## Supported systems
 
-| Platform | CommsPlan 2.0 support |
+Package downloads depend on the assets listed for the release you select.
+
+| Platform | Installation options |
 |---|---|
 | Linux amd64 | GitHub Release `.deb`, source install, and guided installer |
 | Windows 10/11 x86-64 | GitHub Release installer and source install |
-| macOS Intel and Apple Silicon | GitHub Release disk images and source install |
+| macOS 15 or later, Intel and Apple Silicon | GitHub Release disk images and source install |
 
 Python **3.10 through 3.13** is accepted by CommsPlan; Python 3.11 is the tested and
 recommended release interpreter. Companion radio applications are installed
@@ -307,40 +251,51 @@ storage and compatibility identities so companion applications and saved
 stations continue to work. Follow the installation guide when upgrading, and
 make a verified backup before the first upgrade.
 
-## Download CommsPlan 2.0.11
+## Download CommsPlan
 
 Use the [CommsPlan release page](https://github.com/N1MAG/CommsPlan/releases/latest)
-for published installers, source archives, checksums, and release notes.
-Choose 2.0.11 only when it is listed as a published release.
-Use only the artifacts actually listed there. Unsigned Windows/macOS packages
-are identified in their filenames and release notes.
+for published installers, source archives, checksums and release notes. The
+release page lists available packages for each platform. Unsigned Windows and
+macOS packages are identified in their filenames and release notes.
 
 Verify downloaded files against the checksums published on the release page.
 
 ## Install or update from the public source release
 
-After v2.0.11 is published, clone the public repository and select that release tag. For an existing
-checkout, fetch the public tag and select it before running the installer.
+Select the exact tag listed on the published release you intend to install.
 Close CommsPlan and its companion applications, use the same application folder
 as the existing installation, and require the final `Installation verified`
 line before launching CommsPlan. A Git pull by itself is not a complete update.
 
+For a first install, clone the public repository. For an update, open a shell in
+your existing clean checkout.
+
 ```bash
 git clone https://github.com/N1MAG/CommsPlan.git
 cd CommsPlan
-git checkout v2.0.11
 ```
 
-For an existing checkout:
+In Bash, including Git Bash, fetch tags and enter the selected published tag
+when prompted:
 
 ```bash
 git fetch origin --tags
-git checkout v2.0.11
+read -r -p "Published release tag, including v: " release_tag
+git switch --detach "refs/tags/$release_tag"
 ```
 
 ### Windows PowerShell
 
-With Git and 64-bit Python 3.11 installed:
+With Git and 64-bit Python 3.11 installed, select the published tag in PowerShell
+if you did not already do so in Git Bash:
+
+```powershell
+git fetch origin --tags
+$releaseTag = Read-Host "Published release tag, including v"
+git switch --detach "refs/tags/$releaseTag"
+```
+
+Once checkout succeeds:
 
 ```powershell
 py -3.11 install-commsplan.py
@@ -360,16 +315,18 @@ python3.11 install-commsplan.py
 
 The guided installer installs required system packages where supported,
 creates CommsPlan's virtual environment, and prepares the desktop launcher.
-Use `setup` for first setup, `update` for a source update, and `desktop` to
-refresh desktop integration after an update, including when an older package
-launcher is still installed. Run these commands from the checked-out 2.0.11
-release:
+Use `setup` to verify/install the checked-out published tag for either a new
+installation or an update. Use `desktop` to refresh desktop integration, including
+when an older package launcher is still installed:
 
 ```bash
 bash install-commsplan.sh setup
-# For a source update: bash install-commsplan.sh update
 # To refresh the desktop launcher: bash install-commsplan.sh desktop
 ```
+
+For a branch installation with a configured upstream, `bash install-commsplan.sh update`
+fast-forwards that branch and verifies it. That command does not apply to the
+detached release-tag checkout above.
 
 See the [installation guide](docs/Installation.md) for distribution details,
 custom paths, repair, update, and uninstall instructions.

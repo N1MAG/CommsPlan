@@ -43,19 +43,19 @@ radio so a change is not accidentally applied to another station profile.
      `127.0.0.1:12345`.
    - **rigctld** uses the Hamlib service's host and port, normally
      `127.0.0.1:4532`. It does not require FLRig.
-   - **JS8Call** selects JS8Call; configure its TCP API connection.
+   - **JS8Call** uses the selected JS8 application for control; configure its TCP API connection.
    - **Manual** leaves frequency control with the operator.
 3. On **Applications**, select only the software this radio uses. FLRig, FLDigi,
    FLMsg, and FLAmp are independent selections. FLRig alone is valid; adding
-   FLDigi is not required for FLRig control. FLDigi alone, JS8Call alone, VarAC
-   alone, any two of FLDigi/JS8Call/VarAC, or all three are valid selections. Selecting software
+   FLDigi is not required for FLRig control. FLDigi alone, JS8 alone, VarAC
+   alone, any two of FLDigi/JS8/VarAC, or all three are valid selections. Selecting software
    here does not install it.
 4. Choose **Configure…** beside each selected application. The form stays inside
    Radio setup; **Back to radio setup** returns to the radio choices. Review the applicable
    executable or launcher, endpoint, native profile or INI, message paths, and
    who starts it. Fields marked **(required)** must be completed before saving
    the radio. Missing or invalid values are explained above the fields. Fresh
-   JS8Call/FLDigi forms propose common API ports `2442`/`7362`; confirm they match
+   JS8 and FLDigi forms propose common API ports `2442` and `7362`, respectively; confirm they match
    the applications' API settings. Use the actual host and port for remote applications. Software
    you start yourself or run remotely does not require a local CommsPlan launcher.
 5. Choose **Apply to radio setup** in each application form to return its settings to the
@@ -72,13 +72,10 @@ it before opening that page. **Cancel** in that handoff keeps the radio draft op
 
 For another radio, the installed executable can be shared, while each radio needs
 its own application instance settings and API connection. The rigctld control
-port is separate from FLDigi's XML-RPC port and JS8Call's TCP API port. Use a
-separate FLDigi settings folder and a distinct JS8Call native profile as needed,
+port is separate from FLDigi's XML-RPC port and your JS8 application's TCP API port. Use a
+separate FLDigi settings folder and a distinct native profile for your JS8 application as needed,
 with endpoints configured to match those applications. Changing a port only in
-CommsPlan does not configure another native instance. Fast Light message/ICS,
-templates, log/check-in and RX/TX data folders may be shared intentionally;
-sharing these data folders does not block configuration. Review which files will
-be common while keeping the correct native identities and endpoints. If Save radio reports an
+CommsPlan does not configure another native instance. If Save radio reports an
 endpoint already assigned to another radio, the current entries remain a draft;
 choose Resume setup, correct the instance settings, and save before choosing
 Radio actions → Use Radio.
@@ -91,7 +88,7 @@ confirmed, keep the current entries open until that problem is resolved.
 On compact displays, actions and band choices wrap. Full validation and recovery
 guidance scroll with the selected section; scroll within it to reach the fields.
 The save/close actions stay outside that field scroll. These accumulated changes
-are covered in the [current setup guidance](/guide/whats-new#station-setup-and-scheduling).
+are covered in the [2.0.7 preview](/guide/whats-new#upcoming-2-0-7-and-setup-fixes).
 
 ## Cancel or recover unfinished setup
 
@@ -118,13 +115,7 @@ are covered in the [current setup guidance](/guide/whats-new#station-setup-and-s
 
 **Find installed…** highlights the search, detected, and selected states with
 text and shared theme colors. A component's Configure form suggests only that
-component. Selecting a suggestion fills that component's application path. Duplicate executable suggestions are collapsed; distinct native profiles remain separate. Selecting a detected path does not verify a radio connection. **Find again…**
-refreshes component discovery. JS8Call executable installations remain choices
-even when no native profile was found; select the intended executable and profile
-separately when there are several. Review suggested message and storage paths
-before applying them. Folder-only tasks use folder controls rather than an
-application search. Save or Cancel an unfinished software edit before changing
-tasks.
+component. Selecting a suggestion fills that component's application path. Duplicate executable suggestions are collapsed; distinct native profiles remain separate. Selecting a detected path does not verify a radio connection.
 
 If an endpoint is genuinely owned by another radio, review the named owner and
 configure the intended separate application instance and port. If FLRig-only
@@ -147,16 +138,18 @@ and review again.
   setup items.
 </div>
 
-## Assign a reviewed Frequency Plan
+## Scheduling requires an explicit review
 
-Review the radio, its applications, the intended plan and source layers, and RF
-Guard before assignment. A valid assigned plan follows automatically after
-validation; there is no separate Enable scheduling step. Manual-only use needs
-no plan. Pause/Resume, Net ownership and per-radio source choices determine when
-scheduled changes may occur, and all transmit/busy and endpoint checks still apply.
+Scheduling remains disabled until you choose to enable it. From the selected
+radio's schedule actions, use **Review & enable scheduling…** and check the
+radio, assigned plan and sources, applications, readiness, and safety state.
+Enable only after that summary matches the station you intend to operate. Choose
+**Disable scheduling** to stop automatic schedule commands for that radio.
+These controls do not bypass transmit/busy protection, endpoint checks, or RF
+Guard.
 
 ## Continue
 
 - [Understand the operating picture](/guide/operating-picture)
-- [See what's new in CommsPlan 2.0.11](/guide/whats-new)
+- [See what's new in CommsPlan 2.0.6](/guide/whats-new)
 - [Install or upgrade](/install/)

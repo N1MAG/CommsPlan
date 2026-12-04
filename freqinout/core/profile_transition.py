@@ -194,55 +194,39 @@ def _database_files(profile, files):
     return result
 
 
-def _inert_schedule_kv_triggers(conn, database, table, column, columns, values):
-    """Recognize built-in triggers only for an unrelated kv value update.
-
-    Generate canonical definitions on empty schema-only tables, never execute
-    source schema SQL or copy profile data. All other triggered writes remain
-    unsupported. The recognized WHEN conditions are false for these keys, so
-    neither approval state nor revision counters may change during relocation.
-    """
-    if database != 'config/freqinout.db' or table != 'kv' or column != 'value' or 'key' not in columns:
+def _inert_message_path_update(conn, table, column, columns, values, new_value):
+    """Recognize only the qualified Settings scheduler guards; no trigger bypass."""
+    if (table != 'kv' or column != 'value' or columns != ['key', 'value']
+            or values[0] != 'message_paths'):
         return False
-    schema = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='kv'").fetchone()
-    # Trigger equality inherits the column's collation. Only the established
-    # plain-text schema is qualified; NOCASE/custom collations, generated keys
-    # and other altered definitions must not turn an 'unrelated' key into a
-    # watched schedule key.
-    if not schema or re.sub(r'\s+', '', schema[0]).lower() != 'createtablekv(keytextprimarykey,valuetext)':
-        return False
-    from freqinout.core.schedule_configuration_cache import CONFIGURATION_KEYS, SETTINGS_TABLES, _DatabaseRevision
-    from freqinout.core.schedule_approval_sources import install_source_revisions, SOURCE_TABLES
-    from freqinout.core.operator_schedule_authorization import ensure_schedule_authorization_schema
-    sensitive = set(CONFIGURATION_KEYS) | {
-        'radio_operator_controls', 'sop_schedule_layer_enabled',
-        'sop_frequency_variant_references', 'operating_groups',
-        'freqplanner_hf_daily_schedule_sets', 'freqplanner_hf_net_schedule_sets',
-    }
-    if values[columns.index('key')] in sensitive:
-        return False
-    try:
-        with closing(sqlite3.connect(':memory:')) as reference:
-            names = set(SETTINGS_TABLES) | set(SOURCE_TABLES)
-            for name in sorted(names):
-                info = conn.execute(f'PRAGMA table_info({_quote(name)})').fetchall()
-                if info:
-                    fields = ','.join(_quote(row[1]) for row in info)
-                    reference.execute(f'CREATE TABLE {_quote(name)} ({fields})')
-            ensure_schedule_authorization_schema(reference)
-            install_source_revisions(reference)
-            reference.commit()
-            revision = _DatabaseRevision(Path('unused'), SETTINGS_TABLES)
-            revision.connection = reference
-            revision._install()
-            expected = dict(reference.execute(
-                "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='kv'"))
-            actual = list(conn.execute(
-                "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='kv'"))
-            return bool(actual) and all(expected.get(name) == sql for name, sql in actual)
-    except sqlite3.Error:
-        # Missing/unsupported schemas remain blocked, never repaired here.
-        return False
+    actual = dict(conn.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='kv'"))
+    from freqinout.core.schedule_approval_sources import install_source_revisions
+    from freqinout.core.schedule_configuration_cache import install_revision_triggers
+    from freqinout.core.operator_schedule_authorization import operator_control_trigger_definitions
+    with closing(sqlite3.connect(':memory:')) as reference:
+        reference.execute('CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT)')
+        install_source_revisions(reference)
+        install_revision_triggers(reference, ('kv',))
+        for definition in operator_control_trigger_definitions().values():
+            reference.execute(definition)
+        expected = dict(reference.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='kv'"))
+        if actual != expected:
+            return False
+        for definition in expected.values():
+            if 'AFTER UPDATE' not in definition:
+                continue
+            condition = re.search(r'\bWHEN\s+(.*?)\s+BEGIN\b', definition, re.S)
+            if condition is None:
+                return False
+            # Evaluate only exact owner-generated predicates; no profile SQL is
+            # executed in this reference database and trigger bodies never run.
+            active = reference.execute(
+                'WITH OLD(key,value) AS (VALUES(?,?)), NEW(key,value) AS (VALUES(?,?)) '
+                'SELECT (' + condition.group(1) + ') FROM OLD,NEW',
+                (values[0], values[1], values[0], new_value)).fetchone()[0]
+            if active:
+                return False
+    return True
 
 
 def _inspect_paths(profile, source, destination, files, *, write=False, ignored_manifest_rows=()):
@@ -293,15 +277,20 @@ def _inspect_paths(profile, source, destination, files, *, write=False, ignored_
                             before = len(changes)
                             new = _transform(value, field, source, destination, targets, changes, blockers, f'{name}:{table}:row:{record[0] if rowid else "key"}:{column}', external, regular_files=files)
                             if len(changes) > before:
-                                triggered = conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name=?", (table,)).fetchone()
-                                if not rowid or (triggered and not _inert_schedule_kv_triggers(
-                                        conn, name, table, column, columns, values)):
+                                updated = json.dumps(new, ensure_ascii=False) if encoded else new
+                                triggered = conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name=? LIMIT 1", (table,)).fetchone()
+                                inert = (rowid and name == 'config/freqinout.db' and triggered
+                                         and _inert_message_path_update(conn, table, column, columns, values, updated))
+                                if not rowid or (triggered and not inert):
                                     blockers.append(f'{name}:{table}: triggers/row identity require review')
                                 elif write:
                                     if blockers:
                                         raise cold.MigrationError('Path blockers found during write; database transaction rolled back.')
+                                    before_changes = conn.total_changes
                                     conn.execute(f'UPDATE {_quote(table)} SET {_quote(column)}=? WHERE rowid=?',
-                                                 (json.dumps(new, ensure_ascii=False) if encoded else new, record[0]))
+                                                 (updated, record[0]))
+                                    if inert and conn.total_changes != before_changes + 1:
+                                        raise cold.MigrationError('Unexpected trigger effects; copied path update rolled back.')
                 if write and conn.execute('PRAGMA foreign_key_check').fetchone():
                     raise cold.MigrationError('Path changes violate foreign-key consistency; transaction rolled back.')
     for name in files:

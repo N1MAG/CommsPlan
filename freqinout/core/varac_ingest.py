@@ -869,7 +869,8 @@ def _mirror_varac_condition_alerts(
             source_family="VarAC",
             source_app=source_label or source_key,
             received_utc=ts_utc,
-        ):
+                conn=conn,
+            ):
             upsert_observation_conn(conn, observation)
             count += 1
         return count
@@ -987,11 +988,12 @@ def ingest_varac(
             cols: str,
             *,
             fallbacks: Optional[Iterable[str]] = None,
+            row_limit: Optional[int] = None,
         ) -> tuple[list[tuple], str]:
             if not _table_exists(varac_conn, table):
                 _note_table(table)
                 return [], cols
-            last_id = 0 if force else _get_last_id(local_conn, table, source_key)
+            last_id = 0 if force and row_limit is None else _get_last_id(local_conn, table, source_key)
             rows: list[tuple] = []
             used_cols = cols
             candidates = [cols]
@@ -1000,8 +1002,8 @@ def ingest_varac(
             for candidate in candidates:
                 try:
                     cur_varac.execute(
-                        f"SELECT {candidate} FROM {table} WHERE id > ? ORDER BY id ASC",
-                        (last_id,),
+                        f"SELECT {candidate} FROM {table} WHERE id > ? ORDER BY id ASC" + (" LIMIT ?" if row_limit else ""),
+                        (last_id, row_limit) if row_limit else (last_id,),
                     )
                     rows = cur_varac.fetchall()
                     used_cols = candidate
@@ -1340,13 +1342,22 @@ def ingest_varac(
                     source_label=ingest_source_label,
                 )
 
-        # CQ/Beacon stats
+        # CQ/Beacon stats. VarAC17 omits is_deleted on this table; retain
+        # the existing row shape with NULL for genuinely optional columns.
+        from freqinout.core.varac_station_activity import mirror_cq_activity, parse_activity_time
+        cq_fields = ("id", "guid", "cqframe_time", "cqframe_type_id", "frequency", "band",
+                     "bandwidth", "from_callsign", "snr", "slot", "data", "locator",
+                     "is_emcomm", "instance_id", "is_deleted")
+        cq_native_columns = {row[1] for row in varac_conn.execute("PRAGMA table_info(cqframe)")}
+        cq_projection = ", ".join(
+            name if name in cq_native_columns else "NULL AS " + name for name in cq_fields
+        ) if {"id", "cqframe_time", "from_callsign"} <= cq_native_columns else ", ".join(cq_fields)
         cq_rows, cq_cols = fetch_rows(
             "cqframe",
-            "id, guid, cqframe_time, cqframe_type_id, frequency, band, bandwidth, from_callsign, snr, slot, data, locator, is_emcomm, instance_id, is_deleted",
+            cq_projection,
             fallbacks=[
                 "id, guid, cqframe_time, frequency, band, from_callsign, snr, is_deleted",
-            ],
+            ], row_limit=250,
         )
         cq_has_details = "cqframe_type_id" in cq_cols and "is_emcomm" in cq_cols
         for r in cq_rows:
@@ -1385,7 +1396,7 @@ def ingest_varac(
             if is_deleted:
                 continue
             from_call = _clean_call(from_callsign)
-            ts_val = _parse_dt(cqframe_time)
+            ts_val = parse_activity_time(cqframe_time)
             freq_hz = float(frequency) if frequency not in (None, "") else None
             band_val = (band or "").strip().upper() or _hz_to_band(freq_hz)
             cqframe_type = cq_type_lut.get(cqframe_type_id, "")
@@ -1393,7 +1404,7 @@ def ingest_varac(
                 snr_val = float(snr) if snr not in (None, "") else None
             except Exception:
                 snr_val = None
-            if from_call:
+            if from_call and ts_val > 0:
                 _update_stats(stats, from_call, ts_val, band_val, freq_hz, snr_val, "cqframe")
                 if is_emcomm:
                     _update_traits(traits, from_call, is_emcomm=True)
@@ -1424,6 +1435,24 @@ def ingest_varac(
                 ),
             )
             _note_table("cqframe", written=1)
+
+        # Source-scoped station activity has its own bounded recovery cursor.
+        # Never relabel the legacy global native-id mirror as a receiving radio.
+        profile = getattr(settings, "profile", {})
+        profile = profile if isinstance(profile, dict) else {}
+        def remember_cq_activity(call, stamp, band, freq, snr):
+            frequency = _to_float(freq)
+            _update_stats(stats, _clean_call(call), stamp,
+                          str(band or "").strip().upper() or _hz_to_band(frequency),
+                          frequency, _to_float(snr), "cqframe")
+
+        mirror_cq_activity(
+            local_conn, varac_conn, source_key=source_key,
+            source_label=ingest_source_label or "VarAC source",
+            radio_id=str(profile.get("id") or ""),
+            radio_label=str(profile.get("name") or ""), parse_time=parse_activity_time,
+            on_event=remember_cq_activity,
+        )
 
         # QSO SNR report history for propagation confidence/trends.
         for r in fetch_rows(
@@ -1537,6 +1566,7 @@ def ingest_varac(
                     last_freq_hz=excluded.last_freq_hz,
                     last_snr=excluded.last_snr,
                     last_source=excluded.last_source
+                WHERE excluded.last_seen_ts > COALESCE(varac_callsign_stats.last_seen_ts, 0)
                 """,
                 (
                     cs,

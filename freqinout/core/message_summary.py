@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from freqinout.core.message_status import message_status_label
+
 import datetime
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Protocol, Sequence
@@ -108,48 +110,54 @@ def message_summary_from_row(
     """Build the source-neutral inbox projection from an existing message row."""
     payload = getattr(row, "payload", None)
     source_family = _semantic_source_family(row, payload)
-    source_label = message_source_label(source_family)
+    local_ncs = is_local_ncs_report(payload, source_family=source_family, message_type=getattr(row, "msg_type", ""))
+    metadata = local_ncs_metadata(payload) if local_ncs else {}
+    source_label = message_source_label("local_ncs" if local_ncs else source_family)
     form_type = str(getattr(row, "msg_type", "") or "").strip()
     status = str(getattr(row, "status", "") or "").strip().upper()
     topics = tuple(str(t or "").strip() for t in getattr(row, "topics", ()) if str(t or "").strip())
-    event_ts = _event_ts(row, payload)
+    event_ts = _float(getattr(payload, "event_ts", 0.0)) if local_ncs else _event_ts(row, payload)
     received_ts = _float(getattr(row, "rcv_ts", 0.0))
     from_call = _clean_call(getattr(row, "from_call", ""))
     to_target = _clean_target(getattr(row, "to_call", ""))
-    group = _group_from_payload_or_target(payload, to_target)
+    group = local_ncs_report_group(payload) if local_ncs else _group_from_payload_or_target(payload, to_target)
     subject = _subject_from_row(row, payload)
     summary = _summary_from_row(row, payload, subject)
-    map_hint = _map_hint_from_payload(payload)
-    actions = _actions_for_row(row, payload, map_hint)
+    if local_ncs and not getattr(payload, "display_summary", ""):
+        summary = _collapse(getattr(payload, "summary", "") or getattr(payload, "body_preview", "") or subject, limit=180)
+    map_hint = _map_hint_from_payload(payload, local_ncs=local_ncs)
+    actions = _actions_for_row(row, payload, map_hint, local_ncs=local_ncs)
     provenance = MessageProvenance(
         source_family=source_family,
         source_label=source_label,
         source_ref=_source_ref(row, payload),
-        adapter_label=_adapter_label(source_family, payload),
+        adapter_label=_adapter_label("local_ncs" if local_ncs else source_family, payload),
         radio_short_name=str(radio_short_name or _radio_short_name_from_payload(payload)).strip(),
         freshness_label=_freshness_label(event_ts or received_ts, now_ts=now_ts),
         trust_label=_trust_label(row, payload, source_family),
-        confidence_label=_confidence_label(payload),
+        confidence_label=str(metadata.get("confirmed_state") or "") if local_ncs else _confidence_label(payload),
         is_rf_only=source_family in {"js8", "spotter", "commstat", "flmsg", "flamp"},
         is_local=source_family in {"local_report"},
         is_relayed=bool(str(getattr(payload, "relay_via", "") or "").strip()),
         is_imported=source_family in {"spotter", "sitrep", "commstat"} and bool(_source_ref(row, payload)),
         is_internet_backed=False,
     )
-    severity = _severity(row, payload, status=status, actionable=bool(getattr(row, "actionable", False)))
+    severity = (_local_ncs_severity(payload, metadata, status) if local_ncs else
+                _severity(row, payload, status=status, actionable=bool(getattr(row, "actionable", False))))
+    stable_id = str(getattr(payload, "message_id", "") or "") if local_ncs else ""
     return MessageSummary(
         source_family=source_family,
         source_label=source_label,
-        stable_id=_stable_id(row, payload, source_family),
+        stable_id=stable_id or _stable_id(row, payload, source_family),
         received_ts=received_ts,
-        event_ts=event_ts or received_ts,
+        event_ts=event_ts if local_ncs else event_ts or received_ts,
         from_call=from_call,
         to_target=to_target,
         group=group,
         subject=subject,
         summary=summary,
         form_type=form_type,
-        status=status,
+        status=message_status_label(status),
         severity=severity,
         topics=topics,
         search_text=str(getattr(row, "search_text", "") or "").strip(),
@@ -210,7 +218,9 @@ def filter_message_summaries(
     for summary in summaries:
         if not include_hidden and not summary.visible_by_default:
             continue
-        if family and normalize_message_source_family(summary.source_family) != family:
+        if family == "local_ncs" and summary.source_label != "Local NCS":
+            continue
+        if family and family != "local_ncs" and normalize_message_source_family(summary.source_family) != family:
             continue
         if topic_text and topic_text not in {str(t or "").strip().lower() for t in summary.topics}:
             continue
@@ -255,6 +265,7 @@ def normalize_message_source_family(value: object) -> str:
         "local_mesh": "mesh",
         "local": "local_report",
         "local_report": "local_report",
+        "local ncs": "local_ncs",
     }
     return aliases.get(text, text or "message")
 
@@ -271,12 +282,16 @@ def message_source_label(source_family: object) -> str:
         "commstat": "CommStat",
         "mesh": "Mesh",
         "local_report": "Local Report",
+        "local_ncs": "Local NCS",
     }.get(family, str(source_family or "Message").strip() or "Message")
 
 
 def _semantic_source_family(row: object, payload: object) -> str:
     """Separate CommStat from the legacy mixed sitrep projection family."""
 
+    family = normalize_message_source_family(getattr(row, "origin", "") or getattr(payload, "source_family", ""))
+    if family == "local_report":
+        return family
     for value in (
         getattr(payload, "display_type", "") if payload is not None else "",
         getattr(payload, "source_family_label", "") if payload is not None else "",
@@ -285,13 +300,53 @@ def _semantic_source_family(row: object, payload: object) -> str:
     ):
         if "commstat" in str(value or "").strip().casefold():
             return "commstat"
-    return normalize_message_source_family(getattr(row, "origin", ""))
+    return family
 
 
-def _actions_for_row(row: MessageSummaryRowLike, payload: object, map_hint: MessageMapHint) -> MessageActionValidity:
+def local_ncs_metadata(payload: object) -> Mapping[str, object]:
+    entities = getattr(payload, "entities", None)
+    local = entities.get("local_ncs") if isinstance(entities, Mapping) else None
+    return local if isinstance(local, Mapping) else {}
+
+
+def is_local_ncs_report(payload: object, *, source_family: object = "", message_type: object = "") -> bool:
+    family = normalize_message_source_family(getattr(payload, "source_family", "") or source_family)
+    if family != "local_report":
+        return False
+    kind = str(getattr(payload, "message_type", "") or message_type).strip().upper()
+    return kind == "LOCAL_NCS_REPORT" or str(local_ncs_metadata(payload).get("source_app") or "").strip().casefold() == "local ncs"
+
+
+def local_ncs_report_group(payload: object) -> str:
+    return _clean_target(getattr(payload, "report_group", "")) or _clean_target(getattr(payload, "group", ""))
+
+
+def local_ncs_reported_condition(metadata: Mapping[str, object]) -> str:
+    value = str(metadata.get("reported_condition") or "").strip().lower()
+    return value if value in {"red", "yellow", "green"} else ""
+
+
+def local_ncs_effective_priority(metadata: Mapping[str, object]) -> str:
+    captured = str(metadata.get("priority") or "").strip().upper()
+    if captured in {"PRIORITY", "EMERGENCY"} or local_ncs_reported_condition(metadata) in {"red", "yellow"}:
+        return "priority"
+    return "routine"
+
+
+def _local_ncs_severity(payload: object, metadata: Mapping[str, object], status: str) -> str:
+    if (_int(getattr(payload, "flag_state", 0)) == 1
+            or local_ncs_reported_condition(metadata) == "red"
+            or str(metadata.get("priority") or "").strip().upper() == "EMERGENCY"):
+        return "urgent"
+    if local_ncs_effective_priority(metadata) == "priority":
+        return "important"
+    return "watch" if status in {"NEW", "UNREAD"} else "routine"
+
+
+def _actions_for_row(row: MessageSummaryRowLike, payload: object, map_hint: MessageMapHint, *, local_ncs: bool = False) -> MessageActionValidity:
     family = normalize_message_source_family(getattr(row, "origin", ""))
-    can_open_native = isinstance(payload, FileRecord) or family in {"varac", "js8", "spotter"}
-    can_reply = family in {"js8", "spotter", "varac", "commstat", "local_report"}
+    can_open_native = local_ncs or isinstance(payload, FileRecord) or family in {"varac", "js8", "spotter"}
+    can_reply = not local_ncs and family in {"js8", "spotter", "varac", "commstat", "local_report"}
     can_delete = family in {"js8", "spotter", "varac", "bbs", "flmsg", "flamp", "commstat", "sitrep"}
     can_map = not bool(map_hint.unavailable_reason)
     disabled = ""
@@ -308,9 +363,9 @@ def _actions_for_row(row: MessageSummaryRowLike, payload: object, map_hint: Mess
     )
 
 
-def _map_hint_from_payload(payload: object) -> MessageMapHint:
-    state = _state_from_payload(payload)
-    grid = _grid_from_payload(payload)
+def _map_hint_from_payload(payload: object, *, local_ncs: bool = False) -> MessageMapHint:
+    state = str(local_ncs_metadata(payload).get("affected_state") or "").strip().upper() if local_ncs else _state_from_payload(payload)
+    grid = "" if local_ncs else _grid_from_payload(payload)
     if state or grid:
         precision = "grid" if grid else "state"
         return MessageMapHint(state=state, grid=grid, precision=precision)
@@ -325,7 +380,7 @@ def _severity(row: MessageSummaryRowLike, payload: object, *, status: str, actio
         return "urgent"
     if actionable or alert == "yellow" or overall == "yellow":
         return "important"
-    if status == "NEW":
+    if status in {"NEW", "UNREAD"}:
         return "watch"
     return "routine"
 
@@ -368,6 +423,8 @@ def _event_ts(row: MessageSummaryRowLike, payload: object) -> float:
 
 
 def _source_ref(row: MessageSummaryRowLike, payload: object) -> str:
+    if is_local_ncs_report(payload, source_family=getattr(row, "origin", "")):
+        return str(getattr(payload, "canonical_key", "") or getattr(payload, "source_ref", "") or "").strip()
     for attr in ("source_key", "report_key", "artifact_key", "guid", "source_path"):
         value = str(getattr(payload, attr, "") or "").strip()
         if value:
@@ -410,6 +467,11 @@ def _source_metadata(payload: object) -> Mapping[str, object]:
         "source_count",
     )
     out = {key: getattr(payload, key) for key in keys if hasattr(payload, key)}
+    intelligence = getattr(payload, 'intelligence', None)
+    if isinstance(intelligence, Mapping):
+        out['intelligence'] = intelligence
+    if is_local_ncs_report(payload):
+        out['local_ncs'] = local_ncs_metadata(payload)
     if isinstance(payload, FileRecord):
         out.update({"path": str(payload.path), "mtime": payload.mtime, "size": payload.size})
     return out
@@ -424,6 +486,9 @@ def _subject_from_row(row: MessageSummaryRowLike, payload: object) -> str:
 
 
 def _summary_from_row(row: MessageSummaryRowLike, payload: object, subject: str) -> str:
+    display = str(getattr(payload, "display_summary", "") or "").strip()
+    if display:
+        return display
     for attr in ("body_text", "remarks_text", "body", "decoded_text", "raw_text", "brevity_summary"):
         value = str(getattr(payload, attr, "") or "").strip()
         if value:

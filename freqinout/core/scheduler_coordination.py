@@ -532,6 +532,7 @@ class EndpointResult:
     ) -> "EndpointResult":
         normalized_status = str(status or "").strip().lower().replace(" ", "_")
         allowed = {
+            "observed_targets_match",
             "applied_and_verified",
             "applied_unverified",
             "readback_mismatch",

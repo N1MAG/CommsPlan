@@ -13,6 +13,7 @@ from pathlib import Path
 import time
 import datetime
 import html
+import sqlite3
 import weakref
 
 from PySide6.QtCore import QObject, Signal
@@ -116,6 +117,7 @@ SELECTORS = (
     "_effective_prop_mode",
     "_implicit_map_observation_focus_enabled",
     "_map_advanced_scope_filter",
+    "_map_activity_criteria",
     "_map_advanced_source_filter",
     "_map_advanced_state_filter",
     "_map_advanced_status_filter",
@@ -181,6 +183,8 @@ _load_observation_operational_reports
 _load_observed_band_presence
 _load_operator_activity_summary
 _load_operator_history
+_load_map_station_activity
+_map_activity_station_points
 _load_peer_schedule_presence
 _load_recent_calls
 _load_recent_calls_by_band
@@ -194,6 +198,7 @@ _load_spotter_weather_reports
 _load_varac_links
 _load_varac_stats
 _map_advanced_filters_signature
+_map_activity_criteria
 _map_auto_fit_requested
 _map_band_filter_signature
 _map_callsign_base
@@ -366,6 +371,7 @@ class MapReadRequest:
     band: object
     mesh_recent: bool
     preserve_view: object = True
+    as_of_utc: str = ""
 
 
 @dataclass(frozen=True)
@@ -378,6 +384,42 @@ class MapReadResult:
     badge: tuple = ()
     error: str = ''
     elapsed_ms: float = 0.0
+    error_kind: str = ''
+    failed_stage: str = ''
+    stage_timings: tuple[tuple[str, float], ...] = ()
+
+
+def _map_read_error_kind(exc: BaseException, *, deadline: float | None, now: float) -> str:
+    """Classify bounded cause chains without including exception data in diagnostics."""
+    chain = []
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen and len(chain) < 16:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    for cause in chain:
+        if isinstance(cause, sqlite3.Error):
+            code = getattr(cause, 'sqlite_errorcode', None)
+            base_code = (code & 0xff) if isinstance(code, int) else None
+            message = str(cause).strip().lower()
+            if message == 'map read time budget exceeded' or (
+                deadline is not None and now >= deadline
+                and (base_code == sqlite3.SQLITE_INTERRUPT or message == 'interrupted')
+            ):
+                return 'timeout'
+    for cause in chain:
+        if isinstance(cause, sqlite3.Error):
+            code = getattr(cause, 'sqlite_errorcode', None)
+            base_code = (code & 0xff) if isinstance(code, int) else None
+            message = str(cause).strip().lower()
+            if base_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or (
+                isinstance(cause, sqlite3.OperationalError)
+                and (message in {'database is locked', 'database is busy', 'database table is locked', 'database schema is locked'}
+                     or message.startswith(('database table is locked:', 'database schema is locked:')))
+            ):
+                return 'busy'
+    return 'hard'
 
 
 @dataclass(frozen=True)
@@ -434,18 +476,39 @@ class MapReadEngine:
 
     def __call__(self, request):
         started = time.monotonic()
+        stage_started = started
+        stage = 'validation'
+        timings = []
+        budget = None
+
+        def next_stage(name):
+            nonlocal stage, stage_started
+            current = time.monotonic()
+            timings.append((stage, round(max(0.0, (current - stage_started) * 1000), 3)))
+            stage, stage_started = name, current
+
+        def stage_timings():
+            return tuple(timings + [(stage, round(max(0.0, (time.monotonic() - stage_started) * 1000), 3))])
+
         try:
             with map_read_budget() as budget:
                 from freqinout.gui.stations_map_tab import StationsMapTab, PROP_DEFAULT_PROFILES
-                from freqinout.core.propagation_service import PropagationService
+                from freqinout.core.propagation_service import propagation_service_for_profile
                 db_path = get_config_dir() / 'config' / 'freqinout_nets.db'
                 # Missing/corrupt databases must not become successful empty maps.
                 with connect_sqlite_readonly(db_path, timeout=0.1) as conn:
                     conn.execute('SELECT name FROM sqlite_master LIMIT 1').fetchone()
                     from freqinout.core.observation_store import _validate_observation_read_schema
                     _validate_observation_read_schema(conn, db_path)
+                next_stage('context')
                 ctx = _DomainContext()
                 ctx.__dict__.update(deepcopy(request.state))
+                from freqinout.core.observation_time import parse_observation_utc
+                ctx._map_as_of_utc = (parse_observation_utc(request.as_of_utc) if request.as_of_utc
+                                      else datetime.datetime.now(datetime.timezone.utc))
+                if ctx._map_as_of_utc is None:
+                    raise ValueError("Invalid map snapshot asOf")
+                ctx._map_as_of_ts = ctx._map_as_of_utc.timestamp()
                 ctx.settings = request.settings
                 ctx.theme = request.theme
                 ctx.combo_signatures = request.combo_signatures
@@ -464,24 +527,24 @@ class MapReadEngine:
                     self._cache_key = cache_key
                 ctx._query_cache = self._query_cache
                 ctx._map_query_cache = self._map_query_cache
-                month = datetime.datetime.now(datetime.timezone.utc).month
+                month = ctx._map_as_of_utc.month
                 if self._prop_service is None or month != self._prop_month:
                     self._prop_month = month
-                    base = Path(__file__).resolve().parents[2]
-                    self._prop_service = PropagationService(
-                        default_profiles=PROP_DEFAULT_PROFILES,
-                        profiles_path=base / 'config/propagation/prop_profiles.json',
-                        climatology_db_path=base / 'config/propagation/prop_climatology.db',
-                        outcome_db_path=db_path, db_index_mode='floor5', climatology_month=month)
+                    self._prop_service = propagation_service_for_profile(
+                        default_profiles=PROP_DEFAULT_PROFILES, config_dir=db_path.parent,
+                        climatology_month=month)
+                self._prop_service.begin_forecast(ctx._map_as_of_utc)
                 ctx._prop_service = self._prop_service
                 ctx.badge = ()
                 ctx.payload = None
+                next_stage('history')
                 if not request.state.get('_initial_data_loaded', False):
                     ctx._load_operator_history()
                 if ctx._now_reachable_enabled:
                     ctx._now_reachable_meta = ctx._compute_now_reachable_snapshot()
                     ctx._now_reachable_callsigns = set(ctx._now_reachable_meta)
                 if request.kind == 'inspector':
+                    next_stage('inspector')
                     payload = ctx._map_selected_payload
                     summary = ctx._map_detail_clean_text(payload.get('summary') or '', multiline=True)
                     inspector = (ctx._map_selected_detail_html(payload, summary=summary) + _home_guidance_html(ctx, payload),
@@ -489,13 +552,28 @@ class MapReadEngine:
                                  ctx._map_selected_paths_html(payload), ctx._map_selected_messages_html(payload))
                     budget.raise_if_failed()
                     return MapReadResult(request.generation, request.kind, inspector=inspector,
-                                         elapsed_ms=(time.monotonic()-started)*1000)
+                                         elapsed_ms=(time.monotonic()-started)*1000, stage_timings=stage_timings())
+                next_stage('payload')
                 ctx._map_schedule_freqs = ctx._daily_schedule_freqs()
                 ctx._build_map_payload(request.preserve_view)
                 budget.raise_if_failed()
                 if ctx.payload is None:
                     raise RuntimeError('Map builder returned no projection')
-                scoped_payload = dict(ctx.payload, _geographic_country=request.state.get('_map_geographic_country', ''))
+                next_stage('serialization')
+                snapshot_context = {
+                    'generation': request.generation,
+                    'as_of_utc': ctx._map_as_of_utc.isoformat(),
+                    'mode': request.selectors.get('_current_map_mode_key', 'all'),
+                    'topic': request.selectors.get('_selected_map_topic_filter', ''),
+                    'group': request.selectors.get('_selected_map_group_filter', ''),
+                    'source': request.selectors.get('_map_advanced_source_filter', ''),
+                    'age_seconds': int(request.state.get('recency_seconds', 0) or 0),
+                    'selectors': deepcopy(request.selectors),
+                    'combo_signatures': deepcopy(request.combo_signatures),
+                    'band': deepcopy(request.band),
+                }
+                scoped_payload = dict(ctx.payload, _snapshot_context=snapshot_context,
+                                      _geographic_country=request.state.get('_map_geographic_country', ''))
                 projection = StationsMapTab._serialize_map_projection_snapshot(request.generation, scoped_payload)
                 budget.raise_if_failed()
                 if projection.error:
@@ -503,8 +581,12 @@ class MapReadEngine:
                 if budget.capped:
                     ctx._map_link_status_detail += " Recent evidence capped: " + ", ".join(sorted(budget.capped)) + "."
                 state = {name: deepcopy(getattr(ctx, name)) for name in OUTPUT_FIELDS if hasattr(ctx, name)}
-                return MapReadResult(request.generation, request.kind, projection=deepcopy(projection),
-                                     state=state, badge=ctx.badge, elapsed_ms=(time.monotonic()-started)*1000)
+                detached_projection = deepcopy(projection)
+                # Copying retained state is part of the same worker deadline.
+                budget.raise_if_failed()
+                return MapReadResult(request.generation, request.kind, projection=detached_projection,
+                                     state=state, badge=ctx.badge, elapsed_ms=(time.monotonic()-started)*1000,
+                                     stage_timings=stage_timings())
         except Exception as exc:
             # Do not retain partial/empty cache entries from a failed loader.
             self._query_cache.clear()
@@ -512,7 +594,10 @@ class MapReadEngine:
             self._prop_service = None
             self._prop_month = None
             return MapReadResult(request.generation, request.kind, error=str(exc),
-                                 elapsed_ms=(time.monotonic()-started)*1000)
+                                 elapsed_ms=(time.monotonic()-started)*1000,
+                                 error_kind=_map_read_error_kind(exc, deadline=getattr(budget, 'deadline', None),
+                                                                 now=time.monotonic()),
+                                 failed_stage=stage, stage_timings=stage_timings())
 
 
 class MapReadLane(QObject):
@@ -548,7 +633,7 @@ class MapReadLane(QObject):
             try:
                 result = done.result()
             except Exception as exc:
-                result = MapReadResult(snapshot.generation, snapshot.kind, error=str(exc))
+                result = MapReadResult(snapshot.generation, snapshot.kind, error=str(exc), error_kind='hard')
             try:
                 lane._completed.emit(result)
             except RuntimeError:

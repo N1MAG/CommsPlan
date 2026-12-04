@@ -10,6 +10,8 @@ from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Mapping
+from threading import Event
+import inspect
 
 from freqinout.core.resource_catalog_models import (
     CatalogSource,
@@ -17,22 +19,12 @@ from freqinout.core.resource_catalog_models import (
     NetDirectoryEntry,
     NetDirectorySession,
     ResourceUsage,
+    ResourceCatalogSnapshot,
 )
 from freqinout.core.resource_catalog_store import MAX_RESULTS, ResourceCatalogStore
 
 
 _RESOURCE_SNAPSHOT_WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="resource-catalog-snapshot")
-
-
-@dataclass(frozen=True)
-class ResourceCatalogSnapshot:
-    sources: Mapping[str, CatalogSource]
-    frequencies: tuple[FrequencyResource, ...]
-    entries: tuple[NetDirectoryEntry, ...]
-    sessions_by_entry: Mapping[str, tuple[NetDirectorySession, ...]]
-    frequency_usage: Mapping[str, ResourceUsage]
-    entry_usage: Mapping[str, ResourceUsage]
-    session_usage: Mapping[str, ResourceUsage]
 
 
 @dataclass(frozen=True)
@@ -76,21 +68,32 @@ class ResourceCatalogSnapshotService:
         self._loader = loader
         self._generation = 0
         self._pending: dict[int, Future[ResourceCatalogSnapshot]] = {}
+        self._closed = False
+        self._cancel_events: dict[int, Event] = {}
 
     @property
     def generation(self) -> int:
         return self._generation
 
     def request(self, *, loader=None) -> int:
+        if self._closed:
+            raise RuntimeError("Resource snapshot service is closed")
         self._generation += 1
         generation = self._generation
+        for event in self._cancel_events.values():
+            event.set()
         # Coalesce generations that have not started.  An already-running
         # read is allowed to finish, while only the newest queued refresh is
         # retained for this view.
         for prior_generation, prior_future in tuple(self._pending.items()):
             if prior_future.cancel():
                 del self._pending[prior_generation]
-        self._pending[generation] = _RESOURCE_SNAPSHOT_WORKERS.submit(loader or self._loader, self._store)
+                self._cancel_events.pop(prior_generation, None)
+        event = Event()
+        self._cancel_events[generation] = event
+        chosen = loader or self._loader
+        kwargs = {"cancelled": event.is_set} if "cancelled" in inspect.signature(chosen).parameters else {}
+        self._pending[generation] = _RESOURCE_SNAPSHOT_WORKERS.submit(chosen, self._store, **kwargs)
         return generation
 
     def take_latest(self) -> SnapshotCompletion | None:
@@ -99,6 +102,7 @@ class ResourceCatalogSnapshotService:
             if not future.done():
                 continue
             del self._pending[generation]
+            self._cancel_events.pop(generation, None)
             if generation != self._generation:
                 continue
             try:
@@ -112,6 +116,17 @@ class ResourceCatalogSnapshotService:
         # Completion can happen between a caller's poll and this idle check;
         # looking only for running futures would strand that result forever.
         return bool(self._pending)
+
+    def close(self) -> None:
+        """Invalidate publications and cancel work that has not started."""
+        self._closed = True
+        self._generation += 1
+        for event in self._cancel_events.values():
+            event.set()
+        for future in self._pending.values():
+            future.cancel()
+        self._pending.clear()
+        self._cancel_events.clear()
 
 
 def filter_frequencies(snapshot: ResourceCatalogSnapshot, *, search: str, service: str | None, active: bool | None) -> tuple[FrequencyResource, ...]:

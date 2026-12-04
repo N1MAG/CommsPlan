@@ -19,6 +19,52 @@ _BR_TAG = re.compile(r"<\s*br\s*/?\s*>", re.IGNORECASE)
 _TAG = re.compile(r"<[^>]*>")
 
 
+def normalize_selection_payload(payload: Mapping[str, object], kind: str = "") -> dict[str, object]:
+    """Copy selection evidence with one marker kind and station status vocabulary.
+
+    Explicit payload type wins over the rendered kind: an event may contain
+    station fields without being a station.  Values remain plain evidence;
+    consumers must escape them at an HTML boundary.
+    """
+    result = dict(payload)
+    selected_kind = next(
+        (text for value in (payload.get("type"), payload.get("_map_item_kind"), kind, payload.get("kind"))
+         if (text := str(value or "").strip().lower())),
+        "",
+    )
+    if selected_kind:
+        result["type"] = selected_kind
+        result["_map_item_kind"] = selected_kind
+    if selected_kind != "station":
+        return result
+
+    status = str(payload.get("spotter_status_key") or "unknown").strip().lower()
+    labels = {
+        "red": "Not Functioning",
+        "yellow": "Partially Functioning",
+        "green": "Functioning",
+        "unknown": "Unknown",
+        "stale": "Stale",
+    }
+    if status not in labels:
+        status = "unknown"
+    result["status"] = status
+    # An unknown marker must not inherit a contradictory success label.
+    result["status_label"] = (payload.get("spotter_status_label") or labels[status]) if status != "unknown" else labels[status]
+    for target, source in (
+        ("status_source", "spotter_status_source"),
+        ("status_ts", "spotter_status_ts"),
+        ("status_age", "spotter_status_age"),
+    ):
+        value = payload.get(source)
+        result[target] = "" if value is None else value
+    summary = payload.get("spotter_status_summary")
+    if summary is None or summary == "":
+        summary = payload.get("spotter_status_brevity")
+    result["status_summary"] = "" if summary is None else summary
+    return result
+
+
 def plain_tooltip_text(value: object, *, max_lines: int = _MAX_LINES) -> str:
     """Return bounded plain text from legacy tooltip-shaped input.
 

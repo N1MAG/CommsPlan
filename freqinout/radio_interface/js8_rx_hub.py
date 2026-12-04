@@ -164,6 +164,11 @@ class JS8RxHub(QObject):
         self._software_status = SoftwareStatusService(settings if settings is not None else SettingsManager())
 
     @classmethod
+    def existing(cls, host: str, port: int) -> "JS8RxHub | None":
+        """Return the existing endpoint hub without constructing Qt objects."""
+        return cls._instances.get((host, int(port)))
+
+    @classmethod
     def instance(cls, host: Optional[str] = None, port: Optional[int] = None, *, settings=None) -> "JS8RxHub":
         host_txt = str(host or "127.0.0.1").strip() or "127.0.0.1"
         port_num = int(port or 2442)

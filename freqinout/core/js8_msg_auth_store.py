@@ -37,6 +37,7 @@ def save_msg_auth_key(
     values: Mapping[str, Any],
     *,
     db_path: Optional[Path] = None,
+    expected_reference: Optional[Mapping[str, Any]] = None,
 ) -> int:
     path = Path(db_path) if db_path is not None else default_expect_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -56,6 +57,9 @@ def save_msg_auth_key(
     conn = connect_sqlite(path)
     try:
         _ensure_js8_expect_tables(conn)
+        if expected_reference is not None:
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
         explicit_id = int(values.get("id", 0) or 0)
         row = None
         if explicit_id > 0:
@@ -71,6 +75,8 @@ def save_msg_auth_key(
                 """,
                 (group_name, callsign, str(values.get("label", "") or "").strip(), key_scope),
             ).fetchone()
+        from freqinout.core.settings_editor_references import verify_editor_write
+        verify_editor_write(conn, 'auth', expected_reference, explicit_id, natural_match=row)
         payload = {
             "group_name": group_name,
             "callsign": callsign,

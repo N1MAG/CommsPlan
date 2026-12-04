@@ -664,7 +664,9 @@ class MessageProjectionMaintenanceService:
 
 
 def _cycle_is_idle(result: ProjectionCycleResult) -> bool:
-    return not any(
+    # Derived-index work can advance without writing any canonical messages.
+    # Preserve the coordinator's continuation signal for application pacing.
+    return result.state != "sliced" and not any(
         int(value or 0)
         for value in (
             result.discovered,

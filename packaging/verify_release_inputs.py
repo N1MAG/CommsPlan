@@ -10,6 +10,11 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_INPUTS = (
+    "freqinout/data/macos_qt_runtime.json",
+    "freqinout/core/macos_qt_runtime.py",
+    "assets/frequency_discovery_us.json",
+    "assets/regional_frequency_discovery_us.json",
+    "assets/net_discovery_us.json",
     "FreqInOut.spec",
     "installer.iss",
     "requirements.txt",
@@ -17,6 +22,7 @@ REQUIRED_INPUTS = (
     "packaging/pyinstaller_runtime_qt.py",
     "packaging/linux/freqinout.desktop",
     "packaging/build_macos_dmg.py",
+    "packaging/verify_macos_bundle.py",
     "docs/CommsPlan-macos-upgrade.txt",
     "docs/CommsPlan-migration.md",
     "packaging/build_release_notes.py",

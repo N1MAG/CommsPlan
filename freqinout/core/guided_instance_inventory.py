@@ -344,6 +344,18 @@ def _snapshot_row(
         classification = _CLASS_DIAGNOSTIC
         completeness_reasons = (*completeness_reasons, "missing durable ownership/source evidence")
     claims = _resource_claims(family, normalized)
+    if not retained:
+        if not linked and row.get("enabled", True) in (False, 0):
+            claims = ()
+        elif family in {"fast_light", "js8call"}:
+            evidence_fields = (
+                ("application_path", "secondary_application_path") if family == "fast_light"
+                else ("application_path", "configuration_path", "rig_name")
+            )
+            if row.get("linked_radio_stopped") or (
+                not linked and not source_evidenced and not any(normalized.get(field) for field in evidence_fields)
+            ):
+                claims = tuple(claim for claim in claims if claim[0] not in {"tcp", "udp"})
     normalized.update(
         {
             "id": int(row.get("id") or 0),

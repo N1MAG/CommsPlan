@@ -13,7 +13,7 @@ from freqinout.core.config_paths import get_config_dir
 from freqinout.core.logger import log
 from freqinout.core.sqlite_utils import connect_sqlite
 
-BBS_LIBRARY_SCHEMA_VERSION = 2
+BBS_LIBRARY_SCHEMA_VERSION = 4
 BBS_RECONCILE_BATCH_SIZE = 128
 DEFAULT_BBS_RETENTION_DAYS = 14
 
@@ -152,6 +152,21 @@ def stable_bbs_artifact_id(*parts: object) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
+def bbs_publication_fingerprint(conn, artifact_id):
+    """Read-only revision of all publication choices for one original/aliases."""
+    original = conn.execute('SELECT source_path FROM bbs_artifacts WHERE artifact_id=?', (artifact_id,)).fetchone()
+    if not original:
+        return _json(None)
+    aliases = conn.execute('SELECT artifact_id,source_path,deleted FROM bbs_artifacts WHERE source_path=? ORDER BY artifact_id', (original[0],)).fetchall()
+    memberships = []
+    for key, *_ in aliases:
+        # Checkbox membership and Keep are independent choices. Explicit
+        # republication additionally fences selected-location retention terms.
+        memberships.extend(conn.execute('SELECT artifact_id,location_id,publish_enabled,disabled_reason FROM bbs_location_artifacts WHERE artifact_id=? ORDER BY location_id', (key,)).fetchall())
+    decisions = conn.execute('SELECT * FROM bbs_source_publication_decisions WHERE source_path=? ORDER BY location_id', (original[0],)).fetchall()
+    return _json((aliases, memberships, decisions))
+
+
 def upsert_bbs_artifact_path(
     conn: sqlite3.Connection,
     *,
@@ -168,6 +183,8 @@ def upsert_bbs_artifact_path(
     stat = path.stat()
     resolved = str(path.resolve())
     artifact_id = stable_bbs_artifact_id("file", resolved)
+    previous = conn.execute("SELECT mtime_ns FROM bbs_artifacts WHERE artifact_id=?", (artifact_id,)).fetchone()
+    _expire_bbs_mappings(conn, artifact_id=artifact_id)
     now = utc_now_iso()
     conn.execute(
         """
@@ -204,7 +221,7 @@ def upsert_bbs_artifact_path(
             now,
         ),
     )
-    _refresh_artifact_mapping_expiries(conn, artifact_id)
+    # Refreshing an original never restarts an existing publication clock.
     return artifact_id
 
 
@@ -225,6 +242,9 @@ def upsert_bbs_location(
     location_key = str(location_id or "").strip()
     if not location_key:
         raise ValueError("location_id is required")
+    from freqinout.core.bbs_named_access_policy import validate_named_write
+    validate_named_write(conn, location_key, _normalize_access_rule(access_rule), metadata or {})
+    _expire_bbs_mappings(conn, location_id=location_key)
     now = utc_now_iso()
     conn.execute(
         """
@@ -257,7 +277,8 @@ def upsert_bbs_location(
             max(0, int(retention_days or 0)),
         ),
     )
-    _refresh_location_mapping_expiries(conn, location_key)
+    # Location edits apply to future publications. Recalculating current
+    # memberships is a separate, reviewed compare-and-swap operation.
     return location_key
 
 
@@ -272,17 +293,29 @@ def set_bbs_location_artifact(
     retention_class: object = "normal",
     publish_enabled: bool = True,
     expires_utc: object = "",
+    automatic: bool = False,
 ) -> None:
     ensure_bbs_library_schema(conn)
     location_key = str(location_id or "").strip()
     artifact_key = str(artifact_id or "").strip()
     if not location_key or not artifact_key:
         raise ValueError("location_id and artifact_id are required")
+    _expire_bbs_mappings(conn, artifact_id=artifact_key, location_id=location_key)
+    if automatic and publish_enabled:
+        source = conn.execute('SELECT source_path FROM bbs_artifacts WHERE artifact_id=?', (artifact_key,)).fetchone()
+        if source and bbs_source_publication_suppressed(conn, source[0], location_key):
+            return  # A repeat intake cannot revive withdrawn or expired originals.
     now = utc_now_iso()
     retention_class_key = _normalize_retention_class(retention_class)
+    existing = conn.execute("SELECT expires_utc,retention_class FROM bbs_location_artifacts WHERE location_id=? AND artifact_id=?", (location_key, artifact_key)).fetchone()
+    if existing is not None and automatic:
+        # Repeated ingestion cannot alter a reviewed clock or Keep override.
+        retention_class_key = _normalize_retention_class(existing[1])
     resolved_expiry = str(expires_utc or "").strip()
     if retention_class_key == RETENTION_CLASS_KEEP:
         resolved_expiry = ""
+    elif existing is not None and not resolved_expiry:
+        resolved_expiry = str(existing[0] or '')
     elif publish_enabled and not resolved_expiry:
         resolved_expiry = _mapping_expiry_utc(
             conn,
@@ -323,6 +356,14 @@ def set_bbs_location_artifact(
             now,
         ),
     )
+    if existing is None:
+        mode, days = _resolved_location_retention(conn, location_key)
+        source = conn.execute("SELECT mtime_ns FROM bbs_artifacts WHERE artifact_id=?", (artifact_key,)).fetchone()
+        conn.execute("UPDATE bbs_location_artifacts SET retention_anchor_utc=?,publication_retention_days=? WHERE location_id=? AND artifact_id=?",
+                     (_mtime_utc(source[0]).isoformat() if source else None, 0 if mode == RETENTION_MANUAL else days, location_key, artifact_key))
+    if not automatic or not publish_enabled:
+        _record_artifact_decision(conn, artifact_key, location_key, bool(publish_enabled),
+                                  "operator_publish" if publish_enabled else DISABLED_OPERATOR)
 
 
 def unpublish_bbs_artifact_path_from_location(
@@ -339,26 +380,48 @@ def unpublish_bbs_artifact_path_from_location(
         resolved = str(Path(str(source_path or "")).expanduser().resolve())
     except Exception:
         resolved = str(source_path or "").strip()
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    _record_source_decision(conn, resolved, location_key, False, DISABLED_OPERATOR)
     row = conn.execute(
         "SELECT artifact_id FROM bbs_artifacts WHERE source_path=? LIMIT 1",
         (resolved,),
     ).fetchone()
-    if not row:
+    # An automatically placed received file owns a separate copied artifact.
+    # Resolve the original path through durable provenance, not a filename guess.
+    aliases = []
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bbs_automation_operations'").fetchone():
+        candidates = conn.execute(
+            "SELECT artifact_id,destination_path,destination_version FROM bbs_automation_operations WHERE source_path=? AND target_location_id=? AND artifact_id<>''",
+            (resolved, location_key),
+        ).fetchall()
+        for artifact, destination, expected in candidates:
+            try:
+                info = Path(destination).lstat()
+                current = json.dumps([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns], separators=(",", ":"))
+                if current != expected:
+                    continue  # another file now owns this path; leave it alone
+            except FileNotFoundError:
+                pass  # still retain the operator's explicit removal intent
+            except OSError:
+                continue
+            aliases.append((artifact,))
+    artifact_ids = {str(alias[0]) for alias in aliases}
+    if row:
+        artifact_ids.add(str(row[0]))
+    if not artifact_ids:
         return 0
     now = utc_now_iso()
-    cur = conn.execute(
-        """
-        UPDATE bbs_location_artifacts
-           SET publish_enabled=0,
-               disabled_reason=?,
-               updated_utc=?
-         WHERE location_id=?
-           AND artifact_id=?
-           AND publish_enabled=1
-        """,
-        (DISABLED_OPERATOR, now, location_key, str(row[0] or "")),
-    )
-    return int(cur.rowcount or 0)
+    changed = 0
+    for artifact_id in artifact_ids:
+        _record_artifact_decision(conn, artifact_id, location_key, False, DISABLED_OPERATOR)
+        cur = conn.execute(
+            """UPDATE bbs_location_artifacts SET publish_enabled=0, disabled_reason=?, updated_utc=?
+               WHERE location_id=? AND artifact_id=? AND publish_enabled=1""",
+            (DISABLED_OPERATOR, now, location_key, artifact_id),
+        )
+        changed += int(cur.rowcount or 0)
+    return changed
 
 
 def remove_bbs_artifact_from_all_locations(
@@ -377,6 +440,10 @@ def remove_bbs_artifact_from_all_locations(
     ).fetchone():
         return 0
     now = utc_now_iso()
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    for (location_key,) in conn.execute("SELECT location_id FROM bbs_location_artifacts WHERE artifact_id=?", (artifact_key,)).fetchall():
+        _record_artifact_decision(conn, artifact_key, location_key, False, DISABLED_OPERATOR)
     cur = conn.execute(
         """
         UPDATE bbs_location_artifacts
@@ -423,6 +490,7 @@ def set_bbs_artifact_keep(
     ).fetchone():
         raise ValueError(f"Unknown BBS location id: {location_key}")
 
+    _expire_bbs_mappings(conn, artifact_id=artifact_key, location_id=location_key)
     mapping = conn.execute(
         """
         SELECT live_name, sort_order, visibility_rule, publish_enabled, disabled_reason
@@ -432,22 +500,16 @@ def set_bbs_artifact_keep(
         """,
         (location_key, artifact_key),
     ).fetchone()
+    if mapping is None or not mapping[3]:
+        raise ValueError("This file is not published in the selected location. Use Republish to restore it.")
     if keep:
-        set_bbs_location_artifact(
-            conn,
-            location_id=location_key,
-            artifact_id=artifact_key,
-            live_name=str(mapping[0] or "") if mapping else "",
-            sort_order=int(mapping[1] or 0) if mapping else 0,
-            visibility_rule=str(mapping[2] or "public") if mapping else "public",
-            retention_class=RETENTION_CLASS_KEEP,
-            publish_enabled=True,
-            expires_utc="",
-        )
+        conn.execute("UPDATE bbs_location_artifacts SET retention_class=?,expires_utc=NULL,updated_utc=? WHERE location_id=? AND artifact_id=?",
+                     (RETENTION_CLASS_KEEP, utc_now_iso(), location_key, artifact_key))
         return ""
 
-    if mapping is None:
-        return ""
+    terms = conn.execute("SELECT retention_anchor_utc,publication_retention_days FROM bbs_location_artifacts WHERE location_id=? AND artifact_id=?", (location_key, artifact_key)).fetchone()
+    if terms is None or not terms[0] or terms[1] is None:
+        raise ValueError('This older publication has no recorded duration start. Use Republish to choose a fresh location duration; its original stays in place.')
     now = utc_now_iso()
     conn.execute(
         """
@@ -471,6 +533,7 @@ def set_bbs_artifact_keep(
         """,
         (expiry or None, utc_now_iso(), location_key, artifact_key),
     )
+    _expire_bbs_mappings(conn, artifact_id=artifact_key, location_id=location_key)
     return expiry
 
 
@@ -504,6 +567,7 @@ def republish_bbs_artifact(
         now = now.astimezone(dt.timezone.utc)
     mode, days = _resolved_location_retention(conn, location_key)
     expiry = "" if mode == RETENTION_MANUAL or days <= 0 else (now + dt.timedelta(days=days)).isoformat()
+    _expire_bbs_mappings(conn, artifact_id=artifact_key, location_id=location_key)
     mapping = conn.execute(
         """
         SELECT live_name, sort_order, visibility_rule
@@ -538,6 +602,9 @@ def republish_bbs_artifact(
                 artifact_key,
             ),
         )
+    conn.execute("UPDATE bbs_location_artifacts SET retention_anchor_utc=?,publication_retention_days=?,expires_utc=? WHERE location_id=? AND artifact_id=?",
+                 (now.isoformat(), 0 if mode == RETENTION_MANUAL else days, expiry or None, location_key, artifact_key))
+    _record_artifact_decision(conn, artifact_key, location_key, True, "operator_republish")
     return expiry
 
 
@@ -673,6 +740,122 @@ def _mtime_utc(mtime_ns: object) -> dt.datetime:
         return dt.datetime.fromtimestamp(0, tz=dt.timezone.utc)
 
 
+def _has_automation_operations(conn: sqlite3.Connection) -> bool:
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bbs_automation_operations'").fetchone())
+
+
+def _record_source_decision(conn, source_path: str, location_id: str, allowed: bool, reason: str, *, effective_utc=None) -> None:
+    if not source_path:
+        return
+    if effective_utc is not None:
+        previous = conn.execute("SELECT updated_utc FROM bbs_source_publication_decisions WHERE source_path=? AND location_id=?",
+                                (source_path, location_id)).fetchone()
+        changed = _parse_utc(previous[0]) if previous else None
+        if changed is not None and changed >= effective_utc:
+            return  # Materializing older expiry cannot undo a later explicit decision.
+    conn.execute(
+        """INSERT INTO bbs_source_publication_decisions(source_path,location_id,allowed,reason,revision,updated_utc)
+           VALUES(?,?,?,?,1,?) ON CONFLICT(source_path,location_id) DO UPDATE SET
+           allowed=excluded.allowed,reason=excluded.reason,revision=revision+1,updated_utc=excluded.updated_utc""",
+        (source_path, location_id, int(allowed), reason, utc_now_iso()),
+    )
+
+
+def _artifact_source_paths(conn, artifact_id: str, location_id: str) -> set[str]:
+    """Positive catalog/provenance links only; never guess by name or content."""
+    row = conn.execute("SELECT source_path FROM bbs_artifacts WHERE artifact_id=?", (artifact_id,)).fetchone()
+    paths = {str(row[0])} if row and row[0] else set()
+    if _has_automation_operations(conn):
+        paths.update(str(row[0]) for row in conn.execute(
+            "SELECT DISTINCT source_path FROM bbs_automation_operations WHERE artifact_id=? AND target_location_id=?",
+            (artifact_id, location_id),
+        ) if row[0])
+    return paths
+
+
+def _record_artifact_decision(conn, artifact_id: str, location_id: str, allowed: bool, reason: str, *, effective_utc=None) -> None:
+    for source_path in _artifact_source_paths(conn, artifact_id, location_id):
+        _record_source_decision(conn, source_path, location_id, allowed, reason, effective_utc=effective_utc)
+
+
+def _expire_bbs_mappings(conn, *, artifact_id=None, location_id=None, now_utc=None, limit=None) -> int:
+    """Fence old expiry before metadata/policy changes, under the caller's write transaction."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    clauses = ["publish_enabled=1", "retention_class<>?"]
+    values = [RETENTION_CLASS_KEEP]
+    for column, value in (("artifact_id", artifact_id), ("location_id", location_id)):
+        if value is not None:
+            clauses.append(column + "=?")
+            values.append(value)
+    now = now_utc or dt.datetime.now(dt.timezone.utc)
+    now = now.replace(tzinfo=dt.timezone.utc) if now.tzinfo is None else now.astimezone(dt.timezone.utc)
+    if limit is not None:
+        clauses.append("julianday(expires_utc)<=julianday(?)")
+        values.append(now.isoformat())
+    # The broad publish/expiry index is attractive to SQLite even for one
+    # artifact. Pin the selective identity index to avoid N published-row scans.
+    index = " INDEXED BY idx_bbs_location_artifacts_artifact" if artifact_id is not None else ""
+    sql = "SELECT location_id,artifact_id,expires_utc FROM bbs_location_artifacts" + index + " WHERE " + " AND ".join(clauses)
+    if limit is not None:
+        # Overdue rows first; a bounded sweep must not repeatedly visit fresh rows.
+        sql += " ORDER BY COALESCE(expires_utc,'') ASC,location_id,artifact_id LIMIT ?"
+        values.append(limit)
+    expired = 0
+    for location_key, artifact_key, stored_expiry in conn.execute(sql, values).fetchall():
+        expiry = str(stored_expiry or "") or _mapping_expiry_utc(conn, location_key, artifact_key)
+        when = _parse_utc(expiry)
+        if when is None or when > now:
+            continue
+        conn.execute(
+            """UPDATE bbs_location_artifacts SET publish_enabled=0,disabled_reason=?,
+               expires_utc=?,updated_utc=?,last_reconciled_utc=? WHERE location_id=? AND artifact_id=?""",
+            (DISABLED_RETENTION, expiry, now.isoformat(), now.isoformat(), location_key, artifact_key),
+        )
+        _record_artifact_decision(conn, artifact_key, location_key, False, DISABLED_RETENTION, effective_utc=when)
+        expired += 1
+    return expired
+
+
+def bbs_source_publication_suppressed(conn, source_path: str, location_id: str) -> bool:
+    """Worker/write-owner check, stable across source versions and process restarts."""
+    ensure_bbs_library_schema(conn)
+    prior = conn.execute("SELECT allowed FROM bbs_source_publication_decisions WHERE source_path=? AND location_id=?",
+                         (source_path, location_id)).fetchone()
+    if prior is not None and not prior[0]:
+        return True  # Durable suppression needs no repeated history walk.
+    artifact_ids = {stable_bbs_artifact_id("file", source_path)}
+    if _has_automation_operations(conn):
+        artifact_ids.update(str(row[0]) for row in conn.execute(
+            "SELECT DISTINCT artifact_id FROM bbs_automation_operations WHERE source_path=? AND target_location_id=? AND artifact_id<>''",
+            (source_path, location_id),
+        ))
+    for artifact_key in artifact_ids:
+        _expire_bbs_mappings(conn, artifact_id=artifact_key, location_id=location_id)
+    decision = conn.execute(
+        "SELECT allowed FROM bbs_source_publication_decisions WHERE source_path=? AND location_id=?",
+        (source_path, location_id),
+    ).fetchone()
+    if decision is not None:
+        return not bool(decision[0])
+    # Lazy conservative adoption of known suppression, without changing any
+    # existing publication. A later explicit Republish supersedes this history.
+    ordered_ids = sorted(artifact_ids)
+    for offset in range(0, len(ordered_ids), BBS_RECONCILE_BATCH_SIZE):
+        chunk = ordered_ids[offset:offset + BBS_RECONCILE_BATCH_SIZE]
+        if conn.execute("SELECT 1 FROM bbs_location_artifacts WHERE location_id=? AND publish_enabled=0 AND artifact_id IN ("
+                        + ",".join("?" for _ in chunk) + ") LIMIT 1", (location_id, *chunk)).fetchone():
+            _record_source_decision(conn, source_path, location_id, False, "retained_suppression")
+            return True
+    if _has_automation_operations(conn) and conn.execute(
+        "SELECT 1 FROM bbs_automation_operations WHERE source_path=? AND target_location_id=? AND state='suppressed' LIMIT 1",
+        (source_path, location_id),
+    ).fetchone():
+        _record_source_decision(conn, source_path, location_id, False, "retained_suppression")
+        return True
+    return False
+
+
 def _global_retention_days(conn: sqlite3.Connection) -> int:
     row = conn.execute(
         "SELECT value FROM bbs_library_meta WHERE key='global_retention_days' LIMIT 1"
@@ -724,6 +907,12 @@ def _mapping_expiry_utc(
         effective_class = _normalize_retention_class(retention_class)
     if effective_class == RETENTION_CLASS_KEEP:
         return ""
+    terms = conn.execute("SELECT retention_anchor_utc,publication_retention_days,expires_utc FROM bbs_location_artifacts WHERE location_id=? AND artifact_id=?", (location_id, artifact_id)).fetchone()
+    if terms is not None:
+        anchor = _parse_utc(terms[0])
+        if anchor is not None and terms[1] is not None:
+            return (anchor + dt.timedelta(days=int(terms[1]))).isoformat() if int(terms[1]) > 0 else ''
+        return str(terms[2] or '')  # Legacy clock unknown; never invent a date.
     mode, days = _resolved_location_retention(conn, location_id)
     if mode == RETENTION_MANUAL or days <= 0:
         return ""
@@ -739,9 +928,10 @@ def _mapping_expiry_utc(
 def _refresh_location_mapping_expiries(conn: sqlite3.Connection, location_id: str) -> None:
     """Recalculate existing mappings after a location retention policy changes."""
 
+    _expire_bbs_mappings(conn, location_id=location_id)
     now = utc_now_iso()
     artifact_ids = conn.execute(
-        "SELECT artifact_id FROM bbs_location_artifacts WHERE location_id=?",
+        "SELECT artifact_id FROM bbs_location_artifacts WHERE location_id=? AND publish_enabled=1",
         (location_id,),
     ).fetchall()
     for (artifact_id,) in artifact_ids:
@@ -760,9 +950,10 @@ def _refresh_location_mapping_expiries(conn: sqlite3.Connection, location_id: st
 def _refresh_artifact_mapping_expiries(conn: sqlite3.Connection, artifact_id: str) -> None:
     """Recalculate mapped expiry when a source file's modification time changes."""
 
+    _expire_bbs_mappings(conn, artifact_id=artifact_id)
     now = utc_now_iso()
     location_ids = conn.execute(
-        "SELECT location_id FROM bbs_location_artifacts WHERE artifact_id=?",
+        "SELECT location_id FROM bbs_location_artifacts WHERE artifact_id=? AND publish_enabled=1",
         (artifact_id,),
     ).fetchall()
     for (location_id,) in location_ids:
@@ -802,10 +993,12 @@ def ensure_bbs_library_schema(conn: sqlite3.Connection) -> None:
         )
     if existing_version == BBS_LIBRARY_SCHEMA_VERSION:
         return
-    if existing_version == 1:
-        _backup_v1_database(conn, reason="bbs-library-schema-v1-to-v2")
+    if existing_version in (1, 2, 3):
+        if conn.in_transaction:
+            raise RuntimeError("BBS schema upgrade requires a clean connection; retry before editing the catalog.")
+        _backup_v1_database(conn, reason=f"bbs-library-schema-v{existing_version}-to-v{BBS_LIBRARY_SCHEMA_VERSION}")
 
-    savepoint = "fio_bbs_schema_v2"
+    savepoint = "fio_bbs_schema_v3"
     conn.execute(f"SAVEPOINT {savepoint}")
     cur = conn.cursor()
     try:
@@ -875,6 +1068,14 @@ def ensure_bbs_library_schema(conn: sqlite3.Connection) -> None:
         )
         """
         )
+        cur.execute("""CREATE TABLE IF NOT EXISTS bbs_source_publication_decisions(
+            source_path TEXT NOT NULL, location_id TEXT NOT NULL,
+            allowed INTEGER NOT NULL, reason TEXT NOT NULL,
+            revision INTEGER NOT NULL, updated_utc TEXT NOT NULL,
+            PRIMARY KEY(source_path,location_id))""")
+        if "bbs_automation_operations" in existing_tables:
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_bbs_automation_source_location ON bbs_automation_operations(source_path,target_location_id,artifact_id)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_bbs_automation_artifact_location ON bbs_automation_operations(artifact_id,target_location_id,source_path)")
         additions = {
             "bbs_artifacts": {
                 "source_state": "TEXT NOT NULL DEFAULT 'present'",
@@ -891,6 +1092,8 @@ def ensure_bbs_library_schema(conn: sqlite3.Connection) -> None:
                 "disabled_reason": "TEXT NOT NULL DEFAULT ''",
                 "expires_utc": "TEXT",
                 "last_reconciled_utc": "TEXT",
+                "retention_anchor_utc": "TEXT",
+                "publication_retention_days": "INTEGER",
             },
         }
         for table, columns in additions.items():
@@ -933,6 +1136,7 @@ def ensure_bbs_library_schema(conn: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS idx_bbs_location_artifacts_expiry "
             "ON bbs_location_artifacts(publish_enabled, expires_utc)"
         )
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_bbs_location_artifacts_artifact ON bbs_location_artifacts(artifact_id,location_id)")
         cur.execute(
             "INSERT OR REPLACE INTO bbs_library_meta(key, value) VALUES('schema_version', ?)",
             (str(BBS_LIBRARY_SCHEMA_VERSION),),
@@ -1077,7 +1281,9 @@ def sync_bbs_location_from_folder(
     location_key = str(location_id or "").strip()
     if not location_key:
         return 0
-    source_path = Path(str(source_dir or "")).expanduser()
+    _expire_bbs_mappings(conn, location_id=location_key)
+    source_text = str(source_dir or "").strip()
+    source_path = Path(source_text).expanduser()
     now = utc_now_iso()
     metadata_value = dict(metadata or {})
     retention_mode = _normalize_retention_mode(
@@ -1100,7 +1306,7 @@ def sync_bbs_location_from_folder(
         (
             location_key,
             str(name or location_key).strip() or location_key,
-            str(source_path),
+            str(source_path) if source_text else "",
             1 if enabled else 0,
             _json(metadata_value),
             now,
@@ -1114,7 +1320,7 @@ def sync_bbs_location_from_folder(
             retention_days,
         ),
     )
-    if not enabled or not source_path.exists() or not source_path.is_dir():
+    if not source_text or not enabled or not source_path.exists() or not source_path.is_dir():
         return 0
     resolved_retention_mode, resolved_retention_days = _resolved_location_retention(conn, location_key)
 
@@ -1130,9 +1336,47 @@ def sync_bbs_location_from_folder(
             (location_key,),
         ).fetchall()
     }
+    owner = conn.execute("SELECT source_dir,enabled FROM bbs_locations WHERE location_id=?", (location_key,)).fetchone()
+    # The location snapshot can become stale while a scan is queued. The
+    # transaction already owns the write lock; never publish into a moved or
+    # disabled owner. Preserve legacy empty-path fallback for ordinary files.
+    owner_path = str(owner[0] or "").strip() if owner else ""
+    if not owner or not owner[1] or (owner_path and Path(owner_path).expanduser().resolve() != source_path.resolve()):
+        return 0
+    verified_owner = bool(owner_path)
+    reserved_paths: dict[str, list[tuple]] = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bbs_automation_operations'").fetchone():
+        for row in conn.execute(
+            "SELECT destination_path,state,target_location_id,destination_version FROM bbs_automation_operations WHERE target_dir=? AND state<>'published'",
+            (str(source_path.resolve()),),
+        ):
+            reserved_paths.setdefault(str(row[0]), []).append(tuple(row[1:]))
     seen_artifact_ids: set[str] = set()
     added = 0
     for order, child in enumerate(sorted(source_path.iterdir(), key=lambda item: item.name.lower()), start=1):
+        from freqinout.core.bbs_intake import _unsafe_file
+        if child.is_symlink() or _unsafe_file(child.name):
+            # Preserve existing history/state, but never enroll a retired helper
+            # or a symbolic link as new publication input.
+            seen_artifact_ids.add(stable_bbs_artifact_id('file', str(child.resolve())))
+            continue
+        # Reserved automation staging files are never eligible for publication,
+        # including after a crash before catalog commit/cleanup.
+        if child.name.startswith(".cp-bbs-") and child.name.endswith(".partial"):
+            continue
+        reservations = reserved_paths.get(str(child.resolve()))
+        if reservations:
+            try:
+                info = child.lstat()
+                version = json.dumps([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns], separators=(",", ":"))
+            except OSError:
+                continue
+            # An explicit initialization may now own a completed legacy copy.
+            # Only that exact canonical location and operation-owned version can
+            # acquire its mapping; a shared folder or replacement cannot.
+            if not verified_owner or not any(state == "copied_unverified" and owner == location_key and expected == version
+                       for state, owner, expected in reservations):
+                continue
         if not child.is_file():
             continue
         try:
@@ -1141,6 +1385,8 @@ def sync_bbs_location_from_folder(
             continue
         resolved = str(child.resolve())
         artifact_id = stable_bbs_artifact_id("file", resolved)
+        previous = conn.execute("SELECT mtime_ns FROM bbs_artifacts WHERE artifact_id=?", (artifact_id,)).fetchone()
+        changed_mtime = bool(previous and int(previous[0] or 0) != int(stat.st_mtime_ns or 0))
         seen_artifact_ids.add(artifact_id)
         expiry = None
         if resolved_retention_mode != RETENTION_MANUAL and resolved_retention_days > 0:
@@ -1178,6 +1424,11 @@ def sync_bbs_location_from_folder(
                 now,
             ),
         )
+        had_mapping = conn.execute("SELECT 1 FROM bbs_location_artifacts WHERE location_id=? AND artifact_id=?", (location_key, artifact_id)).fetchone()
+        suppressed = bbs_source_publication_suppressed(conn, resolved, location_key)
+        reason_row = conn.execute("SELECT reason FROM bbs_source_publication_decisions WHERE source_path=? AND location_id=?",
+                                  (resolved, location_key)).fetchone() if suppressed else None
+        disabled_reason = DISABLED_RETENTION if reason_row and reason_row[0] == DISABLED_RETENTION else DISABLED_OPERATOR if suppressed else ""
         conn.execute(
             """
             INSERT INTO bbs_location_artifacts(
@@ -1185,15 +1436,21 @@ def sync_bbs_location_from_folder(
                 retention_class, publish_enabled, created_utc, updated_utc,
                 disabled_reason, expires_utc, last_reconciled_utc
             )
-            VALUES(?, ?, '', ?, 'public', 'normal', 1, ?, ?, '', ?, ?)
+            VALUES(?, ?, '', ?, 'public', 'normal', ?, ?, ?, ?, ?, ?)
             ON CONFLICT(location_id, artifact_id) DO UPDATE SET
                 sort_order=excluded.sort_order,
-                expires_utc=excluded.expires_utc,
+                expires_utc=CASE
+                    WHEN bbs_location_artifacts.retention_class='keep' THEN NULL
+                    ELSE bbs_location_artifacts.expires_utc END,
                 last_reconciled_utc=excluded.last_reconciled_utc,
                 updated_utc=excluded.updated_utc
             """,
-            (location_key, artifact_id, order, now, now, expiry, now),
+            (location_key, artifact_id, order, int(not suppressed), now, now, disabled_reason, expiry, now),
         )
+        if not had_mapping:
+            conn.execute("UPDATE bbs_location_artifacts SET retention_anchor_utc=?,publication_retention_days=? WHERE location_id=? AND artifact_id=?",
+                         (_mtime_utc(stat.st_mtime_ns).isoformat(), 0 if resolved_retention_mode == RETENTION_MANUAL else resolved_retention_days, location_key, artifact_id))
+        _expire_bbs_mappings(conn, artifact_id=artifact_id, location_id=location_key)
         added += 1
     if existing_rows:
         missing_now = utc_now_iso()
@@ -1363,6 +1620,7 @@ def list_bbs_artifact_location_ids(conn: sqlite3.Connection, artifact_id: object
         SELECT location_id
         FROM bbs_location_artifacts
         WHERE artifact_id=? AND publish_enabled=1
+          AND (retention_class='keep' OR expires_utc IS NULL OR expires_utc='' OR julianday(expires_utc)>julianday('now'))
         ORDER BY location_id ASC
         """,
         (key,),
@@ -1382,6 +1640,7 @@ def set_bbs_artifact_locations(
     artifact_key = str(artifact_id or "").strip()
     if not artifact_key:
         raise ValueError("artifact_id is required")
+    _expire_bbs_mappings(conn, artifact_id=artifact_key)
     requested = {str(value or "").strip() for value in location_ids}
     requested.discard("")
     known = {
@@ -1395,32 +1654,19 @@ def set_bbs_artifact_locations(
         raise ValueError(f"Unknown BBS artifact id: {artifact_key}")
     now = utc_now_iso()
     existing = {
-        str(row[0] or "")
+        str(row[0] or ""): bool(row[1])
         for row in conn.execute(
-            "SELECT location_id FROM bbs_location_artifacts WHERE artifact_id=?",
+            "SELECT location_id,publish_enabled FROM bbs_location_artifacts WHERE artifact_id=?",
             (artifact_key,),
         ).fetchall()
     }
     for location_id in sorted(requested):
-        expiry = _mapping_expiry_utc(conn, location_id, artifact_key)
-        if location_id in existing:
-            conn.execute(
-                """
-                UPDATE bbs_location_artifacts
-                   SET publish_enabled=1, disabled_reason='', expires_utc=?, updated_utc=?
-                 WHERE location_id=? AND artifact_id=?
-                """,
-                (expiry or None, now, location_id, artifact_key),
-            )
-        else:
-            set_bbs_location_artifact(
-                conn,
-                location_id=location_id,
-                artifact_id=artifact_key,
-                publish_enabled=True,
-                expires_utc=expiry,
-            )
-    for location_id in sorted(existing - requested):
+        if not existing.get(location_id):
+            republish_bbs_artifact(conn, artifact_id=artifact_key, location_id=location_id)
+    for location_id in sorted(existing.keys() - requested):
+        if not existing[location_id]:
+            continue  # Preserve inactive history and its original reason.
+        _record_artifact_decision(conn, artifact_key, location_id, False, DISABLED_OPERATOR)
         conn.execute(
             """
             UPDATE bbs_location_artifacts
@@ -1439,18 +1685,32 @@ def list_bbs_admin_rows(
     limit: int = 200,
     offset: int = 0,
     now_utc: dt.datetime | None = None,
+    helper_files: bool | None = None,
+    artifact_id: object = "",
 ) -> list[BbsArtifactAdminRow]:
     ensure_bbs_library_schema(conn)
     location_key = str(location_id or "").strip()
-    where = "WHERE la.location_id=?" if location_key else ""
+    clauses = ["la.location_id=?"] if location_key else []
     params: list[object] = [location_key] if location_key else []
+    artifact_key = str(artifact_id or "").strip()
+    if artifact_key:
+        clauses.append("a.artifact_id=?")
+        params.append(artifact_key)
+    if helper_files is not None:
+        # Classification only, never proof of generated ownership. Apply before
+        # LIMIT so helper history cannot crowd operator reports out of the page.
+        from freqinout.core.message_file_scanner import is_fio_bbs_helper_file_name
+        conn.create_function("fio_bbs_helper", 1, lambda name: int(is_fio_bbs_helper_file_name(name)), deterministic=True)
+        clauses.append("fio_bbs_helper(COALESCE(NULLIF(a.display_name,''),a.source_path))=?")
+        params.append(int(helper_files))
+    where = "WHERE " + " AND ".join(clauses) if clauses else ""
     params.extend([max(1, min(500, int(limit or 200))), max(0, int(offset or 0))])
     rows = conn.execute(
         f"""
         SELECT a.artifact_id, a.source_path, a.source_kind, a.display_name, a.size, a.mtime_ns,
                a.source_state, la.location_id, l.name, la.publish_enabled,
                la.disabled_reason, l.retention_mode, l.retention_days,
-               la.retention_class, la.expires_utc, a.deleted
+               la.retention_class, la.expires_utc, a.deleted, l.enabled
         FROM bbs_location_artifacts la
         JOIN bbs_artifacts a ON a.artifact_id=la.artifact_id
         JOIN bbs_locations l ON l.location_id=la.location_id
@@ -1478,6 +1738,8 @@ def list_bbs_admin_rows(
             state = SOURCE_DELETED
         elif retention_class != RETENTION_CLASS_KEEP and expiry is not None and expiry <= now:
             state = DISABLED_RETENTION
+        elif not bool(row[16]):
+            state = "location_disabled"
         else:
             state = "published"
         mode = _normalize_retention_mode(row[11])
@@ -1550,16 +1812,7 @@ def reconcile_bbs_publications(
         """,
         (RETENTION_CLASS_KEEP,),
     )
-    expired_cur = conn.execute(
-        """
-        UPDATE bbs_location_artifacts
-           SET publish_enabled=0, disabled_reason=?, last_reconciled_utc=?, updated_utc=?
-         WHERE publish_enabled=1
-           AND retention_class<>?
-           AND expires_utc IS NOT NULL AND expires_utc<>'' AND expires_utc<=?
-        """,
-        (DISABLED_RETENTION, now_iso, now_iso, RETENTION_CLASS_KEEP, now_iso),
-    )
+    expired_count = _expire_bbs_mappings(conn, now_utc=now, limit=limit)
     rows = conn.execute(
         """
         SELECT artifact_id, source_path, source_state
@@ -1605,15 +1858,16 @@ def reconcile_bbs_publications(
         FROM bbs_artifacts a
         JOIN bbs_location_artifacts la ON la.artifact_id=a.artifact_id
         WHERE a.deleted=0 AND la.publish_enabled=1
-          AND (a.last_reconciled_utc IS NULL OR a.last_reconciled_utc<>?)
+          AND (a.last_reconciled_utc IS NULL OR a.last_reconciled_utc<>?
+               OR (la.retention_class<>? AND julianday(la.expires_utc)<=julianday(?)))
         """,
-        (now_iso,),
+        (now_iso, RETENTION_CLASS_KEEP, now_iso),
     ).fetchone()
     return BbsReconcileResult(
         checked=len(rows),
         missing=missing,
         restored=restored,
-        expired=int(expired_cur.rowcount or 0),
+        expired=expired_count,
         remaining=max(0, int(remaining_row[0] or 0)) if remaining_row else 0,
     )
 

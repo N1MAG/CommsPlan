@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from freqinout.core.settings_manager import SettingsManager
+from freqinout.core.operator_roles import normalize_operator_role
 from freqinout.core.checkins_db import ensure_operator_checkins_schema, upsert_operator_metadata
 from freqinout.core.operator_identity import (
     CallsignConflictError,
@@ -72,8 +73,6 @@ from freqinout.gui.theme import (
     label_style,
 )
 
-ALLOWED_GROUP_ROLES = {"", "HUB", "HUB-ALT", "ALT-HUB", "NCS", "ANCS", "PEER"}
-GROUP_ROLE_ALIASES = {"ALT-HUB": "HUB-ALT"}
 GROUP_ROLE_OPTIONS = ["", "HUB", "HUB-ALT", "NCS", "ANCS", "PEER"]
 
 
@@ -227,6 +226,7 @@ class OperatorHistoryTab(QWidget):
     COL_COUNT = 14
 
     operator_history_updated = Signal()
+    operator_metadata_updated = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -396,9 +396,7 @@ class OperatorHistoryTab(QWidget):
         self._apply_filter()
 
     def _normalize_group_role(self, value: Optional[str]) -> str:
-        role = (value or "").strip().upper()
-        role = GROUP_ROLE_ALIASES.get(role, role)
-        return role if role in ALLOWED_GROUP_ROLES else ""
+        return normalize_operator_role(value)
 
     # ------------- DB LOAD ------------- #
 
@@ -2561,6 +2559,10 @@ class OperatorHistoryTab(QWidget):
         g2_edit = QLineEdit(defaults.get("group2", ""))
         g3_edit = QLineEdit(defaults.get("group3", ""))
         role_combo = QComboBox()
+        role_combo.setEditable(True)
+        role_combo.setInsertPolicy(QComboBox.NoInsert)
+        role_combo.completer().setFilterMode(Qt.MatchContains)
+        role_combo.setAccessibleName("Operator role")
         for role in GROUP_ROLE_OPTIONS:
             role_combo.addItem(role)
         role_combo.setCurrentText(self._normalize_group_role(defaults.get("group_role", "")))
@@ -2598,6 +2600,9 @@ class OperatorHistoryTab(QWidget):
             cs = cs_edit.text().strip().upper()
             if not cs:
                 QMessageBox.warning(dlg, "Validation", "Callsign is required.")
+                return
+            if role_combo.currentText().strip() and not self._normalize_group_role(role_combo.currentText()):
+                QMessageBox.warning(dlg, "Validation", "Enter a valid role of at most 120 characters.")
                 return
             dlg.accept()
 
@@ -2816,96 +2821,15 @@ class OperatorHistoryTab(QWidget):
             QMessageBox.information(self, "Edit", "Select a record using the checkbox.")
             return
         if len(calls) > 1:
-            dlg = QDialog(self)
-            dlg.setWindowTitle("Bulk Edit Operators")
-            form = QFormLayout(dlg)
-
-            trusted_combo = QComboBox()
-            trusted_combo.addItem("No Change", "no_change")
-            trusted_combo.addItem("Trusted", 1)
-            trusted_combo.addItem("Untrusted", 0)
-
-            role_combo = QComboBox()
-            role_combo.addItem("No Change", "__no_change__")
-            role_combo.addItem("(Clear)", "")
-            for role in GROUP_ROLE_OPTIONS:
-                if role:
-                    role_combo.addItem(role, role)
-            tier_edit = QLineEdit()
-            tier_edit.setPlaceholderText("Leave blank for no change")
-
-            form.addRow("Trusted:", trusted_combo)
-            form.addRow("Role:", role_combo)
-            form.addRow("Tier:", tier_edit)
-
-            btn_row = QHBoxLayout()
-            save_btn = QPushButton("Apply")
-            cancel_btn = QPushButton("Cancel")
-            btn_row.addStretch()
-            btn_row.addWidget(save_btn)
-            btn_row.addWidget(cancel_btn)
-            form.addRow(btn_row)
-
-            save_btn.clicked.connect(dlg.accept)
-            cancel_btn.clicked.connect(dlg.reject)
-
-            if dlg.exec() != QDialog.Accepted:
+            from freqinout.gui.operator_bulk_editor import OperatorBulkDialog
+            db_path = self._db_path()
+            if db_path is None:
+                QMessageBox.warning(self, "Edit selected operators", "Operator database path is unavailable.")
                 return
-
-            trusted_choice = trusted_combo.currentData()
-            role_choice = role_combo.currentData()
-            tier_choice = tier_edit.text().strip()
-            trusted_update = trusted_choice != "no_change"
-            role_update = role_choice != "__no_change__"
-            tier_update = bool(tier_choice)
-            if not trusted_update and not role_update and not tier_update:
-                QMessageBox.information(self, "Bulk Edit Operators", "No changes selected.")
-                return
-
-            trusted_txt = "No Change"
-            if trusted_update:
-                trusted_txt = "Trusted" if int(trusted_choice) == 1 else "Untrusted"
-            role_txt = "No Change"
-            if role_update:
-                role_txt = "(Clear)" if str(role_choice) == "" else str(role_choice)
-            tier_txt = tier_choice if tier_update else "No Change"
-            confirm = QMessageBox.question(
-                self,
-                "Confirm Bulk Update",
-                (
-                    f"Apply bulk update to {len(calls)} selected operator(s)?\n\n"
-                    f"Trusted: {trusted_txt}\n"
-                    f"Role: {role_txt}\n"
-                    f"Tier: {tier_txt}"
-                ),
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if confirm != QMessageBox.Yes:
-                return
-
-            changed = 0
-            failed = 0
-            for cs in calls:
-                payload: Dict[str, object] = {"callsign": cs}
-                if trusted_update:
-                    payload["trusted"] = int(trusted_choice)
-                if role_update:
-                    payload["group_role"] = self._normalize_group_role(str(role_choice))
-                if tier_update:
-                    payload["tier"] = tier_choice
-                if self._upsert_record(payload):
-                    changed += 1
-                else:
-                    failed += 1
-            if changed:
-                self._load_data(show_toast=True)
-                self._schedule_history_update()
-            QMessageBox.information(
-                self,
-                "Bulk Edit Operators",
-                f"Updated {changed} record(s). Failed {failed}.",
-            )
+            dialog = OperatorBulkDialog(db_path, calls, self)
+            dialog.applied.connect(self._publish_bulk_metadata)
+            dialog.exec()
+            dialog.deleteLater()
             return
         # find existing row data
         existing = next((r for r in self._rows if r["callsign"] == calls[0]), None)
@@ -2916,6 +2840,48 @@ class OperatorHistoryTab(QWidget):
             self._load_data(show_toast=True)
             self._schedule_history_update()
             self._sync_varac_callsign_tags()
+
+    def _publish_bulk_metadata(self, result):
+        """Merge worker values without schema/ingest/native-file work on the GUI."""
+        selected = set(self._selected_callsigns())
+        vertical = self.table.verticalScrollBar().value()
+        horizontal = self.table.horizontalScrollBar().value()
+        group_filter = self.group_filter.currentText()
+        fields = ("group_role", "tier", "trusted", "group1", "group2", "group3",
+                  "groups_json", "roster_parent_group", "roster_region")
+        updated = {row["callsign"]: row for row in result["operators"]}
+        selected.update(updated)
+        for cached in self._rows:
+            row = updated.get(cached.get("callsign"))
+            if row is None:
+                continue
+            for key in fields:
+                cached[key] = row.get(key)
+            if row.get("groups") is not None:
+                cached["groups"] = list(row["groups"])
+        self._rows_fingerprint = self._build_rows_fingerprint(self._rows)
+        self._apply_filter()
+        # A removed membership may leave this scope empty. Keep the chosen
+        # scope instead of silently switching the operator to All.
+        group_names = {str(value) for row in self._rows for value in (row.get("groups") or ()) if value}
+        options = ["All", *sorted(group_names), "Untrusted", "Blank"]
+        if group_filter not in options:
+            options.append(group_filter)
+        self.group_filter.blockSignals(True)
+        self.group_filter.clear()
+        self.group_filter.addItems(list(dict.fromkeys(options)))
+        self.group_filter.setCurrentText(group_filter)
+        self.group_filter.blockSignals(False)
+        self._refresh_export_group_options(sorted(group_names))
+        for index in range(self.table.rowCount()):
+            call = self.table.item(index, self.COL_CALLSIGN)
+            check = self.table.item(index, self.COL_SELECT)
+            if call is not None and check is not None and call.text() in selected:
+                check.setCheckState(Qt.Checked)
+        self.table.verticalScrollBar().setValue(vertical)
+        self.table.horizontalScrollBar().setValue(horizontal)
+        self._sync_header_checkbox()
+        self.operator_metadata_updated.emit(result)
 
     def _delete_selected(self):
         calls = self._selected_callsigns()

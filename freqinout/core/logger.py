@@ -56,7 +56,7 @@ def _get_config_dir():
     return str(fallback)
 
 def _get_log_file():
-    return os.path.join(_get_config_dir(), "freqinout.log")
+    return os.path.join(_get_config_dir(), "commsplan.log")
 
 def _supports_color():
     stream = getattr(sys, "stdout", None)

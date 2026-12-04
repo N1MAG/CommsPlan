@@ -24,12 +24,12 @@ from freqinout.core.message_projection_writer import (
     ProjectionWriteResult,
     get_projection_writer,
 )
-from freqinout.core.message_source_projectors import prepare_file_projection_bundles
+from freqinout.core.message_source_projectors import FILE_PROJECTOR_VERSION, prepare_file_projection_bundles
 from freqinout.core.sqlite_utils import connect_sqlite_readonly, connect_sqlite_runtime_write
 from freqinout.core.perf_metrics import span as perf_span
 
 
-_CACHE_KEY = "file_scanner:v1"
+_CACHE_KEY = f"file_scanner:v1:projector:{FILE_PROJECTOR_VERSION}"
 
 
 @dataclass(frozen=True)
@@ -171,8 +171,13 @@ class MessageFileProjectionPipeline:
         # write connection, no projection preparation and no writer submission.
         with perf_span("messages.file_inventory_cache_read", min_ms=5.0):
             cache = self._load_cache()
+        try:
+            orphans = self._unprojected_records(current, cancel_event=cancel_event)
+        except sqlite3.Error as exc:
+            return self._result("failed", delta, error=_text(exc), elapsed_ms=self._elapsed(start))
         if (
-            delta.is_empty
+            not orphans
+            and delta.is_empty
             and cache is not None
             and cache["watch_signature"] == signature
             and cache["dir_mtimes_json"] == mtimes_json
@@ -184,7 +189,8 @@ class MessageFileProjectionPipeline:
         # even when the GUI supplied its older scanner cache as the comparison
         # snapshot.  That legacy cache proves discovery, not normalized
         # projection completeness.
-        projection_records = current if seed_inventory else changed
+        projection_records = current if seed_inventory else tuple(
+            {(_record_identity(r), _source_id(r)): r for r in (*changed, *orphans)}.values())
 
         projected = tombstoned = deferred = transactions = 0
         error = ""
@@ -287,6 +293,39 @@ class MessageFileProjectionPipeline:
             except CancelledError:
                 return ProjectionWriteResult(state="cancelled", attempted_bundles=count,
                                              deferred_bundles=count, error="cancelled")
+
+    def _unprojected_records(self, records, *, cancel_event=None):
+        """Discovery cache is not proof of canonical receipt persistence.
+
+        Indexed ref lookups stay read-only; archived/deleted receipts count as
+        present so a periodic scan never resurrects an operator's removal.
+        Prepare at most one recovery batch on an otherwise unchanged scan.
+        """
+        conn = connect_sqlite_readonly(self._db_path, timeout=.5)
+        try:
+            missing = []
+            for record in records:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                found = conn.execute("""SELECT 1 FROM message_external_refs r
+                    JOIN message_projection p ON p.message_id=r.message_id
+                    WHERE r.source_id=? AND r.external_kind=? AND r.external_key=? LIMIT 1""",
+                    (_source_id(record), _external_kind(record), _external_key(record))).fetchone()
+                if not found:
+                    # Earlier releases used different source/key encodings.
+                    # File identity remains indexed and includes hidden receipts.
+                    found = conn.execute("""SELECT 1 FROM message_external_refs r
+                        JOIN message_projection p ON p.message_id=r.message_id
+                        WHERE r.external_kind=? AND r.external_path=?
+                        AND r.external_mtime=? AND r.external_size=? LIMIT 1""",
+                        (_external_kind(record),file_path_display(record.path),record.mtime,record.size)).fetchone()
+                if not found:
+                    missing.append(record)
+                    if len(missing) >= MAX_BUNDLES_PER_TRANSACTION:
+                        break
+            return tuple(missing)
+        finally:
+            conn.close()
 
     def _prepare_bundles(self, records: Sequence[FileRecord]):
         conn = connect_sqlite_readonly(self._db_path, timeout=5.0, row_factory=sqlite3.Row, busy_timeout_ms=5000)

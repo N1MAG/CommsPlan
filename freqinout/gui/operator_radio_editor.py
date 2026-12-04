@@ -45,7 +45,9 @@ from PySide6.QtWidgets import (
 )
 
 from freqinout.core.multi_radio_store import COMMON_AMATEUR_BANDS
-from freqinout.core.operator_radio_configuration import normalize_supported_band
+from freqinout.core.operator_radio_configuration import (
+    RIGCTLD_DEFAULT_HOST, RIGCTLD_DEFAULT_PORT, normalize_supported_band,
+)
 from freqinout.core.receiver_control import receiver_control_verification_matches
 from freqinout.gui.operator_instance_assistant import OperatorInstanceAssistant, _recovered_edited_fields
 from freqinout.gui.responsive_geometry import WrappingControlLayout
@@ -733,8 +735,11 @@ class OperatorRadioEditor(QDialog):
         backend_combo.currentIndexChanged.connect(self._backend_changed)
         self._add_line(more_form, "flrig_host", "FLRig host", "Host")
         self._add_line(more_form, "flrig_port", "FLRig port", "Port")
-        self._add_line(more_form, "rig_host", "Hamlib host", "Host")
-        self._add_line(more_form, "rig_port", "Hamlib port", "Port")
+        self._add_line(more_form, "rig_host", "Hamlib host", RIGCTLD_DEFAULT_HOST)
+        self._add_line(more_form, "rig_port", "Hamlib port", str(RIGCTLD_DEFAULT_PORT))
+        self.rigctld_defaults_btn = QPushButton("Use local RigCtlD defaults")
+        self.rigctld_defaults_btn.clicked.connect(self._use_rigctld_defaults)
+        more_form.addRow(self.rigctld_defaults_btn)
         self._add_line(more_form, "antenna_group", "Antenna group", "Group")
         self.band_selector = QWidget()
         self.band_grid = WrappingControlLayout(self.band_selector, spacing=10,
@@ -1148,7 +1153,7 @@ class OperatorRadioEditor(QDialog):
         self.operating_profile_combo.currentIndexChanged.connect(self._operating_profile_changed)
         form.addRow("Operating model", self.operating_profile_combo)
         layout.addLayout(form)
-        hint = QLabel("Save publishes this radio profile. An assigned schedule follows after current validation and safety checks pass.")
+        hint = QLabel("Save radio keeps this profile in CommsPlan. An assigned schedule follows after validation and safety checks pass.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         layout.addStretch(1)
@@ -1170,9 +1175,7 @@ class OperatorRadioEditor(QDialog):
         layout.addWidget(hint)
         layout.addStretch(1)
 
-    def _refresh_schedule_plan_summary(self) -> None:
-        if not hasattr(self, "schedule_plan_summary_label"):
-            return
+    def _assigned_frequency_plan_name(self) -> str:
         try:
             plan_id = int(self._selected_schedule_plan_id or 0)
         except (TypeError, ValueError):
@@ -1182,12 +1185,15 @@ class OperatorRadioEditor(QDialog):
             None,
         ) if plan_id > 0 else None
         if plan_id <= 0:
-            plan_name = "No Frequency Plan assigned"
-        elif plan is None:
-            plan_name = f"Unavailable plan (ID {plan_id})"
-        else:
-            plan_name = _row_label(plan, f"Plan {plan_id}")
-        self.schedule_plan_summary_label.setText(f"Assigned Frequency Plan: {plan_name}")
+            return "No Frequency Plan assigned"
+        if plan is None:
+            return "Assigned plan unavailable"
+        return _row_label(plan, "Unnamed Frequency Plan")
+
+    def _refresh_schedule_plan_summary(self) -> None:
+        if not hasattr(self, "schedule_plan_summary_label"):
+            return
+        self.schedule_plan_summary_label.setText(f"Assigned Frequency Plan: {self._assigned_frequency_plan_name()}")
         if self._profile_radio_id() in (None, ""):
             self.schedule_plan_manage_btn.setText("Save radio, then Assign in Plan Builder")
             self.schedule_plan_manage_btn.setToolTip(
@@ -1239,10 +1245,19 @@ class OperatorRadioEditor(QDialog):
         self.review_label.setObjectName("operatorRadioReview")
         self.review_label.setWordWrap(True)
         layout.addWidget(self.review_label)
-        self.review_note = QLabel("Save publishes this radio's choices. An assigned schedule follows when current validation and safety checks permit; Hold/Resume remains the operator pause control.")
+        self.review_note = QLabel("Save radio keeps these choices in CommsPlan. For a new radio, choose Use Radio after saving. An assigned schedule follows when validation and safety checks permit. Use Hold/Resume to pause or resume it.")
         self.review_note.setWordWrap(True)
         layout.addWidget(self.review_note)
+        self.varac_hold_review = QLabel(
+            "After saving, open Set up VarAC hold to review which VarAC instances a net can hold."
+        )
+        self.varac_hold_review.setWordWrap(True)
+        self.varac_hold_review.hide()
+        layout.addWidget(self.varac_hold_review)
         layout.addStretch(1)
+
+    def set_varac_hold_review_context(self, enabled_cluster_ids) -> None:
+        self._varac_hold_review_clusters = frozenset(str(value).casefold() for value in enabled_cluster_ids)
 
     def _add_line(self, form: QFormLayout, key: str, label: str, placeholder: str) -> QLineEdit:
         edit = QLineEdit()
@@ -1297,6 +1312,7 @@ class OperatorRadioEditor(QDialog):
         backend = _text(self._field_widgets.get("control_backend").currentData() if isinstance(self._field_widgets.get("control_backend"), QComboBox) else "")
         show_flrig = backend == "flrig"
         show_rigctld = backend == "rigctld"
+        self.rigctld_defaults_btn.setVisible(show_rigctld)
         for key, visible in (("flrig_host", show_flrig), ("flrig_port", show_flrig), ("rig_host", show_rigctld), ("rig_port", show_rigctld)):
             widget = self._field_widgets.get(key)
             label = self._field_labels.get(key)
@@ -1304,6 +1320,12 @@ class OperatorRadioEditor(QDialog):
                 widget.setVisible(visible)
             if label is not None:
                 label.setVisible(visible)
+
+    def _use_rigctld_defaults(self) -> None:
+        for key in ("rig_host", "rig_port"):
+            field = self._field_widgets[key]
+            if not field.text().strip():
+                field.setText(field.placeholderText())
 
     def _load_profile(self) -> None:
         self._receiver_pending = None
@@ -1573,6 +1595,7 @@ class OperatorRadioEditor(QDialog):
                 assistant.operator_draft_revision = existing_draft["operator_draft_revision"]
             for key in (
                 "expected_identity_generation",
+                "operator_identity_snapshot",
                 "expected_current_instance_id",
                 "replacement_instance_id",
                 "operator_launch_snapshot",
@@ -1585,6 +1608,9 @@ class OperatorRadioEditor(QDialog):
             if existing_draft.get("expected_current_instance_id") not in (None, ""):
                 assistant._replacement_instance_id = existing_draft["expected_current_instance_id"]
         assistant._radio_setup_context = True
+        # Nested edits belong to this radio's draft transaction. A standalone
+        # application draft would give the same work a second owner.
+        assistant.save_draft_button.hide()
         assistant.discard_unfinished_button.setText("Use current entries instead")
         assistant.discard_unfinished_button.setAccessibleName("Use current application entries instead of saved draft")
         previous = unfinished_application.get('payload') if isinstance(unfinished_application, Mapping) else None
@@ -1736,7 +1762,7 @@ class OperatorRadioEditor(QDialog):
 
     def _refresh_summaries(self) -> None:
         selected = [label for key, label in _APPLICATION_FLAGS if _bool(self._values.get(key, False))]
-        lines = ["Available: " + (", ".join(selected) if selected else "None")]
+        lines = ["Apps selected: " + ", ".join(selected) if selected else "No apps selected"]
         for family, label in (("js8call", "JS8Call"), ("fast_light", "Fast Light"), ("varac", "VarAC")):
             flags = ('use_flrig', 'use_fldigi', 'use_flmsg', 'use_flamp') if family == 'fast_light' else ('use_js8call',) if family == 'js8call' else ('use_varac',)
             if not any(_bool(self._values.get(flag)) for flag in flags):
@@ -1774,13 +1800,24 @@ class OperatorRadioEditor(QDialog):
         self.launch_summary.setText("\n".join(lines))
         self._refresh_application_identity_labels()
         self.review_label.setText(self._review_text())
+        varac = self._application_draft("varac")
+        cluster = str(varac.get("cluster_id") or "").strip().casefold()
+        self.varac_hold_review.setVisible(
+            varac.get("cluster_path") == "join_cluster"
+            and cluster in getattr(self, "_varac_hold_review_clusters", ())
+        )
 
     def _review_text(self) -> str:
         name = _text(self._values.get("name") or self._values.get("radio_name") or "Unnamed radio")
-        role = _text(self._values.get("device_class") or self._values.get("radio_role") or self._values.get("role") or "tx_rx")
-        op = _text(self._selected_operating_profile_id) or "none"
-        plan = _text(self._selected_schedule_plan_id) or "none"
-        return f"Radio: {name}\nRole: {role}\nOperating model: {op}\nSchedule plan: {plan}\n\n{self.launch_summary.text()}"
+        role = self._field_widgets["device_class"].currentText() or "Radio role unavailable"
+        op = "No operating model selected"
+        if self._selected_operating_profile_id:
+            index = self.operating_profile_combo.findData(self._selected_operating_profile_id)
+            op = self.operating_profile_combo.itemText(index) if index >= 0 else "Selected operating model unavailable"
+        return (
+            f"Radio: {name}\nRole: {role}\nOperating model: {op}\n"
+            f"Assigned Frequency Plan: {self._assigned_frequency_plan_name()}\n\n{self.launch_summary.text()}"
+        )
 
     # ----- navigation and actions ---------------------------------------
 
@@ -1833,6 +1870,30 @@ class OperatorRadioEditor(QDialog):
         if self.tabs.currentIndex() < self.tabs.count() - 1:
             self.tabs.setCurrentIndex(self.tabs.currentIndex() + 1)
 
+    def draft_payload(self, *, include_open_child=False):
+        self._sync_values()
+        payload = {
+            "operator_radio_v1": True,
+            "operator_session_id": self.operator_session_id,
+            "operator_recovered_from": self._operator_recovered_from,
+            "operator_draft_revision": self._operator_draft_revision,
+            "base": deepcopy(self._base),
+            "values": {**deepcopy(self._values), '__edited_fields__': sorted(self._review_edited_fields)},
+            "application_drafts": deepcopy(self._application_drafts),
+            "operating_profile_id": self._selected_operating_profile_id,
+            "receiver_launch": (
+                self._receiver_launch_selection()
+                if _text(self._values.get("device_class")).lower() == "observer"
+                and self._receiver_launch_selection() != self._normalize_receiver_launch(self._base.get("_receiver_launch"))
+                else None
+            ),
+        }
+        if include_open_child and self._nested_dialogs:
+            assistant = self._nested_dialogs[-1].findChild(OperatorInstanceAssistant)
+            if assistant is not None:
+                payload['application_drafts'][assistant.family_key] = assistant._configuration_payload()
+        return payload
+
     def _emit_save(self, _checked=False, *, keep_draft=False) -> None:
         if self._busy:
             return
@@ -1856,23 +1917,7 @@ class OperatorRadioEditor(QDialog):
                            'session_id': (envelope.get('payload') or {}).get('session_id')}
         self._receiver_pending = None
         self._refresh_receiver_setup()
-        self._sync_values()
-        payload = {
-            "operator_radio_v1": True,
-            "operator_session_id": self.operator_session_id,
-            "operator_recovered_from": self._operator_recovered_from,
-            "operator_draft_revision": self._operator_draft_revision,
-            "base": deepcopy(self._base),
-            "values": {**deepcopy(self._values), '__edited_fields__': sorted(self._review_edited_fields)},
-            "application_drafts": deepcopy(self._application_drafts),
-            "operating_profile_id": self._selected_operating_profile_id,
-            "receiver_launch": (
-                self._receiver_launch_selection()
-                if _text(self._values.get("device_class")).lower() == "observer"
-                and self._receiver_launch_selection() != self._normalize_receiver_launch(self._base.get("_receiver_launch"))
-                else None
-            ),
-        }
+        payload = self.draft_payload()
         if replacement:
             payload['replace_saved_draft'] = replacement
         (self.draft_save_requested if keep_draft else self.save_requested).emit(payload)

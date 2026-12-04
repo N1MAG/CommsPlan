@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import fnmatch
 import os
 import re
 import time
@@ -17,6 +18,7 @@ _RX_LINE_RE = re.compile(r"^RX\s+\d+\s+:\s+.+?\((\d{4}-\d{2}-\d{2} \d{2}:\d{2})Z
 _CALLSIGN_RE = re.compile(r"\bDE\s+[A-Z0-9/]{3,}\b", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[A-Za-z']+")
 _NON_PRINTABLE_RE = re.compile(r"[^ -~]")
+_LOG_NAME_RE = re.compile(fnmatch.translate("fldigi*.log"), re.IGNORECASE if os.name == "nt" else 0)
 
 _FLMSG_MARKERS = (
     "[WRAP:beg]",
@@ -214,10 +216,14 @@ class FldigiLogStatusClient:
         result: Optional[Path] = None
         with perf_span("fldigi_status.scan_log_dir", settings=self.settings, meta=meta, min_ms=2.0):
             try:
-                candidates = list(base.glob("fldigi*.log"))
+                # Match pathlib's non-recursive glob ordering and matching rules,
+                # but avoid constructing a Path for every directory entry.
+                with os.scandir(base) as entries:
+                    entries = list(entries)
+                candidates = [entry for entry in entries if _LOG_NAME_RE.fullmatch(entry.name)]
                 meta["candidates"] = len(candidates)
                 if candidates:
-                    result = max(candidates, key=lambda p: p.stat().st_mtime)
+                    result = base / max(candidates, key=lambda entry: entry.stat().st_mtime).name
             except Exception:
                 result = None
         self._latest_dir_cache_key = base_key

@@ -146,6 +146,7 @@ class UiEventLoopWatchdog(QObject):
         self._lock = threading.Lock()
         self._last_heartbeat = time.monotonic()
         self._last_report = 0.0
+        self._phase = "event_loop"
         self._running = False
         self._stop_event = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
@@ -166,12 +167,17 @@ class UiEventLoopWatchdog(QObject):
         with self._lock:
             self._diagnostic_snapshot = safe
 
-    def start(self) -> None:
+    def start(self, *, phase: str = "event_loop") -> None:
         if self._running:
             return
+        if phase not in {"startup", "event_loop"}:
+            raise ValueError("Unknown UI watchdog phase")
         self._running = True
         self._stop_event.clear()
-        self._beat()
+        with self._lock:
+            self._phase = phase
+            self._last_heartbeat = time.monotonic()
+            self._last_report = 0.0
         self._timer.start()
         self._monitor_thread = threading.Thread(
             target=self._monitor_loop,
@@ -201,7 +207,30 @@ class UiEventLoopWatchdog(QObject):
     def _beat(self) -> None:
         now = time.monotonic()
         with self._lock:
+            if self._phase != "event_loop":
+                # A startup-delay report must not suppress a genuine first-
+                # pump stall through the old phase's report cooldown.
+                self._last_report = 0.0
+            self._phase = "event_loop"
             self._last_heartbeat = now
+
+    def begin_event_loop(self) -> None:
+        """Arm before show/first pump; construction time is a separate phase."""
+        with self._lock:
+            if not self._running or self._phase == "event_loop":
+                return
+            self._phase = "event_loop"
+            self._last_heartbeat = time.monotonic()
+            self._last_report = 0.0
+
+    def _claim_stall(self, now: float) -> tuple[float, str] | None:
+        with self._lock:
+            stale_for = now - self._last_heartbeat
+            if (not self._running or stale_for < self._stall_threshold_sec
+                    or self._last_report and now - self._last_report < self._report_cooldown_sec):
+                return None
+            self._last_report = now
+            return stale_for, self._phase
 
     def _diagnostics_for_dump(self) -> dict[str, object]:
         with self._lock:
@@ -217,21 +246,15 @@ class UiEventLoopWatchdog(QObject):
         while self._running:
             if self._stop_event.wait(self._check_interval_sec):
                 break
-            now = time.monotonic()
-            with self._lock:
-                last_heartbeat = self._last_heartbeat
-                last_report = self._last_report
-            stale_for = now - last_heartbeat
-            if stale_for < self._stall_threshold_sec:
-                continue
-            if (now - last_report) < self._report_cooldown_sec:
-                continue
-            with self._lock:
-                self._last_report = now
-            self._write_hang_dump(stale_for)
+            claimed = self._claim_stall(time.monotonic())
+            if claimed is not None:
+                self._write_hang_dump(claimed[0], phase=claimed[1])
 
-    def _write_hang_dump(self, stale_for: float) -> Optional[Path]:
+    def _write_hang_dump(self, stale_for: float, *, phase: str | None = None) -> Optional[Path]:
         path = None
+        if phase is None:
+            with self._lock:
+                phase = self._phase
         try:
             dump_dir = Path(get_config_dir()) / "ui_hang_dumps"
             dump_dir.mkdir(parents=True, exist_ok=True)
@@ -239,12 +262,15 @@ class UiEventLoopWatchdog(QObject):
             path = dump_dir / f"fio_ui_hang_{stamp}_{os.getpid()}.txt"
             with _atomic_diagnostic_report(path, max_reports=self._max_reports,
                                            pattern="fio_ui_hang_*.txt") as handle:
-                handle.write("CommsPlan UI hang watchdog report\n")
+                handle.write("CommsPlan startup delay watchdog report\n" if phase == "startup"
+                             else "CommsPlan UI hang watchdog report\n")
                 handle.write(f"UTC: {stamp}\n")
                 handle.write(f"PID: {os.getpid()}\n")
                 handle.write(f"Python: {sys.version.replace(chr(10), ' ')}\n")
                 handle.write(f"Platform: {platform.platform()}\n")
-                handle.write(f"UI heartbeat stale for: {stale_for:.3f} seconds\n")
+                handle.write(f"Watchdog phase: {phase}\n")
+                handle.write(f"Startup preparation elapsed: {stale_for:.3f} seconds\n" if phase == "startup"
+                             else f"UI heartbeat stale for: {stale_for:.3f} seconds\n")
                 diagnostics = self._diagnostics_for_dump()
                 handle.write("\nScheduler diagnostics:\n")
                 handle.write(json.dumps(diagnostics, indent=2, sort_keys=True, default=str)[:24000])
@@ -252,7 +278,10 @@ class UiEventLoopWatchdog(QObject):
                 handle.write("\nThread dump:\n")
                 handle.flush()
                 faulthandler.dump_traceback(file=handle, all_threads=True)
-            log.error("UI watchdog detected an event-loop stall; wrote %s", path)
+            if phase == "startup":
+                log.warning("UI watchdog detected slow startup preparation; wrote %s", path)
+            else:
+                log.error("UI watchdog detected an event-loop stall; wrote %s", path)
             return path
         except Exception as e:
             log.error("UI watchdog failed to write hang dump at %s: %s", path, e)
@@ -381,17 +410,17 @@ class ProcessCpuWatchdog:
     @staticmethod
     def _thread_stack_snapshot(*, max_threads: int = 64, max_frames: int = 32) -> tuple[str, dict[str, int]]:
         frames = sys._current_frames()
-        names = {
-            int(thread.ident): str(thread.name)
+        threads = {
+            int(thread.ident): (str(thread.name), thread.native_id)
             for thread in threading.enumerate()
             if thread.ident is not None
         }
         sections: list[str] = []
         hot_locations: Counter[str] = Counter()
         for ident, frame in itertools.islice(frames.items(), max(1, int(max_threads))):
-            name = names.get(int(ident), "unknown")
+            name, native_id = threads.get(int(ident), ("unknown", None))
             extracted = traceback.extract_stack(frame, limit=max(1, int(max_frames)))
-            sections.append(f'\nThread {name!r} id={ident}:\n')
+            sections.append(f'\nThread {name!r} id={ident} native_id={native_id}:\n')
             sections.extend(traceback.format_list(extracted))
             for entry in reversed(extracted):
                 normalized = str(entry.filename).replace("\\", "/")

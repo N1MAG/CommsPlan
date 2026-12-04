@@ -4,11 +4,14 @@ import datetime
 import copy
 import hashlib
 import json
+import math
 import sqlite3
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event, Lock
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 from uuid import uuid4
@@ -24,9 +27,10 @@ from freqinout.core.mode_utils import normalize_operating_group_mode, resolve_ri
 from freqinout.core.operating_group_frequency import resolve_operating_group_frequency, reattach_schedule_frequency_keys, format_frequency_mhz, reattach_sop_frequency_key
 from freqinout.core.operating_group_identity import normalize_logical_group_name
 from freqinout.core.multi_radio_store import (
-    MultiRadioStore, normalize_ptt_group, normalize_resource_group,
+    MultiRadioStore,
     normalize_rf_guard_mode, settings_db_path,
 )
+from freqinout.core.coordination_diagnostics import diagnostics, Stage, Result, Mode
 from freqinout.core.perf_metrics import emit_span
 from freqinout.core.schedule_source_inputs import ScheduleSourceError
 from freqinout.core.schedule_configuration_cache import ScheduleConfigurationCache, ScheduleRevisionTracker
@@ -41,7 +45,7 @@ from freqinout.core.receiver_control import (
 )
 from freqinout.core.scheduler_manual_control_service import SchedulerManualControlService
 from freqinout.core.scheduler_net_tuning import NetTuningMixin
-from freqinout.core.scheduler_radio_apply import RadioApplyOperation
+from freqinout.core.scheduler_radio_apply import RadioApplyOperation, expected_traffic_wait
 from freqinout.core.scheduler_coordination import (
     EndpointKey,
     EndpointResult,
@@ -53,7 +57,14 @@ from freqinout.core.scheduler_endpoint_lane import EndpointLaneRegistry
 from freqinout.core.scheduler_endpoint_status import EndpointStatusRegistry, EndpointStatusSnapshot
 from freqinout.core.scheduler_serial_executor import DaemonSerialExecutor
 from freqinout.core.scheduler_events import AsyncSchedulerEventWriter, record_scheduler_event
-from freqinout.core.scheduler_command_safety import CommandSafetyGate, checked_ptt
+from freqinout.core.net_source_identity import fldigi_net_includes_js8, net_source_identity
+from freqinout.core.tx_coordination import Admission, ProtectionReason, TxParticipant, TxMode
+from freqinout.core.tx_station_runtime import RadioTxEvidence, TxStationRuntime
+from freqinout.core.tx_fldigi_evidence import FldigiTrafficMonitor, radio_fldigi_receive_reader
+from freqinout.core.fldigi_rx_clear import RxClearConfig, RxClearState
+from freqinout.core.scheduler_command_safety import (
+    CommandSafetyGate, ControlPreflight, apply_fldigi_settings, checked_ptt, station_command_resources,
+)
 from freqinout.core.daily_schedule_resolution import resolve_active_daily_entry, next_effective_daily_boundary
 from freqinout.core.schedule_source_sets import refresh_source_backed_frequency_plans
 from freqinout.core.schedule_recurrence import biweekly_week_is_eligible
@@ -65,8 +76,8 @@ from freqinout.core.settings_manager import SettingsManager
 from freqinout.core.shared_state import BusyEvidence, PttConflictEvidence, SchedulerManualControlState, SchedulerManualTarget
 from freqinout.core.software_status_service import SoftwareStatusService
 from freqinout.core.station_runtime_manager import DeviceSettingsProxy, StationRuntimeManager
-from freqinout.radio_interface.rigctl_client import FrequencyCommand, RigControlClient, rig_control_client_from_settings
-from freqinout.radio_interface.js8_status import JS8ControlClient, VarACStatusClient
+from freqinout.radio_interface.rigctl_client import FrequencyCommand, RigControlClient, flrig_client_from_settings, rig_control_client_from_settings
+from freqinout.radio_interface.js8_status import JS8ControlClient, VarACStatusClient, varac_connection_in_progress
 from freqinout.radio_interface.js8_rx_hub import JS8RxHub
 
 
@@ -128,6 +139,7 @@ def _collect_endpoint_verification(
     status_scope: str,
     verification_purpose: str,
     observe_js8: bool = False,
+    observe_fldigi: bool = True,
 ) -> Dict[str, object]:
     """Read one endpoint after apply on that endpoint's serialized worker."""
 
@@ -183,7 +195,7 @@ def _collect_endpoint_verification(
                     out["js8_offset_hz"] = js8.get_offset()
         except Exception as exc:
             errors["js8"] = str(exc)
-    if rig is not None and hasattr(rig, "is_fldigi_available"):
+    if observe_fldigi and rig is not None and hasattr(rig, "is_fldigi_available"):
         try:
             out["fldigi_available"] = bool(rig.is_fldigi_available())
             if out["fldigi_available"]:
@@ -412,12 +424,15 @@ class SchedulerEngine(QObject, NetTuningMixin):
     automatic rig control.
     """
 
+
     # Emitted whenever active entry or next change time updates
     net_tuning_changed = Signal(int)
     active_entry_changed = Signal(dict, str)  # (entry, source: "HF" / "NET" / "SOP" / "NONE")
     next_change_updated = Signal(object)      # datetime or None
     off_schedule_detected = Signal(dict)
     off_schedule_cleared = Signal()
+    radio_off_schedule_cleared = Signal(int)
+    fldigi_rx_clear_status = Signal(int, str)
     varac_wait_detected = Signal(dict)
     varac_wait_cleared = Signal()
     coordination_conflict_detected = Signal(dict)
@@ -456,10 +471,17 @@ class SchedulerEngine(QObject, NetTuningMixin):
         self.fldigi_log: Optional[object] = fldigi_log
         self.station_runtime_manager = station_runtime_manager
         self._monotonic_clock = monotonic_clock
+        self._fldigi_tx_lock = Lock()
+        self._fldigi_last_tx: Dict[int, Tuple[object, float]] = {}
+        self._fldigi_rx_by_radio = {}
+        self._rx_clear_workers = {}
+        self._rx_clear_bindings = {}
+        self._rx_clear_saving = set()
+        self._rx_clear_statuses = {}
         self._utc_now = utc_now
         self._require_operator_schedule_approval = True
         self._runtime_scheduler_enabled_override: Optional[bool] = None
-        self._runtime_timer_policy_override: Dict[str, str] = {}
+        self._runtime_timer_policy_override: Dict[str, Any] = {}
         self._launch_initializing_radio_ids: Set[int] = set()
         self._launch_schedule_handoffs: Dict[int, Tuple[float, Optional[EndpointKey], int]] = {}
 
@@ -492,7 +514,6 @@ class SchedulerEngine(QObject, NetTuningMixin):
             "offset": {"last_prompt_ts": 0.0},
             "fldigi_offset": {"last_prompt_ts": 0.0},
         }
-        self._last_fldigi_offset_prompt_sig: Optional[Tuple[Optional[int], Optional[int]]] = None
         self._varac_wait_prompt_active: bool = False
         self._varac_wait_prompt_entry_key: Optional[Tuple] = None
         self._coordination_prompt_active: bool = False
@@ -529,6 +550,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
         # repeat migration/schema work or borrow Qt-thread state.
         self._status_worker_settings: Optional[SettingsManager] = None
         self._last_js8_shadow_comparison: Dict[str, object] = {}
+        self._scheduler_event_lock = Lock()
         self._last_varac_status: Dict[str, object] = {"busy": False, "waiting_for_frequency": False, "reason": None}
         self._last_varac_status_stale: bool = False
         self._last_varac_status_detail: str = ""
@@ -697,6 +719,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
         self._active_schedule_lane_rows_cache: Optional[Dict[str, object]] = None
         self._active_schedule_lane_rows_cache_ttl_s: float = max(5.0, poll_interval_ms / 1000.0)
         self._shutdown_requested: bool = False
+        self._shutdown_draining: bool = False
 
         self.timer = QTimer(self)
         self.timer.setInterval(poll_interval_ms)
@@ -770,18 +793,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
         if not isinstance(policy, Mapping):
             self._runtime_timer_policy_override = {}
             return
-        allowed_modes = {"On Schedule Change", "Prompt"}
-        allowed_intervals = {"Hourly", "Every 5 minutes", "Every 10 minutes", "Every 15 minutes", "Every 30 minutes"}
-        values: Dict[str, str] = {}
-        for key in ("freq_enforcement_mode", "fldigi_enforcement_mode", "js8_enforcement_mode"):
-            value = str(policy.get(key, "") or "").strip()
-            if value in allowed_modes:
-                values[key] = value
-        for key in ("freq_prompt_interval", "fldigi_prompt_interval", "js8_prompt_interval"):
-            value = str(policy.get(key, "") or "").strip()
-            if value in allowed_intervals:
-                values[key] = value
-        self._runtime_timer_policy_override = values
+        self._runtime_timer_policy_override = validated_timer_policy(policy)
 
     def radio_operator_choices(self, radio_id: int) -> Dict[str, Any]:
         settings = getattr(self, "settings", None)
@@ -804,8 +816,9 @@ class SchedulerEngine(QObject, NetTuningMixin):
             existing = cache.get(OPERATOR_CONTROLS_KEY, {})
             rows = dict(existing) if isinstance(existing, Mapping) else {}
             rows[str(radio_id)] = copy.deepcopy(dict(choices))
-            if hasattr(settings, "publish_committed_values"):
-                settings.publish_committed_values({OPERATOR_CONTROLS_KEY: rows})
+            publisher = getattr(settings, "publish_cached_value", None)
+            if callable(publisher):
+                publisher(OPERATOR_CONTROLS_KEY, rows)
             else:
                 cache[OPERATOR_CONTROLS_KEY] = rows
         getattr(self, "_latest_intents_by_radio", {}).pop(int(radio_id), None)
@@ -843,6 +856,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
     def _automatic_source_enabled(self, radio_id: Optional[int], source: str) -> bool:
         if source not in {"HF", "NET", "SOP"}:
             return True
+        if not self._scheduler_enabled_for_radio(radio_id):
+            return False
         if radio_id in getattr(self, '_operator_approval_pending', set()):
             return False
         if getattr(self, '_require_operator_schedule_approval', False):
@@ -855,7 +870,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
         choices = self.radio_operator_choices(int(radio_id or 0))
         return choices.get("sop_tuning_enabled" if source == "SOP" else "routine_schedule_enabled") is not False
 
-    def radio_timer_policy(self, radio_id: Optional[int] = None) -> Dict[str, str]:
+    def radio_timer_policy(self, radio_id: Optional[int] = None) -> Dict[str, Any]:
         """Resolve the target profile; never borrow a primary radio override."""
         manager = getattr(self, "station_runtime_manager", None)
         if radio_id is None:
@@ -897,6 +912,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
 
     def set_manual_net_active(
         self, kind: str, active: bool, *, radio_id: Optional[int] = None, session_id: str = "",
+        include_js8: bool | None = False,
     ) -> None:
         """Own manual-net suppression by radio, protocol and session occurrence."""
         protocol = str(kind or "").strip().upper()
@@ -917,16 +933,28 @@ class SchedulerEngine(QObject, NetTuningMixin):
             sessions = {}
             self._manual_net_sessions = sessions
         key = (target, protocol)
+        mixed = getattr(self, "_fldigi_tx_net_membership", None)
+        if mixed is None:
+            mixed = self._fldigi_tx_net_membership = {}
         if active:
             if sessions.get(key) == token:
                 return
             sessions[key] = token
+            if protocol == "FLDIGI":
+                mixed.pop(target, None)
+                if include_js8 is not False:
+                    mixed[target] = (token, include_js8)
         else:
             # An old end event must not release a newer occurrence.
             if sessions.get(key) != token:
                 return
             sessions.pop(key)
-        self._invalidate_command_authority(target or None)
+            if protocol == "FLDIGI":
+                mixed.pop(target, None)
+        self._invalidate_command_authority(target or None, preserve_owned_ptt=bool(target))
+        coordinator = self._tx_coordinator_for_radio(target or None)
+        if coordinator is not None:
+            coordinator.invalidate_observations()
         intents = getattr(self, "_latest_intents_by_radio", {})
         intent = intents.get(target)
         if isinstance(intent, dict) and str(intent.get("source") or "").upper() in {"HF", "NET", "SOP"}:
@@ -946,6 +974,181 @@ class SchedulerEngine(QObject, NetTuningMixin):
             # End releases only this ownership; ordinary policy still honors
             # Suspend, timed/manual holds, PTT, freshness and protected traffic.
             self._apply_cached_schedule_tick(request_projection_refresh=False)
+
+    def attach_tx_coordination(self, runtime: TxStationRuntime) -> None:
+        """Publish the radio bindings as one snapshot for endpoint workers."""
+        if not runtime.coordinator.uses_gate(self._command_safety_gate()):
+            raise ValueError("TX Coordination must share the station command gate")
+        bindings = getattr(self, "_tx_runtimes_by_radio", {})
+        for radio_id, previous in bindings.items():
+            if previous is not runtime and (radio_id in runtime.radio_ids
+                                            or not runtime.resources.isdisjoint(previous.resources)):
+                raise RuntimeError("Wait for the previous TX Coordination binding to release")
+        self._tx_runtimes_by_radio = {**bindings, **dict.fromkeys(runtime.radio_ids, runtime)}
+        for radio_id in runtime.radio_ids:
+            self._command_safety_gate().invalidate(radio_id)
+
+    def detach_tx_coordination(self, runtime: TxStationRuntime) -> None:
+        """Retire an exact station binding after its controller finishes Off."""
+        bindings = getattr(self, "_tx_runtimes_by_radio", {})
+        self._tx_runtimes_by_radio = {key: value for key, value in bindings.items() if value is not runtime}
+        for radio_id in runtime.radio_ids:
+            if bindings.get(radio_id) is runtime:
+                self._command_safety_gate().invalidate(radio_id)
+
+    def _tx_coordinator_for_radio(self, radio_id: int | None):
+        runtime = getattr(self, "_tx_runtimes_by_radio", {}).get(radio_id)
+        return runtime.coordinator if runtime is not None else getattr(self, "_tx_coordinator", None)
+
+    def set_tx_coordination_intent(self, radio_id: int, enabled: bool) -> None:
+        requested = getattr(self, "_tx_coordination_requested_radios", frozenset())
+        updated = requested | {radio_id} if enabled else requested - {radio_id}
+        if updated != requested:
+            self._tx_coordination_requested_radios = updated
+            self._command_safety_gate().invalidate(radio_id)
+
+    def tx_coordination_binding_pending(self, radio_id: int) -> bool:
+        return (self.tx_coordination_requested(radio_id)
+                and radio_id not in getattr(self, "_tx_runtimes_by_radio", {}))
+
+    def tx_coordination_requested(self, radio_id: int) -> bool:
+        return radio_id in getattr(self, "_tx_coordination_requested_radios", ())
+
+    @staticmethod
+    def _tx_net_occurrence_id(entry: Dict, start: datetime.datetime) -> str:
+        from freqinout.core.assigned_net_sources import net_source_occurrence_start
+        start = net_source_occurrence_start(entry, start)
+        return f"{entry.get('source_table', '')}:{entry.get('source_row_id') or entry.get('id') or entry.get('source_key') or ''}:{start.isoformat()}"
+
+    def tx_prepared_net_includes_js8(self, radio_id: int, source) -> bool:
+        """Inherit participation only from the active occurrence used to start NCS."""
+        now = self._utc_now()
+        lane = next((lane for lane in self.active_schedule_lanes(now_utc=now, request_refresh=False)
+                     if int(lane.get("device_profile_id") or 0) == radio_id), None)
+        if not lane or lane.get("schedule_source_error") or lane.get("current_source") != "NET":
+            return False
+        entry = lane.get("current_entry") or {}
+        saved_identity = entry.get("tx_coordination_source_identity")
+        identity = tuple(saved_identity) if isinstance(saved_identity, (tuple, list)) else net_source_identity(entry)
+        from freqinout.core.assigned_net_sources import net_source_occurrence_start
+        return (fldigi_net_includes_js8(entry)
+                and entry.get("source_table") == source.table
+                and int(entry.get("source_row_id") or entry.get("id") or 0) == source.row_id
+                and net_source_occurrence_start(entry, self._active_row_occurrence_start(now, entry)) == source.occurrence_start
+                and identity == source.identity)
+
+    def publish_fldigi_tx_evidence(
+        self, radio_id: int, *, generation: int, observed_at: float,
+        clear: bool, coverage_ready: bool, fldigi: TxParticipant,
+        scheduled_js8: tuple[str, TxParticipant] | None = None,
+        session_js8: tuple[str, TxParticipant] | None = None,
+        js8_companion: TxParticipant | None = None,
+        exchange_reasons: frozenset[ProtectionReason] = frozenset(),
+        exchanges_known: bool = True,
+        fldigi_exchanges_known: bool | None = None,
+        native_js8_clear: bool | None = None,
+        activity_blockers: frozenset[str] = frozenset(),
+        varac_diagnostic: str = '',
+    ) -> bool:
+        """Publish scoped net reasons using the current schedule and live session."""
+        runtime = getattr(self, "_tx_runtimes_by_radio", {}).get(radio_id)
+        if runtime is None:
+            return False
+        now = self._utc_now()
+        lane = next((lane for lane in self.active_schedule_lanes(now_utc=now, request_refresh=False)
+                     if int(lane.get("device_profile_id") or 0) == radio_id), None)
+        complete = lane is not None and not lane.get("schedule_source_error")
+        reasons = set(exchange_reasons)
+        sessions = getattr(self, "_manual_net_sessions", {})
+        live = sessions.get((radio_id, "FLDIGI"))
+        membership = getattr(self, "_fldigi_tx_net_membership", {}).get(radio_id)
+        live_selection = membership[1] if membership is not None and membership[0] == live else False
+        live_mixed = live_selection is True
+        if lane is not None and not lane.get("schedule_source_error") and lane.get("current_source") == "NET":
+            entry = lane.get("current_entry") or {}
+            if self._source_net_kind("NET", entry) == "FLDigi Net":
+                start = self._active_row_occurrence_start(now, entry)
+                if start is None:
+                    complete = False
+                else:
+                    occurrence = self._tx_net_occurrence_id(entry, start)
+                    selected = scheduled_js8 is not None and scheduled_js8[0] == occurrence
+                    schedule_mixed = fldigi_net_includes_js8(entry) or selected
+                    js8 = scheduled_js8[1] if selected else js8_companion if schedule_mixed else None
+                    if schedule_mixed and js8 is None:
+                        complete = False
+                    else:
+                        reasons.add(ProtectionReason.for_net("schedule", occurrence, fldigi=fldigi, js8=js8))
+        if live:
+            selected = session_js8 is not None and session_js8[0] == live
+            live_mixed |= selected
+            js8 = session_js8[1] if selected else js8_companion if live_mixed else None
+            if (live_mixed and js8 is None) or (live_selection is None and not selected):
+                complete = False
+            else:
+                reasons.add(ProtectionReason.for_net("ncs", live, fldigi=fldigi, js8=js8))
+        operator_live = sessions.get((radio_id, "OPERATOR"))
+        if operator_live:
+            # The Control Bar's Net Control Mode owns an independent session.
+            # It protects this radio even without opening the FLDigi NCS tab;
+            # do not inherit a different session's mixed-net participation.
+            reasons.add(ProtectionReason.for_net("ncs", operator_live, fldigi=fldigi))
+        return runtime.observe_radio(
+            radio_id, RadioTxEvidence(
+                observed_at, clear, coverage_ready, frozenset(reasons), complete and exchanges_known,
+                None if fldigi_exchanges_known is None else complete and fldigi_exchanges_known,
+                native_js8_clear if complete else None, activity_blockers,
+                varac_diagnostic,
+            ),
+            generation=generation,
+        )
+
+    def varac_net_active(self, radio_id: int) -> bool | None:
+        """Read this radio's net state from the worker-published schedule and live sessions."""
+        if radio_id <= 0 or getattr(self, "_shutdown_requested", False):
+            return None
+        sessions = getattr(self, "_manual_net_sessions", {})
+        if any(sessions.get((radio_id, kind)) for kind in ("FLDIGI", "JS8", "OPERATOR")):
+            return True
+        now = self._utc_now()
+        lane = next((lane for lane in self.active_schedule_lanes(now_utc=now, request_refresh=False)
+                     if int(lane.get("device_profile_id") or 0) == radio_id), None)
+        if lane is None or lane.get("schedule_source_error"):
+            return None
+        if lane.get("current_source") != "NET":
+            return False
+        entry = lane.get("current_entry") or {}
+        try:
+            occurrence = self._active_row_occurrence_start(now, entry)
+        except (TypeError, ValueError):
+            return None
+        # An effective NET row includes its configured early check-in window.
+        return None if occurrence is None else True
+
+    def varac_net_deadline_reached(self, radio_id: int) -> bool | None:
+        """Nominal scheduled NET start, distinct from early check-in or NCS."""
+        if radio_id <= 0 or getattr(self, "_shutdown_requested", False):
+            return None
+        now = self._utc_now()
+        lane = next((row for row in self.active_schedule_lanes(now_utc=now, request_refresh=False)
+                     if int(row.get("device_profile_id") or 0) == radio_id), None)
+        if lane is None or lane.get("schedule_source_error"):
+            return None
+        if lane.get("current_source") != "NET":
+            return False
+        try:
+            start = self._active_row_occurrence_start(now, lane.get("current_entry") or {})
+            return None if start is None else now >= start
+        except (TypeError, ValueError):
+            return None
+
+    def tx_coordination_keeps_fldigi_net(self, radio_id: int, session_id: str) -> bool:
+        """Preserve the scoped live NCS session across a schedule boundary."""
+        coordinator = self._tx_coordinator_for_radio(radio_id)
+        return bool(
+            coordinator is not None and coordinator.enabled and radio_id > 0 and session_id
+            and getattr(self, "_manual_net_sessions", {}).get((radio_id, "FLDIGI")) == session_id
+        )
 
     def _manual_net_active_for_radio(self, radio_id: Optional[int] = None) -> bool:
         sessions = getattr(self, "_manual_net_sessions", None)
@@ -1430,6 +1633,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
             self._fldigi_apply_future = None
             self._fldigi_apply_token += 1
         self._shutdown_requested = False
+        self._shutdown_draining = False
         self._startup_probe_not_before = {}
         self._startup_probe_jitter_enabled = True
         self._startup_probe_jitter_until = self._monotonic_clock() + 0.75
@@ -1457,6 +1661,16 @@ class SchedulerEngine(QObject, NetTuningMixin):
         )
         if not self.timer.isActive():
             self.timer.start()
+
+    def begin_shutdown_drain(self) -> None:
+        """Fence writes while retaining read-only evidence for owned-hold release."""
+        if getattr(self, "_shutdown_draining", False):
+            return
+        self._shutdown_draining = True
+        self._invalidate_command_authority()
+        timer = getattr(self, "timer", None)
+        if timer is not None:
+            timer.stop()
 
     def stop(self) -> None:
         """Stop periodic schedule evaluation."""
@@ -1552,7 +1766,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
     def _apply_js8_offset_startup(self, *, offset: Optional[int] = None) -> None:
         # The reviewed schedule lane owns automatic offsets. Application startup
         # alone cannot bypass scheduling approval or endpoint/RF preflight.
-        if getattr(self, '_require_operator_schedule_approval', False):
+        if (getattr(self, '_require_operator_schedule_approval', False)
+                or self._shutdown_requested or getattr(self, "_shutdown_draining", False)):
             return
         if not self.js8:
             return
@@ -1563,8 +1778,18 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 offset = 0
         if offset <= 0:
             return
+        client = self.js8
+        gate = self._command_safety_gate()
+        stamp = gate.stamp(None)
+
+        def current():
+            return (not self._shutdown_requested and not getattr(self, "_shutdown_draining", False)
+                    and self.js8 is client and gate.current(None, stamp))
+
         try:
-            self.js8.set_offset(offset)
+            client.set_offset_guarded(
+                offset, lambda: None if current() else "command_authority_changed", current,
+            )
         except Exception as e:
             log.debug("SchedulerEngine: JS8 offset startup apply failed: %s", e)
 
@@ -1828,6 +2053,11 @@ class SchedulerEngine(QObject, NetTuningMixin):
         using the current UTC time.
         """
         self._invalidate_command_authority()
+        coordinators = {runtime.coordinator for runtime in getattr(self, "_tx_runtimes_by_radio", {}).values()}
+        if (legacy := getattr(self, "_tx_coordinator", None)) is not None:
+            coordinators.add(legacy)
+        for coordinator in coordinators:
+            coordinator.invalidate_observations()
         self._latest_intent = None
         self._latest_intents_by_radio = {}
         self._schedule_cache = None
@@ -1860,6 +2090,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
             registry = getattr(self, "_endpoint_status", None)
             if isinstance(registry, EndpointStatusRegistry):
                 registry.invalidate(key)
+            self._request_active_endpoint_status_refreshes(radio_id=radio_id)
         self._request_active_schedule_lane_rows_refresh(force=True)
 
     def _launch_schedule_token_for_endpoint(self, endpoint_key: Optional[EndpointKey]) -> Optional[Tuple]:
@@ -1909,6 +2140,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
             return blocked("radio_lane_unavailable")
         if not self._scheduler_enabled_for_radio(radio_id):
             return "not_required"
+        if lane.get("schedule_source_error"):
+            return blocked("schedule_source_unavailable")
         suspended, _ = self._scheduling_suspended_for_radio(
             radio_id, datetime.datetime.now(datetime.timezone.utc))
         if suspended:
@@ -1939,17 +2172,28 @@ class SchedulerEngine(QObject, NetTuningMixin):
         if control_lane is not None and control_lane.snapshot().state != "idle":
             return "pending"
         snapshot = registry.latest(key, stale_after_s=2.0)
+        if self._operating_group_resolution_error(entry):
+            return blocked("operating_group_frequency_unresolved")
+        entry, _ = self._entry_with_operating_group_overrides(entry)
         frequency = self._parse_freq_hz(str(entry.get("frequency") or ""))
         if not frequency:
             return blocked("schedule_frequency_invalid")
-        desired_vfo = str(entry.get("vfo") or "").strip().upper()[:1]
-        if (not snapshot.stale and snapshot.ptt_known and not snapshot.ptt_active
-                and (desired_vfo not in {"A", "B"} or snapshot.vfo == desired_vfo)
-                and snapshot.collected_monotonic >= started
-                and snapshot.frequency_hz is not None
-                and abs(snapshot.frequency_hz - frequency) <= 20):
+        if (self._launch_schedule_readback_current(snapshot, started)
+                and self._launch_schedule_readback_matches(snapshot, entry, frequency)):
             return "ready"
         return "pending"
+
+    @staticmethod
+    def _launch_schedule_readback_current(snapshot: EndpointStatusSnapshot, started: float) -> bool:
+        return (not snapshot.stale and not snapshot.errors and snapshot.ptt_known and not snapshot.ptt_active
+                and snapshot.collected_monotonic >= started and snapshot.frequency_hz is not None)
+
+    @staticmethod
+    def _launch_schedule_readback_matches(snapshot: EndpointStatusSnapshot, entry: Mapping, frequency: int) -> bool:
+        desired_vfo = str(entry.get("vfo") or "A").strip().upper()[:1]
+        return (snapshot.frequency_hz is not None
+                and (desired_vfo not in {"A", "B"} or snapshot.vfo == desired_vfo)
+                and abs(snapshot.frequency_hz - frequency) <= 20)
 
     def set_launch_initializing_radios(self, radio_ids: Iterable[object]) -> None:
         """Temporarily hold automatic commands for radios in launch gating.
@@ -1986,6 +2230,16 @@ class SchedulerEngine(QObject, NetTuningMixin):
             "rig_port",
             "js8_host",
             "js8_port",
+            "use_fldigi",
+            "fast_light_config_id",
+            "fldigi_host",
+            "fldigi_port",
+            "fldigi_path",
+            "fldigi_log_path",
+            "use_flamp",
+            "flamp_path",
+            "flamp_message_path",
+            "fldigi_quiet_minutes",
             "sdr_adapter",
             "sdr_host",
             "sdr_port",
@@ -2485,7 +2739,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
         vfo: Optional[str] = None,
         throttle_sec: float = 0.0,
         **metadata,
-    ) -> None:
+    ) -> bool:
         source_text = str(source or self.current_source or "").strip()
         entry_obj = entry if isinstance(entry, dict) else (self.current_schedule_entry or {})
         band_text = str(band or entry_obj.get("band") or "").strip().upper()
@@ -2498,18 +2752,6 @@ class SchedulerEngine(QObject, NetTuningMixin):
             except Exception:
                 freq_hz = None
         schedule_key = self._schedule_event_key(source_text, entry_key=entry_key, entry=entry_obj)
-        sig = (str(event_type or ""), str(code or ""), source_text, schedule_key, str(detail or ""))
-        now_ts = time.time()
-        if throttle_sec > 0:
-            last_ts = self._scheduler_event_last.get(sig, 0.0)
-            if now_ts - last_ts < float(throttle_sec):
-                return
-        if len(self._scheduler_event_last) > 512:
-            cutoff = now_ts - 3600.0
-            self._scheduler_event_last = {
-                key: ts for key, ts in self._scheduler_event_last.items() if ts >= cutoff
-            }
-        self._scheduler_event_last[sig] = now_ts
         radio_profile_id = ""
         try:
             explicit_radio_id = metadata.get("device_profile_id")
@@ -2528,22 +2770,46 @@ class SchedulerEngine(QObject, NetTuningMixin):
         clean_metadata = {k: v for k, v in metadata.items() if v is not None}
         if radio_profile_id and "radio_profile_id" not in clean_metadata:
             clean_metadata["radio_profile_id"] = radio_profile_id
+        stable = {k: clean_metadata[k] for k in ("reason_code", "phase", "occurrence", "generation", "attempt_id") if k in clean_metadata}
+        sig = (str(event_type or ""), str(code or ""), source_text, radio_profile_id,
+               schedule_key, str(detail or ""), json.dumps(stable, sort_keys=True, default=str))
+        now_ts = time.time()
+        lock = getattr(self, "_scheduler_event_lock", None)
+        if lock is None:
+            lock = self._scheduler_event_lock = Lock()
+        with lock:
+            if not isinstance(getattr(self, "_scheduler_event_last", None), dict):
+                self._scheduler_event_last = {}
+            if throttle_sec > 0 and now_ts - self._scheduler_event_last.get(sig, float("-inf")) < float(throttle_sec):
+                return False
+            self._scheduler_event_last[sig] = now_ts
+            while len(self._scheduler_event_last) > 512:
+                self._scheduler_event_last.pop(next(iter(self._scheduler_event_last)))
         writer = getattr(self, "_scheduler_event_writer", None)
         persist = writer.submit if writer is not None else record_scheduler_event
-        persist(
-            event_type=event_type,
-            code=code,
-            source=source_text,
-            action=action,
-            detail=detail,
-            radio_profile_id=radio_profile_id,
-            frequency_hz=freq_hz,
-            band=band_text,
-            mode=mode_text,
-            vfo=vfo_text,
-            schedule_key=schedule_key,
-            metadata=clean_metadata,
-        )
+        try:
+            accepted = persist(
+                event_type=event_type,
+                code=code,
+                source=source_text,
+                action=action,
+                detail=detail,
+                radio_profile_id=radio_profile_id,
+                frequency_hz=freq_hz,
+                band=band_text,
+                mode=mode_text,
+                vfo=vfo_text,
+                schedule_key=schedule_key,
+                metadata=clean_metadata,
+            )
+        except Exception as exc:
+            log.debug("Scheduler diagnostic publication unavailable: %s", type(exc).__name__)
+            accepted = False
+        if accepted is False:
+            with lock:
+                if self._scheduler_event_last.get(sig) == now_ts:
+                    self._scheduler_event_last.pop(sig, None)
+        return accepted is not False
 
     def _clear_scheduler_health_issue(self, name: str, **metadata) -> None:
         try:
@@ -2749,6 +3015,10 @@ class SchedulerEngine(QObject, NetTuningMixin):
         pending.pop(canonical, None)
         entry, source, now_utc = self._resolve_deferred_intent(intent)
         if not entry:
+            self._clear_scheduler_health_issue(
+                "ptt-state", device_profile_id=profile_id, endpoint_safety_hold=False,
+                action="Target rig PTT status verified.",
+            )
             return False
         result = self._apply_schedule_entry(
             entry, source, now_utc=now_utc,
@@ -3015,6 +3285,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
         } if isinstance(status_registry, EndpointStatusRegistry) else {}
         receiver_rows = dict(getattr(self, "_receiver_desired_by_profile", {}) or {})
         expected_by_endpoint = dict(getattr(self, "_expected_state_by_endpoint", {}) or {})
+        schedule_modes = dict(getattr(self, '_schedule_mode_by_radio', {}) or {})
         now = self._monotonic_clock()
         out: Dict[int, Dict[str, object]] = {}
         for profile_id, endpoint_key in sorted(keys_by_profile.items()):
@@ -3034,6 +3305,13 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 if isinstance(expected_by_endpoint, dict)
                 else {}
             )
+            schedule_mode = schedule_modes.get(profile_id)
+            no_automatic_target = bool(schedule_mode and schedule_mode[0] in {'off', 'unconfigured', 'gap'}
+                                       and (not expected or expected.get('source') in {'HF', 'NET', 'SOP'}))
+            if no_automatic_target:
+                # Retain command history and peer expectations, but do not
+                # compare this manual radio against an obsolete schedule target.
+                expected = {}
             status_refreshing_with_recent_readback = bool(
                 status is not None
                 and status.inflight
@@ -3045,10 +3323,56 @@ class SchedulerEngine(QObject, NetTuningMixin):
             )
             apply_record = getattr(self, "_radio_apply_operations", {}).get(endpoint_key.canonical)
             apply_progress = apply_record["operation"].snapshot() if apply_record else {}
-            if apply_progress and not apply_progress.get("complete"):
+            quiet_wait = bool(
+                apply_record and getattr(apply_record["operation"], "quiet_verification", False)
+                and apply_progress.get("phase") in {"waiting_receive", "observed_targets_match"}
+                and apply_progress.get("clearance_granted") is False
+                and (expected_traffic_wait(apply_progress) or apply_progress.get("phase") == "observed_targets_match")
+                and not apply_progress.get("blocked")
+                and apply_progress.get("display_targets_match") is True
+                and 0 <= now - apply_progress.get("display_wait_checked_at", float("-inf")) < (10.0 if apply_progress.get("phase") == "observed_targets_match" else 5.0)
+            )
+            if quiet_wait and status is not None:
+                operation = apply_record["operation"]
+                # A later poll can contradict a still-fresh matching read.
+                # Never let presentation grace conceal drift or missing CAT.
+                contradictions = [status.frequency_hz is None or
+                    abs(status.frequency_hz - operation.frequency_hz) > operation.frequency_tolerance_hz,
+                    bool(operation.vfo and str(status.vfo or "").upper() != operation.vfo.upper())]
+                if operation.fldigi_mode and status.fldigi_mode is not None:
+                    contradictions.append(status.fldigi_mode.strip().upper() != operation.fldigi_mode.strip().upper())
+                if operation.fldigi_offset is not None and status.fldigi_offset_hz is not None:
+                    contradictions.append(status.fldigi_offset_hz != operation.fldigi_offset)
+                if operation.companion_required and status.js8_frequency_hz is not None:
+                    contradictions.append(abs(status.js8_frequency_hz - operation.frequency_hz) > operation.frequency_tolerance_hz)
+                if operation.companion_offset_hz is not None and status.js8_offset_hz is not None:
+                    contradictions.append(status.js8_offset_hz != operation.companion_offset_hz)
+                quiet_wait = not any(contradictions)
+            if apply_progress and not apply_progress.get("complete") and not quiet_wait:
                 state_code = "control_stalled" if apply_progress.get("blocked") else "applying_schedule"
                 label = "Radio/modem apply blocked" if apply_progress.get("blocked") else "Radio/modem settings pending"
+                if not apply_progress.get("blocked") and (apply_progress.get("phase") in {"waiting_receive", "observed_targets_match"}
+                        or apply_progress.get("wait_kind") in {"receive", "checking"}):
+                    state_code = "waiting_shared_resource"
+                    operation = apply_record["operation"]
+                    kwargs = apply_record.get("kwargs", {})
+                    if kwargs.get("source") == "QSY":
+                        label = "QSY deferred"
+                    elif operation.auto_tune and not apply_progress.get("tune_attempted"):
+                        label = "Antenna tune deferred"
+                    elif operation.apply_radio:
+                        label = "Radio settings deferred"
+                    else:
+                        label = "FLDigi settings deferred"
                 detail = str(apply_progress.get("detail") or "Waiting for verified modem settings")
+                if (apply_progress.get("phase") in {"waiting_receive", "observed_targets_match"} or apply_progress.get("wait_kind") in {"receive", "checking"}) and not apply_progress.get("blocked"):
+                    from freqinout.core.scheduler_radio_apply import apply_wait_reason
+                    reason = apply_wait_reason(apply_progress)
+                    detail = f"{label}: {reason}. CommsPlan will retry automatically."
+                    if "VarAC connection state is unverified" in reason:
+                        label = "VarAC status unverified"
+                    elif apply_progress.get("deferral_reason") == "execution_varac_busy":
+                        label = "Waiting for VarAC activity"
             elif receiver_state == "manual_tuning":
                 state_code = "manual_tuning"
                 label = "Manual tuning"
@@ -3074,6 +3398,19 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 state_code = "receiver_unavailable"
                 label = "Receiver unavailable"
                 detail = receiver_detail or "Use manual tuning or retry only this receiver endpoint."
+            elif (not no_automatic_target and quiet_wait and apply_progress.get("phase") == "observed_targets_match"
+                    and status is not None and (status.known or status_refreshing_with_recent_readback)):
+                state_code = "on_schedule_verified"
+                label = "On schedule · observed"
+                # Known destination is separate from permission to mutate it.
+                # The operation remains incomplete and link clearance unknown.
+                detail = str(apply_progress.get("detail") or "")
+            elif (status is not None and status.inflight and not status.collected_monotonic
+                    and not status.timed_out and not status.failure_count and not status.errors
+                    and not status.invalidated and not status.closed):
+                state_code = "checking_endpoint"
+                label = "Checking radio status"
+                detail = "The first bounded endpoint observation is in progress; control readiness is not yet verified."
             elif status is not None and (status.known or status_refreshing_with_recent_readback):
                 expected_frequency = int(expected.get("frequency_hz") or 0)
                 actual_frequency = status.frequency_hz
@@ -3107,7 +3444,12 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     and expected_offset not in (None, "")
                     and status.js8_offset_hz is None
                 )
-                if mismatch:
+                if no_automatic_target:
+                    state_code = 'manual_tuning'
+                    label = {'off':'Scheduling off', 'unconfigured':'Manual · no schedule',
+                             'gap':'Schedule gap · holding frequency'}[schedule_mode[0]]
+                    detail = schedule_mode[1]
+                elif mismatch:
                     state_code = "readback_mismatch"
                     label = "Off schedule · readback mismatch"
                     detail = "The endpoint readback does not match the current schedule intent."
@@ -3184,8 +3526,19 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     domain = "js8" if field.startswith("js8") else "rig"
                     observed_current = not any(domain in str(error).lower() or str(error).lower() in {"poll", "timeout"}
                                                for error in status.errors)
+            from freqinout.core.endpoint_display_evidence import project_endpoint_display
+            cached_display = project_endpoint_display(status.as_dict() if status is not None else {}, now_monotonic=now)
             out[int(profile_id)] = {
+                "varac_status": cached_display.get("varac_status"),
+                "varac_status_current": cached_display.get("display_field_states", {}).get("varac_status") == "current",
+                "varac_route_error": (status.errors.get("varac_route", "") if status is not None else ""),
+                "observed_monotonic": now,
                 "state": state_code,
+                "observation_only": bool(quiet_wait and apply_progress.get("phase") == "observed_targets_match"),
+                "wait_kind": (apply_progress.get("wait_kind", "")
+                              if state_code == "waiting_shared_resource" else ""),
+                "wait_id": (apply_record["operation"].attempt_id
+                            if state_code == "waiting_shared_resource" and apply_record else ""),
                 "label": label,
                 "detail": detail,
                 "reason_code": receiver_reason,
@@ -3285,6 +3638,378 @@ class SchedulerEngine(QObject, NetTuningMixin):
             "last_shutdown": dict(self._last_shutdown_diagnostics),
         }
 
+    def _sample_fldigi_tx(self, rig: object) -> None:
+        """Worker only. A failed or idle read never renews a TX hold."""
+        reader = getattr(rig, "get_fldigi_trx_checked", None)
+        if not callable(reader) or not hasattr(self, "_fldigi_tx_lock"):
+            return
+        try:
+            if reader() != "TX":
+                return
+        except Exception:
+            return
+        now = self._monotonic_clock()
+        with self._fldigi_tx_lock:
+            # A replaced rig binding cannot inherit the old client's hold.
+            if id(rig) not in self._fldigi_last_tx:
+                self._fldigi_last_tx = {
+                    key: reading for key, reading in self._fldigi_last_tx.items()
+                    if 0.0 <= now - reading[1] < 3600.0
+                }
+            self._fldigi_last_tx[id(rig)] = (rig, now)
+
+    def _fldigi_tx_observed_at(self, rig):
+        if rig is None or not hasattr(self, "_fldigi_tx_lock"):
+            return float("-inf")
+        with self._fldigi_tx_lock:
+            reading = self._fldigi_last_tx.get(id(rig))
+            return reading[1] if reading is not None and reading[0] is rig else float("-inf")
+
+    def _fldigi_tx_recent(self, rig: object, *, quiet_seconds: float = 300.0) -> bool:
+        if rig is None or not hasattr(self, "_fldigi_tx_lock"):
+            return False
+        with self._fldigi_tx_lock:
+            reading = self._fldigi_last_tx.get(id(rig))
+            return (reading is not None and reading[0] is rig
+                    and 0.0 <= self._monotonic_clock() - reading[1] < quiet_seconds)
+
+    def _fldigi_quiet_seconds(self, radio_id: Optional[int]) -> float:
+        return self.radio_timer_policy(radio_id).get("fldigi_quiet_minutes", 5) * 60.0
+
+    @staticmethod
+    def _read_fldigi_modem(rig):
+        try:
+            mode = str(rig.get_fldigi_mode() or "").strip().upper()
+            offset = rig.get_fldigi_offset()
+            return (mode, offset) if mode and offset is not None else None
+        except (OSError, RuntimeError):
+            return None
+
+    def _fldigi_receive_monitor(self, radio_id, rig):
+        monitors = getattr(self, "_fldigi_rx_by_radio", None)
+        manager = getattr(self, "station_runtime_manager", None)
+        runtime = getattr(manager, "_runtimes", {}).get(radio_id)
+        profile = getattr(runtime, "profile", {})
+        if (monitors is None or rig is None or getattr(runtime, "rig_client", None) is not rig
+                or not profile.get("use_fldigi")):
+            return None
+        binding = tuple(profile.get(key) for key in (
+            "fast_light_config_id", "fldigi_host", "fldigi_port", "use_flamp",
+            "fldigi_path", "flamp_path", "flamp_message_path", "fldigi_quiet_minutes",
+        ))
+        current = monitors.get(radio_id)
+        if current is None or current[0] is not rig or current[1] != binding:
+            reader = radio_fldigi_receive_reader(
+                radio_id, flrig_client_from_settings(runtime.settings_proxy), profile,
+                getattr(self, "fldigi_flamp_launch", None),
+            )
+            current = monitors[radio_id] = (rig, binding, FldigiTrafficMonitor(reader))
+        return current[2]
+
+    def _rx_clear_daily_occurrence(self, radio_id, now_utc):
+        """Resolve one local day's first FLDigi net from the assigned cache."""
+        settings = self.settings.all()
+        try:
+            zone = ZoneInfo(str(settings.get("timezone") or "UTC"))
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = datetime.timezone.utc
+        day = now_utc.astimezone(zone).date()
+        midnight = datetime.datetime.combine(day, datetime.time(), tzinfo=zone)
+        base = midnight.astimezone(datetime.timezone.utc) - datetime.timedelta(days=1, seconds=2)
+        lanes = self._cached_active_schedule_lane_rows()
+        lane = next((row for row in lanes if int(row.get("device_profile_id") or 0) == radio_id), None)
+        if lane is None or lane.get("schedule_source_error") or not self._automatic_source_enabled(radio_id, "NET"):
+            return None, day.isoformat(), "", False
+        candidates = []
+        for row in lane.get("net_rows") or ():
+            if row.get("primary_js8call_group") or str(row.get("mode") or "").upper() in {"SSB", "VOICE", "JS8", "JS8CALL"}:
+                continue
+            for start in self._row_start_candidates(row, now_utc=base, horizon_days=4):
+                early = start - datetime.timedelta(minutes=max(0, int(row.get("early_checkin") or 0)))
+                if early.astimezone(zone).date() == day:
+                    candidates.append((early, repr(net_source_identity(row)) + start.isoformat()))
+        if not candidates:
+            return None, day.isoformat(), "", True
+        first, identity = min(candidates)
+        return first, day.isoformat(), identity, True
+
+    def set_rx_clear_policy_saving(self, radio_id, saving):
+        """Invalidate captured housekeeping before an asynchronous policy save."""
+        pending = getattr(self, "_rx_clear_saving", None)
+        if pending is None:
+            pending = self._rx_clear_saving = set()
+        self._rx_clear_bindings.pop(radio_id, None)
+        if saving:
+            pending.add(radio_id)
+            self._publish_rx_clear_status(radio_id, "Saving RX pane clearing settings")
+        else:
+            pending.discard(radio_id)
+
+    def _rx_pane_clear_context(self, endpoint_key, rig, receive):
+        """Capture housekeeping on Qt using cached configuration only."""
+        if not hasattr(self, "_rx_clear_bindings"):
+            return None
+        manager = getattr(self, "station_runtime_manager", None)
+        runtimes = getattr(manager, "_runtimes", {})
+        matches = [rid for rid, runtime in runtimes.items()
+                   if runtime.rig_client is rig and self._endpoint_keys_by_profile.get(rid) == endpoint_key]
+        if len(matches) != 1:
+            return None
+        radio_id = matches[0]
+        profile = runtimes[radio_id].profile
+        keys = ("use_fldigi", "fldigi_host", "fldigi_port", "fast_light_config_id",
+                "fldigi_rx_clear_hours", "fldigi_rx_clear_before_net", "fldigi_rx_clear_lead_minutes")
+        signature = tuple(profile.get(key) for key in keys)
+        enabled = bool(profile.get("use_fldigi"))
+        hours = int(profile.get("fldigi_rx_clear_hours") or 0) if enabled else 0
+        daily = bool(profile.get("fldigi_rx_clear_before_net")) if enabled else False
+        if not hours and not daily:
+            self._rx_clear_bindings.pop(radio_id, None)
+            self._rx_clear_workers.pop(radio_id, None)
+            self._publish_rx_clear_status(radio_id, "Off")
+            return None
+        def diagnostic(reason):
+            start, day, occurrence, known = (self._rx_clear_daily_occurrence(radio_id, self._utc_now())
+                                            if daily else (None, None, "", True))
+            return dict(radio_id=radio_id, rig=rig, receive=receive, client=None,
+                binding=(rig, receive, signature), config=RxClearConfig(hours, daily,
+                    int(profile.get("fldigi_rx_clear_lead_minutes") or 5), generation=repr(signature)),
+                daily_start=start, daily_date=day, occurrence=occurrence,
+                schedule_known=known, directory=self.settings.config_dir,
+                diagnostic_only_reason=reason, current=lambda: False)
+        if radio_id in getattr(self, "_rx_clear_saving", ()):
+            return diagnostic("settings_saving")
+        client = flrig_client_from_settings(runtimes[radio_id].settings_proxy)
+        def fldigi_endpoint(value):
+            host = str(value.fldigi_host).strip().casefold().rstrip(".")
+            return ("loopback" if host in {"localhost", "127.0.0.1", "::1"} else host,
+                    int(value.fldigi_port))
+        if any(peer_id != radio_id and peer.profile.get("use_fldigi")
+               and fldigi_endpoint(flrig_client_from_settings(peer.settings_proxy)) == fldigi_endpoint(client)
+               for peer_id, peer in runtimes.items()):
+            self._rx_clear_bindings.pop(radio_id, None)
+            self._publish_rx_clear_status(radio_id, "RX clearing paused: FLDigi endpoint is shared by multiple radios")
+            return diagnostic("shared_fldigi_endpoint")
+        if receive is None:
+            self._publish_rx_clear_status(radio_id, "Waiting for receive clearance")
+            return diagnostic("receive_source_missing")
+        binding = (rig, receive, signature)
+        if self._rx_clear_bindings.get(radio_id) != binding:
+            self._rx_clear_bindings[radio_id] = binding
+        binding = self._rx_clear_bindings[radio_id]
+        daily_start, daily_date, occurrence, schedule_known = (
+            self._rx_clear_daily_occurrence(radio_id, self._utc_now()) if daily
+            else (None, None, "", True)
+        )
+        stamp = self._command_safety_gate().stamp(radio_id)
+        generation = self._schedule_projection_generation
+        config = RxClearConfig(hours, daily, int(profile.get("fldigi_rx_clear_lead_minutes") or 5),
+                               generation=repr(signature))
+        captured_now = self._utc_now()
+        deadline = (daily_start if daily and daily_start is not None
+                    and captured_now < daily_start else None)
+
+        def current():
+            runtime = getattr(manager, "_runtimes", {}).get(radio_id)
+            return (not self._shutdown_requested and not getattr(self, "_shutdown_draining", False)
+                    and runtime is not None and runtime.rig_client is rig
+                    and self._rx_clear_bindings.get(radio_id) is binding
+                    and tuple(runtime.profile.get(key) for key in keys) == signature
+                    and self._command_safety_gate().current(radio_id, stamp)
+                    and self._schedule_projection_generation == generation
+                    and not self._schedule_config_refresh_pending
+                    and not self._schedule_projection_failed
+                    and (deadline is None or self._utc_now() < deadline))
+
+        return dict(radio_id=radio_id, binding=binding, config=config, receive=receive,
+                    client=client,
+                    quiet=self._fldigi_quiet_seconds(radio_id), rig=rig, current=current,
+                    daily_start=daily_start, daily_date=daily_date, occurrence=occurrence,
+                    schedule_known=schedule_known, directory=self.settings.config_dir)
+
+    def _publish_rx_clear_status(self, radio_id, text):
+        if self._rx_clear_statuses.get(radio_id) != text:
+            self._rx_clear_statuses[radio_id] = text
+            self.fldigi_rx_clear_status.emit(radio_id, text)
+
+    def _record_rx_clear_diagnostics(self, context, previous, result, *, reason="", observed_at=None, session=None):
+        """Best-effort diagnostics cannot affect pane/clear safety bookkeeping."""
+        try:
+            now = self._monotonic_clock()
+            age = now - observed_at if isinstance(observed_at, (int, float)) and math.isfinite(observed_at) else None
+            age = round(age, 3) if age is not None and age >= 0 else None
+            instance = hashlib.sha256(repr(session).encode()).hexdigest()[:12] if session is not None else "unverified"
+            pending = previous.setdefault("diagnostic_pending", [])
+            for event in result.transitions:
+                cause = reason if event.state == "deferred" and event.reason == "coverage" and reason else event.reason
+                pending.append(dict(
+                    event_type=event.state, code="fldigi_rx_clear_" + event.state, source="RX_CLEAR", entry={},
+                    entry_key=(context["radio_id"], "RX_CLEAR", event.occurrence),
+                    device_profile_id=context["radio_id"], mode="", vfo="",
+                    action="FLDigi RX pane " + event.state, detail=cause.replace("_", " "),
+                    occurrence=event.occurrence, generation=str(event.generation), reason_code=cause,
+                    daily_date=event.daily_date, scheduled_start=event.start_utc.isoformat() if event.start_utc else None,
+                    instance_generation=instance, evidence_age_s=age,
+                    observed_utc=self._utc_now().isoformat()))
+            if len(pending) > 1024:
+                del pending[:-1024]
+                log.warning("RX clear diagnostic queue capacity exceeded for radio %s", context["radio_id"])
+            while pending:
+                if self._record_scheduler_event(**pending[0]) is False:
+                    break
+                pending.pop(0)
+        except Exception as exc:
+            log.debug("RX clear diagnostic publication deferred: %s", type(exc).__name__)
+
+    def _observe_rx_clear_defer(self, context, previous, reason):
+        try:
+            result = previous["state"].observe_deferred(config=context["config"], now_utc=self._utc_now(),
+                daily_start=context["daily_start"], daily_date=context["daily_date"],
+                occurrence=context["occurrence"], reason=reason)
+            self._record_rx_clear_diagnostics(context, previous, result, reason=reason)
+            return result
+        except Exception as exc:
+            log.debug("RX clear deferred observation unavailable: %s", type(exc).__name__)
+            return None
+
+    def _poll_rx_pane_clear(self, context, endpoint_key):
+        """Worker only. Housekeeping shares command reservations with retunes."""
+        if context is None:
+            return
+        radio_id, rig, receive = context["radio_id"], context["rig"], context["receive"]
+        config, client = context["config"], context["client"]
+        workers = self._rx_clear_workers
+        previous = workers.get(radio_id)
+        if previous is None or previous["binding"][:2] != context["binding"][:2]:
+            previous = workers[radio_id] = dict(
+                binding=context["binding"], supported=False, checked_at=float("-inf"),
+                state=RxClearState(str(radio_id), Path(context["directory"]) / "rx-pane-clear" / f"radio-{radio_id}.json"),
+                last_attempt="",
+            )
+        if context.get("diagnostic_only_reason"):
+            self._observe_rx_clear_defer(context, previous, context["diagnostic_only_reason"])
+            return
+        if not context["current"]():
+            self._observe_rx_clear_defer(context, previous, "context_changed_or_deadline")
+            return
+        now = self._monotonic_clock()
+        if not previous["supported"] and now - previous["checked_at"] >= 30:
+            previous["checked_at"] = now
+            try:
+                previous["supported"] = client.fldigi_rx_clear_supported()
+            except Exception:
+                previous["supported"] = False
+        if not previous["supported"]:
+            result = previous["state"].poll(
+                config=config, now_monotonic=now, now_utc=self._utc_now(), session=None,
+                length_reader=client.get_fldigi_rx_length_checked,
+                clear_request=client.clear_fldigi_rx_checked, ready=lambda: False,
+                current=context["current"], coverage_ok=False,
+                daily_start=context["daily_start"], daily_date=context["daily_date"],
+                occurrence=context["occurrence"],
+            )
+            self._record_rx_clear_diagnostics(context, previous, result, reason="pane_api_unavailable")
+            self._publish_rx_clear_status(radio_id, "FLDigi RX pane API unavailable")
+            return
+        session, _idle, observed_at = receive.pane_clear_evidence(time.monotonic(), context["quiet"])
+        coverage = session is not None and _idle and 0 <= time.monotonic() - observed_at < 12
+        pane_clock_reader = getattr(receive, "pane_activity_evidence", None)
+        pane_clock = pane_clock_reader(time.monotonic()) if callable(pane_clock_reader) else None
+        if pane_clock is not None:
+            session, coverage, observed_at, progress_at, tx_active = pane_clock
+            progress_at = max(progress_at, self._fldigi_tx_observed_at(rig))
+            activity = tx_active or progress_at > previous.get("pane_progress_at", float("-inf"))
+        else:
+            activity = (receive.holding(time.monotonic(), context["quiet"])
+                        or self._fldigi_tx_recent(rig, quiet_seconds=context["quiet"]))
+        gate = self._command_safety_gate()
+        resources = ("endpoint:" + endpoint_key.canonical,)
+        if not gate.acquire(resources):
+            self._observe_rx_clear_defer(context, previous, "shared_resource_reserved")
+            return
+        try:
+            wait_reason = ["receive_activity" if activity else "receive_coverage_unknown"]
+            def ready():
+                if not context["current"]():
+                    wait_reason[0] = "context_changed_or_deadline"
+                    return False
+                if self._fldigi_tx_recent(rig, quiet_seconds=context["quiet"]):
+                    wait_reason[0] = "fldigi_recent_tx"
+                    return False
+                if self._manual_net_active_for_radio(radio_id):
+                    wait_reason[0] = "manual_net_active"
+                    return False
+                if any(int(lane.get("device_profile_id") or 0) == radio_id and lane.get("current_source") == "NET"
+                       for lane in self._cached_active_schedule_lane_rows()):
+                    wait_reason[0] = "scheduled_net_active"
+                    return False
+                if config.daily_enabled and not context["schedule_known"]:
+                    wait_reason[0] = "schedule_unknown"
+                    return False
+                wait_reason[0] = "receive_read_unavailable"
+                receive.sample(None, force=True)
+                clock = time.monotonic()
+                current_session, clear, _observed = receive.pane_clear_evidence(clock, context["quiet"])
+                if not context["current"]() or current_session is not session:
+                    wait_reason[0] = "instance_or_context_changed"
+                    return False
+                if not clear:
+                    wait_reason[0] = "receive_activity_or_coverage"
+                    return False
+                wait_reason[0] = "fldigi_not_receive"
+                if client.get_fldigi_trx_checked() != "RX":
+                    return False
+                wait_reason[0] = "ptt_or_radio_unavailable"
+                if checked_ptt(rig):
+                    wait_reason[0] = "radio_ptt_active"
+                    return False
+                wait_reason[0] = "receive_clearance"
+                return True
+
+            def clear():
+                if not context["current"]():
+                    raise RuntimeError("RX clear request expired")
+                client.clear_fldigi_rx_checked()
+
+            result = previous["state"].poll(
+                config=config, now_monotonic=now, now_utc=self._utc_now(), session=session,
+                length_reader=client.get_fldigi_rx_length_checked, clear_request=clear,
+                ready=ready, current=context["current"], daily_start=context["daily_start"],
+                daily_date=context["daily_date"], occurrence=context["occurrence"],
+                activity=activity, coverage_ok=coverage, defer_reason=lambda: wait_reason[0],
+            )
+            self._record_rx_clear_diagnostics(context, previous, result,
+                reason=wait_reason[0], observed_at=observed_at, session=session)
+            if pane_clock is not None:
+                previous["pane_progress_at"] = progress_at
+            if not context["current"]():
+                return
+            status = ("Waiting for qualified FLDigi/FLAmp receive clearance"
+                      if result.status == "Waiting for coverage" else result.status)
+            if status == "Clear requested":
+                try:
+                    if client.get_fldigi_rx_length_checked() == 0:
+                        status = "Pane empty observed"
+                        from freqinout.core.fldigi_rx_clear import RxClearTransition, RxClearResult
+                        observed = RxClearResult(status, result.reasons, 0, tuple(
+                            RxClearTransition("completed", "empty_observed", event.occurrence,
+                                event.generation, event.daily_date, event.start_utc)
+                            for event in result.transitions if event.state == "requested"))
+                        self._record_rx_clear_diagnostics(context, previous, observed,
+                            observed_at=observed_at, session=session)
+                except Exception:
+                    pass
+            if result.status in {"Clear requested", "Clear outcome unconfirmed", "Pane empty observed"}:
+                previous["last_attempt"] = f"{self._utc_now():%Y-%m-%d %H:%M UTC} · {', '.join(result.reasons)} · {status}"
+                log.info("FLDigi RX pane radio=%s reasons=%s result=%s", radio_id, result.reasons, status)
+            self._publish_rx_clear_status(radio_id, status + (
+                " · Last attempt " + previous["last_attempt"] if previous["last_attempt"] else ""))
+        except Exception as exc:
+            self._publish_rx_clear_status(radio_id, "RX pane check unavailable")
+            log.debug("FLDigi RX pane radio=%s check failed: %s", radio_id, exc)
+        finally:
+            gate.release(resources)
+
     def _request_endpoint_status_refresh(
         self,
         *,
@@ -3294,6 +4019,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
         control_mode: str,
         force: bool = False,
         varac_client: Optional[object] = None,
+        observe_fldigi_tx: bool = False,
+        fldigi_receive: Optional[FldigiTrafficMonitor] = None,
     ) -> EndpointStatusSnapshot:
         registry = self._ensure_endpoint_status_registry()
         if not self._startup_probe_ready(endpoint_key, force=force):
@@ -3317,6 +4044,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     getattr(self, "_launch_schedule_handoffs", {}).values())
         )
 
+        rx_clear = self._rx_pane_clear_context(endpoint_key, rig_client, fldigi_receive)
+
         def _poll() -> Mapping[str, object]:
             verification = _collect_endpoint_verification(
                 rig=rig_client,
@@ -3329,9 +4058,16 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 # Configured companion observation is independent of the current
                 # command target. Post-apply verification retains its own scope.
                 observe_js8=not frequency_only and js8_client is not None,
+                observe_fldigi=not frequency_only,
             )
             raw = self._endpoint_status_raw_from_verification(verification, rig_frequency_only=frequency_only)
             if not frequency_only:
+                if observe_fldigi_tx and verification.get("fldigi_available"):
+                    self._sample_fldigi_tx(rig_client)
+                    if fldigi_receive is not None:
+                        modem = str(verification.get("fldigi_mode") or "").strip().upper()
+                        offset = verification.get("fldigi_offset_hz")
+                        fldigi_receive.sample((modem, offset) if modem and offset is not None else None)
                 activity_known = False
                 if js8_client is not None and hasattr(js8_client, "is_busy"):
                     try:
@@ -3347,6 +4083,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     except Exception as exc:
                         raw["errors"]["varac"] = str(exc)
                 raw["activity_known"] = activity_known
+                self._poll_rx_pane_clear(rx_clear, endpoint_key)
             return raw
 
         def _complete(snapshot: EndpointStatusSnapshot) -> None:
@@ -3448,6 +4185,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 except Exception as exc:
                     log.debug("SchedulerEngine: status worker settings reload failed: %s", exc)
             control_mode = (settings.get("control_via", "FLRig") or "FLRig").upper()
+            if not getattr(self, "station_runtime_manager", None) and settings.get("use_fldigi", False):
+                self._sample_fldigi_tx(rig)
             out: Dict[str, object] = {
                 "varac_status": {"busy": False, "waiting_for_frequency": False, "reason": None},
                 "rig_ptt": False,
@@ -3511,7 +4250,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
             if control_mode == "JS8CALL" or js8_offset_check_active:
                 try:
                     def _poll_js8_status() -> Dict[str, object]:
-                        js8 = JS8ControlClient()
+                        js8 = JS8ControlClient(settings=settings)
                         reading: Dict[str, object] = {"source": "scheduler_background_js8"}
                         if control_mode == "JS8CALL":
                             reading["js8_busy"] = bool(js8.is_busy())
@@ -3622,7 +4361,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     cooldown_sec=30.0,
                 )
 
-    def _request_active_endpoint_status_refreshes(self) -> None:
+    def _request_active_endpoint_status_refreshes(self, *, radio_id: Optional[int] = None) -> None:
         """Keep endpoint evidence current without UI-thread I/O or DB reads."""
 
         manager = getattr(self, "station_runtime_manager", None)
@@ -3630,6 +4369,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
             return
         keys_by_profile = dict(getattr(self, "_endpoint_keys_by_profile", {}) or {})
         for profile_id, endpoint_key in keys_by_profile.items():
+            if radio_id is not None and profile_id != radio_id:
+                continue
             if not isinstance(endpoint_key, EndpointKey):
                 continue
             try:
@@ -3669,6 +4410,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 js8_client=js8_client,
                 control_mode=mode,
                 varac_client=getattr(runtime, "varac_status_client", None),
+                observe_fldigi_tx=bool(getattr(runtime, "profile", {}).get("use_fldigi")),
+                fldigi_receive=self._fldigi_receive_monitor(profile_id, rig_client),
             )
 
     def _reset_control_if_running(self, reason: str) -> None:
@@ -3903,8 +4646,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
         return (manager is None or not hasattr(manager, "_primary_device_id")
                 or (primary is not None and int(target) == int(primary)))
 
-    def _invalidate_command_authority(self, radio_id: Optional[int] = None) -> None:
-        self._command_safety_gate().invalidate(radio_id)
+    def _invalidate_command_authority(self, radio_id: Optional[int] = None, *, preserve_owned_ptt=False) -> None:
+        self._command_safety_gate().invalidate(radio_id, preserve_owned_ptt=preserve_owned_ptt)
         operations = getattr(self, "_radio_apply_operations", {})
         for key, record in list(operations.items()):
             if radio_id is None or record["operation"].radio_id == radio_id:
@@ -3919,9 +4662,26 @@ class SchedulerEngine(QObject, NetTuningMixin):
         for key, record in list(getattr(self, "_radio_apply_operations", {}).items()):
             operation = record["operation"]
             progress = operation.snapshot()
-            if progress["complete"] or progress["blocked"]:
+            if progress["complete"]:
+                continue
+            if (progress.get("phase") == "observed_targets_match"
+                    and 0 <= self._monotonic_clock() - progress.get("display_wait_checked_at", float("-inf")) < 4.0):
                 continue
             if key in getattr(self, "_pending_entry_keys_by_endpoint", {}):
+                continue
+            rig = record["kwargs"].get("rig_client")
+            quiet = self._fldigi_quiet_seconds(operation.radio_id)
+            rx = self._fldigi_receive_monitor(operation.radio_id, rig)
+            if (record["kwargs"].get("source") in {"HF", "NET", "SOP"}
+                    and (self._fldigi_tx_recent(rig, quiet_seconds=quiet)
+                         or rx is not None and rx.holding(self._monotonic_clock(), quiet))):
+                # Start a new apply from the current schedule after local TX.
+                # A transfer can outlast the original apply's retry deadline.
+                operation.cancel()
+                self._radio_apply_operations.pop(key, None)
+                self._clear_scheduler_health_issue(f"radio-modem:{key}")
+                continue
+            if progress["blocked"]:
                 continue
             if not self._command_safety_gate().current(operation.radio_id, record["stamp"]):
                 operation.cancel()
@@ -3969,6 +4729,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
         ignore_js8_busy: bool, ignore_varac_busy: bool, receive_only: bool = False,
         approved_guard_signature: str = "",
         target_frequency_reader: Optional[Callable[[], int]] = None,
+        allow_mixed_setup: bool = False,
+        schedule_frequency_change: bool = False,
     ) -> Tuple[Callable[[], Optional[str]], Tuple[str, ...]]:
         """Capture detached authority on Qt; worker checks only memory and adapters."""
         gate = self._command_safety_gate()
@@ -3985,8 +4747,12 @@ class SchedulerEngine(QObject, NetTuningMixin):
         guard = None
         # Forwarding and tuning share the endpoint's command boundary. Existing
         # per-lane ordering alone cannot serialize a manual API submission.
-        resources: Set[str] = {"endpoint:" + endpoint_key.canonical}
+        resources = station_command_resources(endpoint_key, radio_id, {}, ())
         varac = None
+        varac_expected = False
+        fldigi_configured = bool(getattr(self, "settings", {}).get("use_fldigi", False))
+        proxy_lookup = getattr(self, "_varac_independent_proxy", None)
+        proxy = proxy_lookup(radio_id) if proxy_lookup is not None and radio_id is not None else None
         if isinstance(manager, StationRuntimeManager):
             guard = copy.copy(manager)
             guard._runtimes = {
@@ -3997,22 +4763,11 @@ class SchedulerEngine(QObject, NetTuningMixin):
             guard._rf_conflict_policies = copy.deepcopy(getattr(manager, "_rf_conflict_policies", []))
             target = manager._runtimes.get(radio_id)
             varac = getattr(target, "varac_status_client", None)
-            ptt_group = normalize_ptt_group(getattr(target, "profile", {}).get("ptt_group"))
-            if ptt_group:
-                resources.add("ptt:" + ptt_group)
-            for policy in guard._rf_conflict_policies:
-                ids = {int(policy.get("source_device_id") or 0), int(policy.get("target_device_id") or 0)}
-                if radio_id in ids and bool(int(policy.get("enabled", 1) or 0)):
-                    resources.add("rf:" + ":".join(str(value) for value in sorted(ids)))
-                    trigger = dict(policy.get("trigger") or {})
-                    for kind in ("antenna", "amplifier", "frontend", "band_overlap", "advanced_frequency"):
-                        groups = trigger.get(kind + "_groups") or []
-                        if isinstance(groups, str):
-                            groups = groups.split(",")
-                        for group in groups:
-                            normalized = normalize_resource_group(group)
-                            if normalized:
-                                resources.add(f"rf:{kind}:{normalized}")
+            varac_expected = bool(getattr(target, "profile", {}).get("use_varac"))
+            fldigi_configured = bool(getattr(target, "profile", {}).get("use_fldigi"))
+            resources = station_command_resources(
+                endpoint_key, radio_id, getattr(target, "profile", {}), guard._rf_conflict_policies,
+            )
         keys = dict(getattr(self, "_endpoint_keys_by_profile", {}) or {})
         statuses = getattr(self, "_endpoint_status", None)
 
@@ -4022,7 +4777,75 @@ class SchedulerEngine(QObject, NetTuningMixin):
         approval_token = str(((lane_rows[0].get('schedule_review') or {}).get('approval_token') if lane_rows else '') or '')
         approval_db_path = getattr(getattr(self, 'settings', None), 'db_path', None)
 
-        def _authority() -> Optional[str]:
+        mixed_schedule = source == "NET" and fldigi_net_includes_js8(entry or {})
+        setup_entry = (copy.deepcopy(entry) if mixed_schedule and allow_mixed_setup
+                       and control_mode in {"FLRIG", "RIGCTLD"} else None)
+        operator_qsy = source == "QSY" and not receive_only
+        scheduled_qsy = (schedule_frequency_change and not receive_only
+                         and source in {"HF", "NET", "SOP"})
+        bypass_passive_coordination = operator_qsy or scheduled_qsy
+        protect_fldigi_tx = not receive_only and source in {"HF", "NET", "SOP"}
+        fldigi_quiet = self._fldigi_quiet_seconds(radio_id) if protect_fldigi_tx else 0.0
+        fldigi_rx = self._fldigi_receive_monitor(radio_id, rig) if protect_fldigi_tx else None
+
+        varac_check_diagnostic = ''
+
+        def _net_setup_id() -> str | None:
+            if setup_entry is None:
+                return None
+            now = clock()
+            start = self._active_row_occurrence_start(now, setup_entry)
+            return self._tx_net_occurrence_id(setup_entry, start) if start and now < start else None
+
+        observation_coordinator = self._tx_coordinator_for_radio(radio_id)
+
+        def _authority(*, verify_approval: bool = True, observation_only: bool = False) -> Optional[str]:
+            nonlocal varac_check_diagnostic
+            if self._shutdown_requested or getattr(self, "_shutdown_draining", False):
+                return "command_authority_changed"
+            if protect_fldigi_tx and self._fldigi_tx_recent(rig, quiet_seconds=fldigi_quiet):
+                return "execution_fldigi_recent_tx"
+            if fldigi_rx is not None and fldigi_rx.holding(self._monotonic_clock(), fldigi_quiet):
+                return "execution_fldigi_receive_hold"
+            if not operator_qsy and proxy_lookup is not None and radio_id is not None and proxy_lookup(radio_id) is not proxy:
+                varac_check_diagnostic = 'route_unverified'
+                return "execution_varac_status_unavailable"
+            swr_blocked = getattr(self, "_swr_radio_blocked", None)
+            if not receive_only and swr_blocked is not None and swr_blocked(radio_id):
+                return "swr_tx_lockout"
+            if not bypass_passive_coordination and self.tx_coordination_binding_pending(radio_id):
+                return "tx_coordination_binding_unavailable"
+            bindings = getattr(self, "_tx_runtimes_by_radio", {})
+            runtime = bindings.get(radio_id)
+            if not bypass_passive_coordination and any(peer is not runtime and not peer.resources.isdisjoint(resources)
+                   for peer in bindings.values()):
+                return "tx_coordination_binding_unavailable"
+            coordinator = self._tx_coordinator_for_radio(radio_id)
+            if observation_only:
+                from freqinout.core.scheduler_radio_apply import varac_only_uncertainty
+                if (coordinator is None or coordinator is not observation_coordinator
+                        or not coordinator.enabled or not varac_only_uncertainty(_diagnostics())):
+                    return "observation_evidence_changed"
+            if scheduled_qsy:
+                deadline_owner = (TxParticipant(TxMode.VARAC, f"radio:{radio_id}")
+                                  if source == "NET" and self.varac_net_deadline_reached(radio_id) is True
+                                  and callable(getattr(proxy, "schedule_handoff_ready", None)) else None)
+                if coordinator is not None and coordinator.has_active_receive(resources, exclude_owner=deadline_owner):
+                    return "execution_receive_active"
+                for peer in bindings.values():
+                    shared = frozenset(resources) & peer.resources
+                    if peer is not runtime and shared and peer.coordinator.has_active_receive(shared, exclude_owner=deadline_owner):
+                        return "execution_receive_active"
+            if not bypass_passive_coordination and coordinator is not None:
+                if not coordinator.uses_gate(gate):
+                    return "tx_coordination_binding_unavailable"
+                setup_id = _net_setup_id()
+                if mixed_schedule and coordinator.enabled and setup_id is None:
+                    return "tx_coordination_mixed_setup_window_closed"
+                decision = (coordinator.mutation_admission(resources, net_setup_id=setup_id)
+                            if setup_id else coordinator.mutation_admission(resources))
+                if not observation_only and decision not in (Admission.OFF, Admission.RESERVED):
+                    return f"tx_coordination_{decision.value}"
             if launch_held:
                 return "launch_initializing"
             if not gate.current(radio_id, stamp):
@@ -4032,7 +4855,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 port = js8._get_port() if hasattr(js8, '_get_port') else getattr(js8, 'port', None)
                 if port and SoftwareStatusService.cached_endpoint_identity_conflict(host,port):
                     return 'application_identity_conflict'
-            if approval_required:
+            if approval_required and verify_approval:
                 from freqinout.core.operator_schedule_authorization import dispatch_approval_current
                 if not approval_db_path or not dispatch_approval_current(approval_db_path, radio_id, approval_token):
                     return 'schedule_review_required'
@@ -4056,19 +4879,85 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     return "schedule_authority_unavailable"
             return None
 
-        def _preflight() -> Optional[str]:
+        refresh_owner = None
+        refresh_ticket = None
+
+        def _mutation_fence() -> Optional[str]:
+            if fldigi_rx is not None and not fldigi_rx.observation_ready(self._monotonic_clock()):
+                return "execution_fldigi_observation_unavailable"
+            reason = _authority(verify_approval=False)
+            if reason:
+                return reason
+            coordinator = self._tx_coordinator_for_radio(radio_id)
+            if not bypass_passive_coordination and refresh_owner is not None and (coordinator is not refresh_owner
+                    or not coordinator.command_refresh_current(resources, refresh_ticket)):
+                return "tx_coordination_refresh_expired"
+            if (not bypass_passive_coordination and refresh_owner is None and coordinator is not None and coordinator.enabled
+                    and coordinator.requires_command_refresh):
+                return "tx_coordination_refresh_unavailable"
+            if bypass_passive_coordination:
+                # Priority does not replace real PTT or current authority.
+                # Scheduled QSY additionally retains receive/link checks.
+
+                try:
+                    if rig is not None:
+                        if checked_ptt(rig):
+                            return "execution_ptt_active"
+                    elif control_mode != "JS8CALL" or js8 is None or not hasattr(js8, "is_busy"):
+                        return "execution_ptt_unavailable"
+                    elif js8.is_busy():
+                        return "execution_js8_busy"
+                except Exception:
+                    return "execution_ptt_unavailable"
+                return _authority(verify_approval=False)
+            return None
+
+        def _preflight(*, read_command_refresh: bool = True) -> Optional[str]:
+            nonlocal refresh_owner, refresh_ticket, varac_check_diagnostic
+            refresh_owner = refresh_ticket = None
+            varac_check_diagnostic = ''
             reason = _authority()
             if reason:
                 return reason
             try:
-                if not receive_only and js8 is not None and hasattr(js8, "is_busy"):
+                if not operator_qsy and not receive_only and js8 is not None and hasattr(js8, "is_busy"):
                     if bool(js8.is_busy()) and not ignore_js8_busy:
                         return "execution_js8_busy"
-                if not receive_only and varac is not None and hasattr(varac, "get_status"):
-                    status = varac.get_status(include_db_transfer=True)
-                    protected = bool(status.get("db_transfer_active")) or status.get("reason") in {"transfer", "file_wait"}
+                check_varac_handoff = not receive_only and source == "NET" and varac_expected
+                if not operator_qsy and not receive_only and proxy is not None:
+                    scheduled_handoff = getattr(proxy, "schedule_handoff_ready", None)
+                    from freqinout.core.varac_diagnostics import check_proxy, reason_text
+                    proxy_ready, proxy_diagnostic = (check_proxy(proxy, 'schedule_handoff_ready',
+                                        net_deadline=bool(source == "NET" and self.varac_net_deadline_reached(radio_id) is True))
+                                   if scheduled_qsy and callable(scheduled_handoff) else
+                                   check_proxy(proxy, 'net_handoff_ready') if source == "NET" or self.varac_net_active(radio_id) is True
+                                   else check_proxy(proxy, 'station_idle'))
+                    if proxy_ready is not True:
+                        varac_check_diagnostic = (proxy_diagnostic if reason_text(proxy_diagnostic) else
+                                                  'status_unavailable' if proxy_ready is None else '')
+                        return "execution_varac_status_unavailable" if proxy_ready is None else "execution_varac_busy"
+                    if (scheduled_qsy and not (source == "NET" and self.varac_net_deadline_reached(radio_id) is True)
+                            and varac is not None and hasattr(varac, "get_status")
+                            and varac_connection_in_progress(varac.get_status(include_db_transfer=True))):
+                        return "execution_varac_busy"
+                check_varac_handoff = check_varac_handoff and proxy is None
+                if check_varac_handoff and not hasattr(varac, "get_status"):
+                    varac_check_diagnostic = 'status_unavailable'
+                    return "execution_varac_status_unavailable"
+                if not operator_qsy and not receive_only and proxy is None and varac is not None and hasattr(varac, "get_status"):
+                    if check_varac_handoff and isinstance(varac, VarACStatusClient):
+                        status = varac.get_status(include_db_transfer=True, require_log=True)
+                    else:
+                        status = varac.get_status(include_db_transfer=True)
+                    protected = (varac_connection_in_progress(status) or bool(status.get("db_transfer_active"))
+                                 or status.get("reason") in {"transfer", "file_wait"})
                     if protected or (bool(status.get("busy")) and not ignore_varac_busy):
                         return "execution_varac_busy"
+                    if (check_varac_handoff and status.get("process_running") is not False
+                            and (status.get("process_running") is not True or status.get("reader_available") is not True)):
+                        varac_check_diagnostic = ('process_unverified' if status.get('process_running') is not True
+                                                  else 'status_unavailable')
+                        return "execution_varac_status_unavailable"
                 if guard is not None and radio_id is not None and isinstance(statuses, EndpointStatusRegistry):
                     evidence = {rid: statuses.latest(key, stale_after_s=0.8).as_dict()
                                 for rid, key in keys.items()}
@@ -4091,6 +4980,16 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 return "execution_safety_evidence_unavailable"
             if receive_only:
                 return _authority()
+            if protect_fldigi_tx and fldigi_configured:
+                self._sample_fldigi_tx(rig)
+                if self._fldigi_tx_recent(rig, quiet_seconds=fldigi_quiet):
+                    return "execution_fldigi_recent_tx"
+            if fldigi_rx is not None:
+                fldigi_rx.sample(lambda: self._read_fldigi_modem(rig))
+                if not fldigi_rx.observation_ready(self._monotonic_clock()):
+                    return "execution_fldigi_observation_unavailable"
+                if fldigi_rx.holding(self._monotonic_clock(), fldigi_quiet):
+                    return "execution_fldigi_receive_hold"
             # Companion and peer reads can be slow: PTT is read LAST, then
             # configuration/time are fenced again immediately before mutation.
             try:
@@ -4103,9 +5002,50 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     return "execution_js8_busy"
             except Exception:
                 return "execution_ptt_unavailable"
-            return _authority()
+            reason = _authority()
+            if reason:
+                return reason
+            coordinator = self._tx_coordinator_for_radio(radio_id)
+            if (not bypass_passive_coordination and read_command_refresh and coordinator is not None and coordinator.enabled
+                    and coordinator.requires_command_refresh):
+                refresh_owner = coordinator
+                with diagnostics.span(Stage.PREFLIGHT_REFRESH, radio_id or 0, mode=Mode.COMMAND) as timing:
+                    refresh_ticket = coordinator.refresh_command(resources)
+                    if refresh_ticket is None:
+                        timing.result = Result.INVALIDATED
+                if refresh_ticket is None:
+                    return "tx_coordination_refresh_unavailable"
+                reason = _authority()
+                if reason:
+                    refresh_ticket = None
+                    return reason
+            return _mutation_fence()
 
-        return _preflight, tuple(sorted(resources))
+        def _rig_fence() -> Optional[str]:
+            if bypass_passive_coordination:
+                return _preflight(read_command_refresh=False)
+            if refresh_owner is None and self._tx_coordinator_for_radio(radio_id) is None:
+                return _preflight(read_command_refresh=False)
+            return _mutation_fence()
+
+        def _diagnostics() -> dict:
+            coordinator = self._tx_coordinator_for_radio(radio_id)
+            snapshot = getattr(coordinator, "admission_snapshot", None)
+            detail = dict(snapshot(resources, net_setup_id=_net_setup_id())) if callable(snapshot) else {}
+            from freqinout.core.varac_diagnostics import reason_text
+            if reason_text(varac_check_diagnostic):
+                detail['varac_check'] = dict(radio_id=radio_id, code=varac_check_diagnostic)
+            return detail
+
+        def _receive_wait_clock():
+            if source not in {"HF", "NET", "SOP"} or not gate.current(radio_id, stamp):
+                return None
+            coordinator = self._tx_coordinator_for_radio(radio_id)
+            factory = getattr(coordinator, "new_receive_wait_clock", None)
+            return factory(resources) if callable(factory) and coordinator.uses_gate(gate) else None
+
+        return ControlPreflight(_preflight, _mutation_fence, _rig_fence, fldigi_rx, _diagnostics,
+                                _receive_wait_clock, lambda: _authority(observation_only=True)), tuple(sorted(resources))
 
     def _queue_control_action(
         self,
@@ -4136,8 +5076,9 @@ class SchedulerEngine(QObject, NetTuningMixin):
         apply_radio: bool = True,
         radio_apply_operation: Optional[RadioApplyOperation] = None,
         synchronize_js8: bool = False,
+        schedule_frequency_change: bool = False,
     ) -> bool:
-        if self._shutdown_requested:
+        if self._shutdown_requested or getattr(self, "_shutdown_draining", False):
             log.debug("SchedulerEngine: control action skipped (shutdown requested).")
             self._record_scheduler_event(
                 "skip",
@@ -4170,6 +5111,28 @@ class SchedulerEngine(QObject, NetTuningMixin):
         launch_handoff_token = self._launch_schedule_token_for_endpoint(endpoint_key)
         if launch_handoff_token is not None and control_mode in {"FLRIG", "RIGCTLD"}:
             target_js8 = None
+        coordinator = self._tx_coordinator_for_radio(device_profile_id)
+        if (coordinator is not None and coordinator.enabled and source == "NET"
+                and fldigi_net_includes_js8(schedule_entry or {})):
+            # Passive setup for an early mixed net cannot send a tune carrier.
+            auto_tune = False
+        sequence_required = (
+            target_rig is not None and control_mode in {"FLRIG", "RIGCTLD"}
+            and bool(fldigi_mode or fldigi_offset is not None)
+        )
+        gate = self._command_safety_gate()
+        completion_stamp = gate.stamp(device_profile_id)
+        identity = (device_profile_id, source, repr(entry_key), config_epoch,
+                    freq_hz, vfo, mode, fldigi_mode, fldigi_offset, js8_offset, synchronize_js8, schedule_frequency_change,
+                    bool(auto_tune), bool(apply_radio),
+                    json.dumps(schedule_entry or {}, sort_keys=True, default=str)) if sequence_required else None
+        previous = getattr(self, "_radio_apply_operations", {}).get(endpoint_key.canonical)
+        same_apply = bool(previous and previous["operation"].identity == identity
+                          and previous["stamp"] == completion_stamp)
+        if same_apply and previous["operation"].snapshot()["blocked"]:
+            # A timed-out attempt cannot re-enter the worker on every tick.
+            # A changed intent or explicit command-authority reset can retry.
+            return False
         if force_attempt:
             registry.retry_now(endpoint_key)
         if (
@@ -4190,20 +5153,24 @@ class SchedulerEngine(QObject, NetTuningMixin):
             "control_mode": str(control_mode or "").strip().upper(),
             "source": str(source or ""),
         }
-        self._record_scheduler_event(
-            "apply_attempt",
-            "control_action_queued",
-            source=source,
-            action="Queued schedule control action",
-            frequency_hz=freq_hz,
-            band=band,
-            mode=mode,
-            vfo=vfo,
-            entry_key=entry_key,
-            throttle_sec=0.0,
-            control_mode=control_mode,
-            js8_offset=js8_offset,
-        )
+        def journal_queued(attempt_id=None):
+            return self._record_scheduler_event(
+                "apply_attempt",
+                "control_action_queued",
+                source=source,
+                action="Queued schedule control action",
+                frequency_hz=freq_hz,
+                band=band,
+                mode=mode,
+                vfo=vfo,
+                entry_key=entry_key,
+                throttle_sec=0.0,
+                control_mode=control_mode,
+                js8_offset=js8_offset,
+                attempt_id=attempt_id,
+            )
+        if not sequence_required:
+            journal_queued()
 
         if control_mode == "JS8CALL" and target_js8 is None:
             log.warning("SchedulerEngine: targeted JS8Call control requested but no JS8 client is available.")
@@ -4249,20 +5216,22 @@ class SchedulerEngine(QObject, NetTuningMixin):
             js8=target_js8, control_mode=control_mode, freq_hz=freq_hz, band=band,
             ignore_coordination_prompt=ignore_coordination_prompt,
             approved_guard_signature=approved_guard_signature,
-            ignore_js8_busy=ignore_js8_busy, ignore_varac_busy=ignore_varac_busy)
-        gate = self._command_safety_gate()
-        completion_stamp = gate.stamp(device_profile_id)
+            ignore_js8_busy=ignore_js8_busy, ignore_varac_busy=ignore_varac_busy,
+            schedule_frequency_change=bool(schedule_frequency_change and apply_radio),
+            allow_mixed_setup=(not auto_tune and
+                               (radio_apply_operation is None or not radio_apply_operation.auto_tune)))
         status_registry = getattr(self, "_endpoint_status", None)
         operation = radio_apply_operation
-        if target_rig is not None and control_mode in {"FLRIG", "RIGCTLD"} and (fldigi_mode or fldigi_offset is not None):
+        if sequence_required:
             operations = getattr(self, "_radio_apply_operations", None)
             if operations is None:
                 operations = self._radio_apply_operations = {}
-            identity = (device_profile_id, source, repr(entry_key), config_epoch,
-                        freq_hz, vfo, mode, fldigi_mode, fldigi_offset, synchronize_js8,
-                        json.dumps(schedule_entry or {}, sort_keys=True, default=str))
-            previous = operations.get(endpoint_key.canonical)
-            if operation is None and previous and previous["operation"].identity == identity and previous["stamp"] == completion_stamp:
+            if operation is not None and operation.identity != identity:
+                operation.cancel()
+                operation = None
+            if operation is not None and (force_attempt or auto_tune or schedule_frequency_change or source not in {"HF", "NET", "SOP"}):
+                operation.quiet_verification = False
+            if operation is None and same_apply:
                 operation = previous["operation"]
                 if operation.snapshot()["complete"]:
                     # A fresh observed modem mismatch is a new modem-only apply.
@@ -4274,7 +5243,15 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     identity, device_profile_id, freq_hz, vfo, mode,
                     fldigi_mode, fldigi_offset, apply_radio, bool(auto_tune and control_mode == "FLRIG"),
                     getattr(self, "_monotonic_clock", time.monotonic)(),
-                    frequency_tolerance_hz=self._frequency_tolerance_hz(schedule_entry, control_mode))
+                    frequency_tolerance_hz=self._frequency_tolerance_hz(schedule_entry, control_mode),
+                    quiet_verification=bool(source in {"HF", "NET", "SOP"} and not force_attempt
+                                            and not schedule_frequency_change and not auto_tune),
+                    companion_required=bool(synchronize_js8 or js8_offset is not None),
+                    companion_offset_hz=js8_offset)
+            if force_attempt:
+                # Preserve a pending tune's one-shot identity; only revoke its
+                # eligibility for the no-write observation path.
+                operation.quiet_verification = False
             retry_kwargs = dict(
                 control_mode=control_mode, rig_client=target_rig, js8_client=target_js8,
                 endpoint_key=endpoint_key, device_profile_id=device_profile_id,
@@ -4286,20 +5263,36 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 approved_guard_signature=approved_guard_signature,
                 ignore_js8_busy=ignore_js8_busy, ignore_varac_busy=ignore_varac_busy,
                 fldigi_mode=fldigi_mode, fldigi_offset=fldigi_offset, apply_radio=apply_radio,
-                synchronize_js8=synchronize_js8)
-            operations[endpoint_key.canonical] = dict(operation=operation, stamp=completion_stamp, kwargs=retry_kwargs)
+                synchronize_js8=synchronize_js8, schedule_frequency_change=schedule_frequency_change)
+            record = dict(operation=operation, stamp=completion_stamp, kwargs=retry_kwargs)
+            if previous and previous["operation"] is operation:
+                for retained in ("last_wait_detail", "journal_transition", "journal_queued", "observation_journaled"):
+                    if retained in previous:
+                        record[retained] = previous[retained]
+            operations[endpoint_key.canonical] = record
+            if not record.get("journal_queued"):
+                record["journal_queued"] = journal_queued(operation.attempt_id) is not False
         elif radio_apply_operation is None:
             obsolete = getattr(self, "_radio_apply_operations", {}).pop(endpoint_key.canonical, None)
             if obsolete:
                 obsolete["operation"].cancel()
                 self._clear_scheduler_health_issue(f"radio-modem:{endpoint_key.canonical}")
 
+        def _set_js8_frequency(offset) -> bool:
+            setter = getattr(target_js8, "set_frequency_guarded", None)
+            fence = getattr(preflight, "fence", None)
+            if callable(setter) and fence is not None:
+                return setter(freq_hz, offset, lambda: fence() is None)
+            return target_js8.set_frequency(freq_hz, offset_hz=offset)
+
         def _perform() -> Dict[str, object]:
             if operation is not None:
                 command = FrequencyCommand(band=band, rig_hz=freq_hz, mode=mode, vfo=vfo)
-                outcome = operation.advance(target_rig, command, preflight,
-                                            getattr(self, "_monotonic_clock", time.monotonic))
                 companion_required = bool(synchronize_js8 or js8_offset is not None)
+                reader = getattr(target_js8, "observe_frequency_target", None)
+                outcome = operation.advance(target_rig, command, preflight,
+                    getattr(self, "_monotonic_clock", time.monotonic),
+                    observation_companion=(lambda: reader(device_profile_id, coordinator, resources)) if callable(reader) else None)
                 if outcome["actual_state"]["radio_apply"]["complete"] and companion_required and target_js8 is None:
                     return operation.defer_completion("Radio/FLDigi verified; required JS8Call companion unavailable")
                 if outcome["actual_state"]["radio_apply"]["complete"] and target_js8 is not None and companion_required:
@@ -4308,9 +5301,9 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     try:
                         guard = lambda: operation.check_safety(preflight, getattr(self, "_monotonic_clock", time.monotonic))
                         if guard() is not None:
-                            return operation.defer_completion("Radio/FLDigi verified; companion synchronization waiting for receive/safety")
+                            return operation.defer_completion("Radio/FLDigi verified; companion synchronization waiting for receive/safety", receive_wait=True)
                         offset = js8_offset if js8_offset is not None else target_js8.get_offset()
-                        if guard() is not None or not target_js8.set_frequency(freq_hz, offset_hz=offset):
+                        if guard() is not None or not _set_js8_frequency(offset):
                             return operation.defer_completion("Radio/FLDigi verified; companion frequency/offset update pending")
                         actual_js8 = target_js8.get_frequency()
                         actual_offset = target_js8.get_offset()
@@ -4346,9 +5339,9 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     if target_js8 and preflight() is None:
                         if js8_offset is None:
                             current_off = target_js8.get_offset()
-                            ok = preflight() is None and target_js8.set_frequency(freq_hz, offset_hz=current_off)
+                            ok = preflight() is None and _set_js8_frequency(current_off)
                         else:
-                            ok = target_js8.set_frequency(freq_hz, offset_hz=js8_offset)
+                            ok = _set_js8_frequency(js8_offset)
                 except Exception as e:
                     log.error("SchedulerEngine: error sending set_frequency to JS8Call: %s", e)
             else:
@@ -4366,14 +5359,32 @@ class SchedulerEngine(QObject, NetTuningMixin):
                         reason = preflight()
                         if reason:
                             return {"ok": False, "safety_hold": True, "reason_code": reason}
-                        ok = target_rig.set_frequency(cmd)
+                        setter = getattr(target_rig, "set_frequency_guarded", None)
+                        fence = getattr(preflight, "fence", None)
+                        if callable(setter) and fence is not None:
+                            held = None
+
+                            def check_wire():
+                                nonlocal held
+                                held = held or fence()
+                                return held
+
+                            ok = setter(cmd, check_wire)
+                            if held:
+                                return {"ok": False, "safety_hold": True, "reason_code": held}
+                        else:
+                            ok = target_rig.set_frequency(cmd)
                 except Exception as e:
                     log.error("SchedulerEngine: error sending set_frequency to FLRig: %s", e)
             if ok and control_mode in {"FLRIG", "RIGCTLD"}:
                 if auto_tune and control_mode == "FLRIG" and preflight() is None:
                     try:
                         if target_rig and hasattr(target_rig, "tune"):
-                            target_rig.tune()
+                            setter = getattr(target_rig, "tune_guarded", None)
+                            if callable(setter):
+                                setter(getattr(preflight, "fence", None))
+                            else:
+                                target_rig.tune()
                     except Exception as e:
                         log.error("SchedulerEngine: error invoking rig.tune(): %s", e)
                 if target_js8 and preflight() is None:
@@ -4381,15 +5392,15 @@ class SchedulerEngine(QObject, NetTuningMixin):
                         if js8_offset is None:
                             current_off = target_js8.get_offset()
                             if preflight() is None:
-                                target_js8.set_frequency(freq_hz, offset_hz=current_off)
+                                _set_js8_frequency(current_off)
                         else:
-                            target_js8.set_frequency(freq_hz, offset_hz=js8_offset)
+                            _set_js8_frequency(js8_offset)
                     except Exception as e:
                         log.debug("SchedulerEngine: JS8Call set_frequency (FLRig control) failed: %s", e)
             if ok and (fldigi_mode or fldigi_offset is not None) and preflight() is None:
                 try:
                     if target_rig and target_rig.is_fldigi_available() and preflight() is None:
-                        target_rig.set_fldigi_mode_offset(fldigi_mode, fldigi_offset)
+                        apply_fldigi_settings(target_rig, fldigi_mode, fldigi_offset, preflight)
                 except Exception as exc:
                     log.warning("SchedulerEngine: radio=%s FLDigi apply failed: %s", device_profile_id, exc)
             verification: Dict[str, object] = {}
@@ -4423,8 +5434,17 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     if result.get("ok") and verification and not verification.get("errors") and (not progress or progress.get("complete")):
                         status_registry.publish(endpoint_key,
                             self._endpoint_status_raw_from_verification(verification), source="command_boundary")
+                    elif (progress.get("phase") in {"waiting_receive", "observed_targets_match"}
+                          and progress.get("clearance_granted") is False):
+                        # No admission means no radio/modem mutation occurred.
+                        # Retain independently observed CAT/PTT with its normal
+                        # age: invalidating it creates a status/retry feedback loop.
+                        pass
                     else:
-                        status_registry.invalidate(endpoint_key)
+                        # Pending modem, tuning or companion verification does
+                        # not establish a CAT disconnect. Fence command proof
+                        # while keeping the last observed dial for display.
+                        status_registry.invalidate(endpoint_key, retain_display=True)
                 return result
             finally:
                 gate.release(resources)
@@ -4466,25 +5486,72 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 if not isinstance(outcomes, dict):
                     outcomes = self._command_results_by_radio = {}
                 progress = result.actual_state().get("radio_apply")
+                apply_record = getattr(self, "_radio_apply_operations", {}).get(endpoint_key.canonical)
                 if isinstance(progress, dict) and progress.get("phase") == "cancelled":
+                    self._record_scheduler_event("expired", "radio_modem_apply_cancelled", source=source,
+                        entry_key=entry_key, device_profile_id=device_profile_id,
+                        action="Radio/modem attempt cancelled", detail=str(progress.get("detail") or ""),
+                        frequency_hz=freq_hz, attempt_id=operation.attempt_id)
                     getattr(self, "_radio_apply_operations", {}).pop(endpoint_key.canonical, None)
                     self._clear_scheduler_health_issue(f"radio-modem:{endpoint_key.canonical}")
                     return
+                if (result.status == "observed_targets_match" and isinstance(progress, dict)
+                        and progress.get("phase") == "observed_targets_match"):
+                    # Observation cannot clear force flags, publish command proof,
+                    # complete launch setup or journal an applied operation.
+                    self._clear_scheduler_health_issue(f"radio-modem:{endpoint_key.canonical}")
+                    if apply_record is not None and not apply_record.get("observation_journaled"):
+                        accepted = self._record_scheduler_event("observed", "targets_already_match",
+                            source=source, entry_key=entry_key, device_profile_id=device_profile_id,
+                            endpoint_key=endpoint_key.canonical, frequency_hz=freq_hz,
+                            attempt_id=operation.attempt_id, action="Radio/modem targets already match",
+                            detail=str(progress.get("detail") or ""),
+                            observed_monotonic=progress.get("display_wait_checked_at"),
+                            clearance_granted=False, throttle_sec=0.0)
+                        apply_record["observation_journaled"] = accepted is not False
+                    if device_profile_id is not None:
+                        outcomes[int(device_profile_id)] = dict(source=source, frequency_hz=freq_hz,
+                            status="observed_targets_match", reason_code="targets_already_match",
+                            completed_monotonic=self._monotonic_clock())
+                    return
                 if isinstance(progress, dict) and not progress.get("complete"):
+                    detail = str(progress.get("detail") or "")
+                    if progress.get("blocked"):
+                        log.warning("SchedulerEngine: radio=%s endpoint=%s radio/modem apply blocked: %s",
+                                    device_profile_id, endpoint_key.safe_label, detail)
+                    elif progress.get("phase") == "waiting_receive" and apply_record is not None and apply_record.get("last_wait_detail") != detail:
+                        apply_record["last_wait_detail"] = detail
+                        log.info("SchedulerEngine: radio=%s endpoint=%s radio/modem apply waiting: %s; safety_evidence=%s",
+                                 device_profile_id, endpoint_key.safe_label, detail,
+                                 json.dumps(progress.get("safety_evidence", {}), sort_keys=True))
                     if device_profile_id is not None:
                         outcomes[int(device_profile_id)] = dict(
                             source=source, frequency_hz=freq_hz,
                             status="blocked" if progress.get("blocked") else "pending",
-                            reason_code="radio_modem_apply_pending", detail=progress.get("detail", ""),
+                            reason_code="radio_modem_apply_pending", detail=detail,
                             completed_monotonic=time.monotonic())
-                    self._record_scheduler_event(
-                        "hold", "radio_modem_apply_pending", source=source,
-                        entry_key=entry_key, frequency_hz=freq_hz,
-                        action="Radio/modem settings pending", detail=progress.get("detail", ""),
-                        device_profile_id=device_profile_id, throttle_sec=15.0)
-                    self._record_scheduler_health_issue(
-                        f"radio-modem:{endpoint_key.canonical}", str(progress.get("detail", "")),
-                        source=source, frequency_hz=freq_hz, cooldown_sec=15.0)
+                    transition = (str(progress.get("phase") or ""), bool(progress.get("blocked")),
+                                  str(progress.get("deferral_reason") or ""), detail,
+                                  bool(progress.get("clearance_granted")))
+                    if apply_record is not None and apply_record.get("journal_transition") != transition:
+                        accepted = self._record_scheduler_event(
+                            "blocked" if progress.get("blocked") else "deferred", "radio_modem_apply_pending", source=source,
+                            entry_key=entry_key, frequency_hz=freq_hz,
+                            action="Radio/modem settings pending", detail=detail,
+                            device_profile_id=device_profile_id, attempt_id=operation.attempt_id,
+                            phase=progress.get("phase"), reason_code=progress.get("deferral_reason"),
+                            safety_evidence=progress.get("safety_evidence"),
+                            clearance_granted=progress.get("clearance_granted"))
+                        if accepted is not False:
+                            apply_record["journal_transition"] = transition
+                    if expected_traffic_wait(progress):
+                        # Expected traffic deferral is represented by the named
+                        # pending action, not a station-health failure.
+                        self._clear_scheduler_health_issue(f"radio-modem:{endpoint_key.canonical}")
+                    else:
+                        self._record_scheduler_health_issue(
+                            f"radio-modem:{endpoint_key.canonical}", str(progress.get("detail", "")),
+                            source=source, frequency_hz=freq_hz, cooldown_sec=15.0)
                     return
                 if isinstance(progress, dict) and progress.get("complete"):
                     self._clear_scheduler_health_issue(f"radio-modem:{endpoint_key.canonical}")
@@ -4520,6 +5587,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                         throttle_sec=0.0,
                         endpoint_key=endpoint_key.canonical,
                         generation=result.generation,
+                        attempt_id=operation.attempt_id if operation is not None else None,
                     )
                     return
                 if ok:
@@ -4550,6 +5618,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                         throttle_sec=0.0,
                         endpoint_key=endpoint_key.canonical,
                         generation=result.generation,
+                        attempt_id=operation.attempt_id if operation is not None else None,
                     )
                     command_outcome = outcomes.get(int(device_profile_id)) if device_profile_id is not None else None
 
@@ -4617,6 +5686,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                         failures=failures,
                         endpoint_key=endpoint_key.canonical,
                         generation=result.generation,
+                        attempt_id=operation.attempt_id if operation is not None else None,
                         reason_code=result.reason_code,
                     )
                     self._record_scheduler_event(
@@ -4635,6 +5705,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                         backoff_s=round(backoff, 1),
                         endpoint_key=endpoint_key.canonical,
                         generation=result.generation,
+                        attempt_id=operation.attempt_id if operation is not None else None,
                         reason_code=result.reason_code,
                     )
             self._queue_scheduler_thread_call(_apply_result)
@@ -4794,8 +5865,6 @@ class SchedulerEngine(QObject, NetTuningMixin):
         candidates: List[datetime.datetime] = []
         prompt_specs = [
             ("frequency", "freq_enforcement_mode", "freq_prompt_interval"),
-            ("mode", "fldigi_enforcement_mode", "fldigi_prompt_interval"),
-            ("fldigi_offset", "fldigi_enforcement_mode", "fldigi_prompt_interval"),
             ("offset", "js8_enforcement_mode", "js8_prompt_interval"),
         ]
         for flag_key, mode_key, interval_key in prompt_specs:
@@ -4905,7 +5974,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
             return dict(self._last_varac_status)
 
     def _varac_busy_ok(self, status: Optional[Dict[str, object]] = None) -> bool:
-        status = status or self._varac_status()
+        status = self._varac_status() if status is None else status
         try:
             return not bool(status.get("busy"))
         except Exception:
@@ -5112,6 +6181,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
         now_ts: Optional[float] = None,
         radio_id: Optional[int] = None,
         control_settings: Optional[object] = None,
+        receive_guarded: bool = False,
     ) -> Tuple[bool, Optional[str]]:
         state = self._fldigi_busy_state_for_radio(radio_id)
         source_upper = (source or "").upper()
@@ -5171,15 +6241,23 @@ class SchedulerEngine(QObject, NetTuningMixin):
             return True, "checking FLDigi receive activity"
         checked_ts = float(status.get("checked_ts") or 0.0)
         if checked_ts <= 0.0 or now_ts - checked_ts >= self._fldigi_busy_check_interval_s:
-            self._clear_fldigi_busy_evidence(radio_id=radio_id)
-            state._fldigi_busy_check_result = None
+            idle_handoff = bool(receive_guarded and checked_ts > 0.0
+                                and not status.get("error") and not status.get("busy"))
+            if not idle_handoff:
+                self._clear_fldigi_busy_evidence(radio_id=radio_id)
+                state._fldigi_busy_check_result = None
             self._queue_fldigi_busy_check(
                 entry_key=entry_key,
                 source=source,
                 target_frequency_hz=target_frequency_hz,
                 radio_id=radio_id,
             )
-            return True, "checking FLDigi receive activity"
+            if not idle_handoff:
+                return True, "checking FLDigi receive activity"
+            # Completed idle log parsing is a readiness hint, not permission to
+            # retune. Refresh it in the background without repeatedly discarding
+            # the result while target PTT verification is completing. Fresh
+            # receive/quiet protection and checked PTT still fence every write.
         if status.get("error"):
             self._clear_fldigi_busy_evidence(radio_id=radio_id)
             return False, None
@@ -5352,7 +6430,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 source=source,
                 device_profile_id=radio_id,
                 action=f"Holding schedule change because {label} protected traffic is active",
-                detail=f"CommsPlan will not break through active VarAC file transfer/file-wait traffic. Reason: {detail_reason}",
+                detail=f"CommsPlan waits for the active VarAC connection or transfer to finish. Reason: {detail_reason}",
                 throttle_sec=30.0,
                 reason=detail_reason,
                 hold_age_s=round(hold_age, 1),
@@ -5799,6 +6877,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
             (row.get("vfo") or "").strip().upper(),
             (row.get("fldigi_mode") or "").strip().upper(),
             str(row.get("fldigi_offset") or "").strip(),
+            fldigi_net_includes_js8(row),
+            str(row.get("primary_js8call_group") or "").strip().upper(),
             str(row.get("fldigi_tuning_json") or "{}"),
             str(row.get("js8_offset") or row.get("js8call_offset") or "").strip(),
             (row.get("start_utc") or "").strip(),
@@ -6450,12 +7530,12 @@ class SchedulerEngine(QObject, NetTuningMixin):
         emin = _parse_hhmm_to_minutes(str(row.get("end_utc") or ""))
         if smin is None or emin is None:
             return out
-        start_min = smin
+        early_minutes = 0
         if include_early:
             try:
-                start_min = max(0, smin - int(row.get("early_checkin", 0) or 0))
+                early_minutes = max(0, int(row.get("early_checkin", 0) or 0))
             except Exception:
-                start_min = smin
+                early_minutes = 0
         recurrence = str(row.get("recurrence") or "Weekly").strip()
         if recurrence == "Monthly":
             recurrence = "Periodic"
@@ -6465,17 +7545,21 @@ class SchedulerEngine(QObject, NetTuningMixin):
         base_date = now_utc.date()
         for offset in range(0, max(1, int(horizon_days)) + 1):
             day_date = base_date + datetime.timedelta(days=offset)
+            recurrence_date = day_date - datetime.timedelta(days=int(row.get('_net_source_day_offset', 0)))
             weekday_name = _python_weekday_to_day_name(day_date.weekday())
             weekday_upper = weekday_name.upper()
             prev_day = _prev_day_name(weekday_name).upper()
-            if recurrence == "Bi-Weekly" and not biweekly_week_is_eligible(row, day_date):
+            if recurrence == "Bi-Weekly" and not biweekly_week_is_eligible(row, recurrence_date):
                 continue
             effective_day = row_day
-            if recurrence == "Daily":
+            if recurrence == "Daily" and '_net_source_day_offset' not in row:
                 effective_day = "ALL"
             if effective_day not in {"ALL", weekday_upper}:
                 continue
-            if not self._monthly_match(
+            if row.get('_net_source_day_offset') and recurrence == 'Periodic':
+                if self._month_week_index(recurrence_date) not in (month_weeks or [1]):
+                    continue
+            elif not self._monthly_match(
                 datetime.datetime.combine(day_date, datetime.time(12, 0), tzinfo=datetime.timezone.utc),
                 weekday_upper if effective_day == "ALL" else effective_day,
                 prev_day,
@@ -6486,8 +7570,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 continue
             candidate = datetime.datetime.combine(
                 day_date,
-                datetime.time(start_min // 60, start_min % 60, tzinfo=datetime.timezone.utc),
-            )
+                datetime.time(smin // 60, smin % 60, tzinfo=datetime.timezone.utc),
+            ) - datetime.timedelta(minutes=early_minutes)
             if candidate > now_utc + datetime.timedelta(seconds=1):
                 out.append(candidate)
         return out
@@ -6501,14 +7585,20 @@ class SchedulerEngine(QObject, NetTuningMixin):
         sop_sched: List[Dict],
         policy_rows: List[Dict],
         horizon_days: int = 62,
+        current_entries: Optional[Tuple[Optional[Dict], Optional[Dict], Optional[Dict]]] = None,
     ) -> Tuple[Optional[datetime.datetime], str, Optional[Dict]]:
         candidates: Set[datetime.datetime] = set()
         daily_boundary, _daily_next = next_effective_daily_boundary(now_utc, hf_sched, horizon_days=horizon_days)
         if daily_boundary is not None:
             candidates.add(daily_boundary)
-        current_hf = self._find_active_hf_entry(now_utc, hf_sched)
-        current_net = self._find_active_net_entry(now_utc, net_sched)
-        current_sop, _meta = self._find_active_sop_entry(now_utc, sop_sched)
+        if current_entries is None:
+            current_hf = self._find_active_hf_entry(now_utc, hf_sched)
+            current_net = self._find_active_net_entry(now_utc, net_sched)
+            current_sop, _meta = self._find_active_sop_entry(now_utc, sop_sched)
+        else:
+            # Only reused within this evaluation at this exact instant. Failed
+            # current-source reads must retain the independent next-search path.
+            current_hf, current_net, current_sop = current_entries
         current_source, current_entry, _policy = self._select_runtime_source(
             now_utc=now_utc, hf_entry=current_hf, net_entry=current_net, sop_entry=current_sop, policy_rows=policy_rows)
         def command_identity(row):
@@ -6537,6 +7627,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 end = date + datetime.timedelta(minutes=end_min, days=1 if end_min <= start_min else 0)
                 if end > now_utc:
                     candidates.add(end)
+        current_occurrence_ready = False
+        current_occurrence = None
         for candidate in sorted(candidates):
             probe_utc = candidate
             hf_next = self._find_active_hf_entry(probe_utc, hf_sched)
@@ -6551,10 +7643,19 @@ class SchedulerEngine(QObject, NetTuningMixin):
             )
             if not next_entry:
                 continue  # Entering a gap does not command a new destination.
-            current_occurrence = self._active_row_occurrence_start(now_utc, current_entry) if current_entry else None
+            if not current_occurrence_ready:
+                current_occurrence = self._active_row_occurrence_start(now_utc, current_entry) if current_entry else None
+                current_occurrence_ready = True
             next_occurrence = self._active_row_occurrence_start(candidate, next_entry)
+            if (current_source == next_source == 'NET' and current_entry.get('_net_source_continuity')
+                    and current_entry.get('_net_source_continuity') == next_entry.get('_net_source_continuity')):
+                from freqinout.core.assigned_net_sources import net_source_occurrence_start
+                next_occurrence = net_source_occurrence_start(next_entry, next_occurrence)
+                compared_current = net_source_occurrence_start(current_entry, current_occurrence)
+            else:
+                compared_current = current_occurrence
             if (next_source != current_source or command_identity(next_entry) != command_identity(current_entry)
-                    or next_occurrence != current_occurrence):
+                    or next_occurrence != compared_current):
                 return candidate, next_source, next_entry
         return None, "NONE", None
 
@@ -7072,6 +8173,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 js8_client=js8_client,
                 control_mode=mode,
                 varac_client=_varac_client,
+                observe_fldigi_tx=bool(control_settings.get("use_fldigi", False)),
+                fldigi_receive=self._fldigi_receive_monitor(target_radio_id, rig_client),
             )
         now_ts = time.time()
         age_s = snapshot.age_seconds()
@@ -7205,32 +8308,41 @@ class SchedulerEngine(QObject, NetTuningMixin):
         if not self._scheduler_enabled():
             self._prompt_active = False
             self._prompt_items = []
-            self._last_fldigi_offset_prompt_sig = None
             return
         control_mode = self._control_mode()
         if control_mode in ("MANUAL", "NONE"):
             self._prompt_active = False
             self._prompt_items = []
-            self._last_fldigi_offset_prompt_sig = None
             return
         if self._net_corrections_suppressed() or self.current_source == "NET":
             self._prompt_active = False
             self._prompt_items = []
-            self._last_fldigi_offset_prompt_sig = None
             return
         entry = self.current_schedule_entry or {}
         if not entry:
             self._prompt_active = False
             self._prompt_items = []
-            self._last_fldigi_offset_prompt_sig = None
             return
         entry_radio_id = self._entry_manual_control_radio_id(entry)
         if not self._automatic_source_enabled(entry_radio_id, self.current_source):
             return
+        # This is the primary reminder loop. Use the cached runtime binding
+        # instead of resolving a device through the profile database.
+        manager = getattr(self, "station_runtime_manager", None)
+        runtime = getattr(manager, "_runtimes", {}).get(entry_radio_id)
+        rig = getattr(runtime, "rig_client", None) if manager is not None and entry_radio_id else self.rig
+        quiet = self._fldigi_quiet_seconds(entry_radio_id)
+        receive = self._fldigi_receive_monitor(entry_radio_id, rig)
+        if (self._fldigi_tx_recent(rig, quiet_seconds=quiet)
+                or receive is not None and receive.holding(self._monotonic_clock(), quiet)):
+            if self._prompt_active:
+                self._prompt_active = False
+                self._prompt_items = []
+                self.off_schedule_cleared.emit()
+            return
         if self._radio_manual_control_blocks_off_schedule_prompt(entry_radio_id):
             self._prompt_active = False
             self._prompt_items = []
-            self._last_fldigi_offset_prompt_sig = None
             self._last_off_schedule_flags = {
                 "frequency": False,
                 "mode": False,
@@ -7250,7 +8362,6 @@ class SchedulerEngine(QObject, NetTuningMixin):
             self._prompt_active = False
             self._prompt_items = []
             self._prompt_entry_key = entry_key
-            self._last_fldigi_offset_prompt_sig = None
             self._reset_prompt_timers(now_ts)
             try:
                 self.off_schedule_cleared.emit()
@@ -7262,17 +8373,15 @@ class SchedulerEngine(QObject, NetTuningMixin):
         if self._scheduling_suspended(now_utc):
             return
         freq_prompt = self._enforcement_mode("freq_enforcement_mode", radio_id=entry_radio_id) == "Prompt"
-        fldigi_prompt = self._enforcement_mode("fldigi_enforcement_mode", radio_id=entry_radio_id) == "Prompt"
         js8_prompt = self._enforcement_mode("js8_enforcement_mode", radio_id=entry_radio_id) == "Prompt"
-        if not (freq_prompt or fldigi_prompt or js8_prompt):
+        if not (freq_prompt or js8_prompt):
             self._prompt_active = False
             self._prompt_items = []
-            self._last_fldigi_offset_prompt_sig = None
             return
         flags = self._off_schedule_flags(
             entry,
             check_frequency=freq_prompt,
-            check_mode=fldigi_prompt,
+            check_mode=False,
             check_offset=js8_prompt,
             control_mode=control_mode,
         )
@@ -7280,14 +8389,13 @@ class SchedulerEngine(QObject, NetTuningMixin):
             fresh_state = self._fresh_off_schedule_state_for_prompt(
                 entry,
                 check_frequency=freq_prompt,
-                check_mode=fldigi_prompt,
+                check_mode=False,
                 check_offset=js8_prompt,
             )
             flags = dict(fresh_state.flags)
         if not any(flags.values()):
             self._prompt_active = False
             self._prompt_items = []
-            self._last_fldigi_offset_prompt_sig = None
             self._last_off_schedule_flags = {
                 "frequency": False,
                 "mode": False,
@@ -7296,20 +8404,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
             }
             return
         if self._prompt_active:
-            if not bool(flags.get("fldigi_offset")):
-                self._last_fldigi_offset_prompt_sig = None
             return
-        fldigi_offset_prompt_sig: Optional[Tuple[Optional[int], Optional[int]]] = None
-        fldigi_offset_prompt_changed = False
-        if fldigi_prompt and bool(flags.get("fldigi_offset")):
-            fldigi_offset_prompt_sig = (
-                self._expected_fldigi_offset(entry),
-                self._current_fldigi_offset(),
-            )
-            fldigi_offset_prompt_changed = (
-                self._last_fldigi_offset_prompt_sig is not None
-                and fldigi_offset_prompt_sig != self._last_fldigi_offset_prompt_sig
-            )
         prev_flags = self._last_off_schedule_flags or {}
         items: List[str] = []
         if flags["frequency"] and freq_prompt:
@@ -7318,18 +8413,6 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 now_ts - self._prompt_state["frequency"]["last_prompt_ts"] >= interval * 60
             ):
                 items.append("Frequency")
-        if flags["fldigi_offset"] and fldigi_prompt:
-            interval = self._prompt_interval_minutes("fldigi_prompt_interval", radio_id=entry_radio_id)
-            if fldigi_offset_prompt_changed or (not prev_flags.get("fldigi_offset")) or (
-                now_ts - self._prompt_state["fldigi_offset"]["last_prompt_ts"] >= interval * 60
-            ):
-                items.append("FLDigi Offset")
-        if flags["mode"] and fldigi_prompt:
-            interval = self._prompt_interval_minutes("fldigi_prompt_interval", radio_id=entry_radio_id)
-            if (not prev_flags.get("mode")) or (
-                now_ts - self._prompt_state["mode"]["last_prompt_ts"] >= interval * 60
-            ):
-                items.append("FLDigi Mode")
         if flags["offset"] and js8_prompt:
             interval = self._prompt_interval_minutes("js8_prompt_interval", radio_id=entry_radio_id)
             if (not prev_flags.get("offset")) or (
@@ -7337,31 +8420,20 @@ class SchedulerEngine(QObject, NetTuningMixin):
             ):
                 items.append("Offset")
         if not items:
-            if bool(flags.get("fldigi_offset")):
-                self._last_fldigi_offset_prompt_sig = fldigi_offset_prompt_sig
-            else:
-                self._last_fldigi_offset_prompt_sig = None
             self._last_off_schedule_flags = dict(flags)
             return
         if self._off_schedule_prompt_suppressed(entry, items, entry_radio_id, now_ts):
             self._last_off_schedule_flags = dict(flags)
             return
-        if any(item in {"Mode", "FLDigi Mode", "FLDigi Offset"} for item in items):
-            self._fldigi_force_apply_once = False
         self._prompt_active = True
         self._prompt_items = items
         for item in items:
             if item == "Frequency":
                 self._prompt_state["frequency"]["last_prompt_ts"] = now_ts
-            elif item in {"Mode", "FLDigi Mode"}:
-                self._prompt_state["mode"]["last_prompt_ts"] = now_ts
-            elif item == "FLDigi Offset":
-                self._prompt_state["fldigi_offset"]["last_prompt_ts"] = now_ts
             elif item == "Offset":
                 self._prompt_state["offset"]["last_prompt_ts"] = now_ts
         self._record_off_schedule_prompt_context(entry, items, entry_radio_id)
         self.off_schedule_detected.emit({"entry": entry, "items": items, "device_profile_id": entry_radio_id})
-        self._last_fldigi_offset_prompt_sig = fldigi_offset_prompt_sig if bool(flags.get("fldigi_offset")) else None
         self._last_off_schedule_flags = dict(flags)
 
     def _hold_for_frequency_prompt(
@@ -7538,10 +8610,12 @@ class SchedulerEngine(QObject, NetTuningMixin):
         if modem_items:
             self._queue_modem_prompt_apply(entry, source, modem_items)
 
-    def _queue_modem_prompt_apply(self, entry: Dict, source: str, items: List[str]) -> None:
+    def _queue_modem_prompt_apply(self, entry: Dict, source: str, items: List[str], *,
+                                  fldigi_restore=None) -> None:
         """Apply only the requested modem fields through the target endpoint lane."""
         rig, js8, _varac, settings, radio_id = self._control_context_for_entry(entry)
-        if (self._net_corrections_suppressed(radio_id) or source == "NET"
+        if (self._manual_net_active_for_radio(radio_id)
+                or (fldigi_restore is None and (self._net_corrections_suppressed(radio_id) or source == "NET"))
                 or not self._automatic_source_enabled(radio_id, source)
                 or not self._scheduler_enabled_for_radio(radio_id)):
             return
@@ -7552,45 +8626,158 @@ class SchedulerEngine(QObject, NetTuningMixin):
         fldigi_mode = self._expected_fldigi_mode(entry) if apply_fldigi else None
         fldigi_offset = self._expected_fldigi_offset(entry) if apply_fldigi else None
         js8_offset = self._js8_offset_setting(settings) if "Offset" in items else None
+        freq_hz = self._parse_freq_hz(entry.get("frequency") or "") or 0
         preflight, resources = self._capture_control_preflight(
             entry=entry, source=source, radio_id=radio_id, endpoint_key=endpoint,
             config_epoch=int(getattr(self, "_endpoint_config_epochs", {}).get(endpoint.canonical, 0)),
             rig=rig, js8=js8, control_mode=mode,
-            freq_hz=self._parse_freq_hz(entry.get("frequency") or "") or 0,
+            freq_hz=freq_hz,
             band=entry.get("band") or "", ignore_coordination_prompt=False,
             ignore_js8_busy=False, ignore_varac_busy=False)
         gate = self._command_safety_gate()
+        completion_stamp = gate.stamp(radio_id)
+        completion_epoch = getattr(self, "_endpoint_config_epochs", {}).get(endpoint.canonical, 0)
+        lane_registry = self._ensure_endpoint_lane_registry()
+        monitor, candidate, quiet = fldigi_restore or (None, None, None)
+        tolerance = self._frequency_tolerance_hz(entry, mode) if monitor is not None else 0
+        if monitor is not None and not (fldigi_mode or fldigi_offset is not None):
+            monitor.finish_restore(candidate)
+            return
+        requests = getattr(self, "_fldigi_restore_requests", None)
+        if requests is None:
+            requests = self._fldigi_restore_requests = {}
+        signature = (source, radio_id, id(monitor), candidate, freq_hz,
+                     fldigi_mode, fldigi_offset, quiet, completion_epoch)
+        previous = requests.get(endpoint.canonical)
+        if (monitor is not None and previous is not None
+                and previous["signature"] == signature
+                and previous["registry"] is lane_registry
+                and previous["lane"] is lane_registry.lane(endpoint)
+                and previous["lane"] is not None and not previous["lane"].snapshot().closed
+                and (previous["completion_queued"].is_set()
+                     or lane_registry.is_latest(endpoint, previous.get("generation")))
+                and gate.current(radio_id, previous["stamp"])):
+            return  # Keep one semantic return through queueing and Qt publication.
+        request = None
+        if monitor is not None:
+            request = dict(signature=signature, registry=lane_registry,
+                           lane=lane_registry.lane(endpoint), stamp=completion_stamp,
+                           completion_queued=Event())
+            requests[endpoint.canonical] = request
 
         def operation() -> Dict[str, object]:
             if not gate.acquire(resources):
-                return {"ok": False, "reason_code": "shared_resource_reserved"}
+                return {"ok": False, "safety_hold": True, "reason_code": "shared_resource_reserved"}
             try:
                 reason = preflight()
                 if reason:
-                    return {"ok": False, "reason_code": reason}
+                    return {"ok": False, "safety_hold": True, "reason_code": reason}
                 if apply_fldigi:
                     if rig is None or not rig.is_fldigi_available():
                         return {"ok": False, "reason_code": "fldigi_unavailable"}
+                    if monitor is not None:
+                        try:
+                            actual_hz = rig.get_vfo_frequency()
+                        except Exception:
+                            actual_hz = None
+                        if not freq_hz or not actual_hz:
+                            return {"ok": False, "safety_hold": True, "reason_code": "fldigi_restore_frequency_unknown"}
+                        if abs(actual_hz - freq_hz) > tolerance:
+                            monitor.finish_restore(candidate)
+                            return {"ok": False, "safety_hold": True, "reason_code": "fldigi_restore_frequency_changed"}
+                        actual = self._read_fldigi_modem(rig)
+                        if (not monitor.sample(actual, force=True)
+                                or monitor.restore_candidate(self._monotonic_clock(), quiet) != candidate):
+                            return {"ok": False, "safety_hold": True, "reason_code": "fldigi_receive_restore_changed"}
                     reason = preflight()
                     if reason:
-                        return {"ok": False, "reason_code": reason}
-                    if not rig.set_fldigi_mode_offset(fldigi_mode, fldigi_offset):
+                        return {"ok": False, "safety_hold": True, "reason_code": reason}
+                    if not apply_fldigi_settings(rig, fldigi_mode, fldigi_offset, preflight):
+                        reason = preflight()
+                        if reason:
+                            return {"ok": False, "safety_hold": True, "reason_code": reason}
                         return {"ok": False, "reason_code": "fldigi_apply_failed"}
+                    if monitor is not None:
+                        modem = self._read_fldigi_modem(rig)
+                        from freqinout.core.fldigi_activity import modem_identity
+                        if (modem is None or (fldigi_mode and modem_identity(modem[0]) != modem_identity(fldigi_mode))
+                                or (fldigi_offset is not None and modem[1] != fldigi_offset)):
+                            monitor.restore_readback_failed()
+                            return {"ok": False, "reason_code": "fldigi_restore_readback_mismatch"}
+                        monitor.finish_restore(candidate)
                 if js8_offset is not None:
                     reason = preflight()
                     if reason:
-                        return {"ok": False, "reason_code": reason}
+                        return {"ok": False, "safety_hold": True, "reason_code": reason}
                     if js8 is None:
                         return {"ok": False, "reason_code": "js8_unavailable"}
-                    js8.set_offset(js8_offset)
+                    setter = getattr(js8, "set_offset_guarded", None)
+                    fence = getattr(preflight, "fence", None)
+                    if callable(setter) and fence is not None:
+                        setter(js8_offset, preflight, lambda: fence() is None)
+                    else:
+                        js8.set_offset(js8_offset)
                 return {"ok": True}
             finally:
                 gate.release(resources)
 
-        self._ensure_endpoint_lane_registry().submit(
-            endpoint, occurrence_id=f"modem-review:{radio_id}:{time.monotonic_ns()}",
-            operation=operation, completion=lambda _result: None,
-            timeout_s=self._control_timeout_s)
+        def complete(result: EndpointResult) -> None:
+            if monitor is None:
+                return
+            request["completion_queued"].set()
+
+            def publish() -> None:
+                if requests.get(endpoint.canonical) is not request:
+                    return
+                requests.pop(endpoint.canonical, None)
+                if (getattr(self, "_shutdown_requested", False)
+                        or not gate.current(radio_id, completion_stamp)
+                        or getattr(self, "_endpoint_config_epochs", {}).get(endpoint.canonical, 0) != completion_epoch
+                        or not lane_registry.is_latest(endpoint, result.generation)
+                        or result.status == "superseded"):
+                    return
+                verified = result.status in {"applied_and_verified", "applied_unverified"}
+                reason = result.reason_code or result.status
+                detail = (f"Returned FLDigi to {fldigi_mode or 'scheduled mode'} / {fldigi_offset} Hz"
+                          if verified else f"FLDigi quiet-time return blocked: {reason}")
+                outcomes = getattr(self, "_command_results_by_radio", None)
+                if not isinstance(outcomes, dict):
+                    outcomes = self._command_results_by_radio = {}
+                if radio_id is not None:
+                    outcomes[int(radio_id)] = dict(
+                        source=source, frequency_hz=freq_hz, status=result.status,
+                        reason_code=reason, detail=detail,
+                        completed_monotonic=self._monotonic_clock())
+                self._record_scheduler_event(
+                    "verified" if verified else "hold",
+                    "fldigi_quiet_return_verified" if verified else "fldigi_quiet_return_blocked",
+                    source=source, entry=entry, device_profile_id=radio_id,
+                    action="FLDigi quiet-time return", detail=detail,
+                    endpoint_key=endpoint.canonical, frequency_hz=freq_hz,
+                    throttle_sec=60.0, return_reason=reason)
+
+            self._queue_scheduler_thread_call(publish)
+
+        try:
+            submission = lane_registry.submit(
+                endpoint, occurrence_id=f"modem-review:{radio_id}:{time.monotonic_ns()}",
+                operation=operation, completion=complete,
+                timeout_s=self._control_timeout_s)
+        except Exception:
+            if monitor is not None and requests.get(endpoint.canonical) is request:
+                requests.pop(endpoint.canonical, None)
+            raise
+        if monitor is not None and requests.get(endpoint.canonical) is request:
+            request["lane"] = lane_registry.lane(endpoint)
+            request["generation"] = submission.generation
+            if submission.disposition in {"stopped", "stale"}:
+                requests.pop(endpoint.canonical, None)
+            self._record_scheduler_event(
+                "queued", "fldigi_quiet_return_queued", source=source, entry=entry,
+                device_profile_id=radio_id, action="FLDigi quiet-time return queued",
+                detail=f"Endpoint queue: {submission.disposition}",
+                endpoint_key=endpoint.canonical, frequency_hz=freq_hz,
+                generation=submission.generation, throttle_sec=60.0)
 
     def _suspend_for_minutes(
         self,
@@ -7774,6 +8961,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
         if self._control_mode() in ("MANUAL", "NONE"):
             return
         entry = self.current_schedule_entry or {}
+        if not entry:
+            return
         if any(record["kwargs"]["rig_client"] is self.rig
                for record in getattr(self, "_radio_apply_operations", {}).values()):
             return
@@ -7876,7 +9065,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
             try:
                 if preflight() is not None:
                     return {"available": True, "applied": False}
-                applied = bool(rig and rig.set_fldigi_mode_offset(mode, offset))
+                applied = bool(rig and apply_fldigi_settings(rig, mode, offset, preflight))
             except Exception as exc:
                 return {"available": True, "applied": False, "error": str(exc)}
             return {"available": True, "applied": applied}
@@ -8154,6 +9343,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 if not required.issubset(cols):
                     return False
                 select_order = [
+                    "id",
                     "day_utc",
                     "recurrence",
                     "biweekly_offset_weeks",
@@ -8167,6 +9357,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     "early_checkin",
                     "auto_tune",
                     "primary_js8call_group",
+                    "tx_coordination_js8",
                     "comment",
                     "net_name",
                     "group_name",
@@ -8188,6 +9379,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     rows.append(
                         normalize_schedule_target_fields(
                             {
+                                "id": int(row_data.get("id") or 0),
+                                "source_table": table,
                                 "day_utc": row_data.get("day_utc") or "",
                                 "recurrence": row_data.get("recurrence") or "Weekly",
                                 "biweekly_offset_weeks": biweekly,
@@ -8203,6 +9396,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                                 else 0,
                                 "auto_tune": bool(row_data.get("auto_tune")),
                                 "primary_js8call_group": row_data.get("primary_js8call_group") or "",
+                                "tx_coordination_js8": int(fldigi_net_includes_js8(row_data)),
                                 "comment": row_data.get("comment") or "",
                                 "net_name": row_data.get("net_name") or "",
                                 "group_name": row_data.get("group_name") or "",
@@ -8912,6 +10106,9 @@ class SchedulerEngine(QObject, NetTuningMixin):
         policy_rows = [dict(row) for row in policies if isinstance(row, dict)]
 
         from freqinout.core.operator_schedule_authorization import review_schedule, ensure_assigned_schedule_authority
+        from freqinout.core.assigned_net_sources import sources_for_plan, resolve_net_references
+        net_source_plans = {}
+        live_net_sources = None
         lanes: List[Dict[str, object]] = []
         for profile in active_profiles:
             try:
@@ -8935,6 +10132,33 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     if plan_snapshot else ([], [], True))
             else:
                 assigned_hf, assigned_net, has_assigned_plan = [], [], False
+            if assigned_net and not plan_source_error:
+                try:
+                    source_plan = plan_by_device[device_id]
+                    dependencies = json.loads(str(source_plan.get('source_refs_json') or '[]'))
+                    if not isinstance(dependencies, list) or any(not isinstance(ref, str) for ref in dependencies):
+                        raise ScheduleSourceError('Invalid plan source dependencies')
+                    net_dependencies = [ref.split(':', 1)[1] for ref in dependencies if ref.startswith('hf_net_schedule:')]
+                    for dependency in net_dependencies:
+                        if dependency.startswith('plan:') and dependency not in net_source_plans:
+                            net_source_plans[dependency] = store.get_frequency_plan(int(dependency[5:])) or {}
+                    needs_live = '__live__' in net_dependencies or (not net_dependencies and any(
+                        row.get('source_key') or row.get('source_row_id') or row.get('id') for row in assigned_net))
+                    if needs_live and live_net_sources is None:
+                        # One worker read in the existing revision fence. This
+                        # verifies a source; it never replaces assigned windows.
+                        from freqinout.core.schedule_source_inputs import read_plan_schedule_table
+                        captured = read_plan_schedule_table(self._config_dir() / 'freqinout_nets.db',
+                            ('net_schedule_tab',), max_rows=50_000)
+                        # Only this table has live command-token coverage and
+                        # belongs to the detached Outlook catalogue.
+                        live_net_sources = captured[1] if captured is not None else []
+                    sources = sources_for_plan(source_plan, settings=settings_snapshot or {},
+                        plans=tuple(net_source_plans.values()), live_rows=live_net_sources or [])
+                    assigned_net = [row for row, _ in resolve_net_references(assigned_net, sources)]
+                except (ScheduleSourceError, TypeError, ValueError, OverflowError) as exc:
+                    plan_source_error = f'Net source unavailable for radio {device_id}: {exc}'
+                    assigned_hf, assigned_net = [], []
             if has_assigned_plan:
                 hf_rows = [normalize_schedule_target_fields(row) for row in assigned_hf if isinstance(row, dict)]
                 net_rows = [normalize_schedule_target_fields(row) for row in assigned_net if isinstance(row, dict)]
@@ -8983,6 +10207,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 {
                     "schedule_source_error": plan_source_error,
                     "schedule_review": lane_review,
+                    "plan_scheduling_disabled": bool(plan and str(plan.get('status') or 'saved') == 'saved' and plan.get('enabled') in (False, 0, '0', 'false')),
                     "device_profile": dict(profile),
                     "device_profile_id": device_id,
                     "device_name": str(profile.get("name") or ""),
@@ -9140,8 +10365,36 @@ class SchedulerEngine(QObject, NetTuningMixin):
             )
             finish_phase("source_load")
             evaluated_at = self._utc_now()
+            source_revision = copy.deepcopy(getattr(configuration_cache, "revision", None))
+            def materialization_week(now):
+                return now.date() - datetime.timedelta(days=(now.weekday() + 1) % 7)
+
+            if (source_revision is not None
+                    and source_revision[1] != materialization_week(evaluated_at)):
+                raise ScheduleSourceError("Source materialization week changed before evaluation")
             evaluated = self._evaluate_active_schedule_lane_rows(lanes, evaluated_at)
             valid_until = self._schedule_lane_projection_deadline(lanes, evaluated_at)
+            next_interval = None
+            # Independently evaluate the adjacent interval; never extend the
+            # current selection's expiry or evaluate recurrence on a UI reader.
+            # Weekly source materialization must be renewed by the worker.
+            if materialization_week(evaluated_at) == materialization_week(valid_until):
+                lookahead_key = (source_revision, generation, valid_until)
+                cached_next = getattr(configuration_cache, "next_interval", None)
+                if (not force and source_revision is not None and cached_next is not None
+                        and cached_next[0] == lookahead_key):
+                    next_interval = copy.deepcopy(cached_next[1])
+                else:
+                    next_interval = {
+                        "evaluated_at_utc": valid_until,
+                        "valid_until_utc": self._schedule_lane_projection_deadline(lanes, valid_until),
+                        "evaluated": tuple(self._evaluate_active_schedule_lane_rows(lanes, valid_until)),
+                    }
+                    if configuration_cache is not None and source_revision is not None:
+                        configuration_cache.next_interval = (
+                            (lookahead_key, copy.deepcopy(next_interval))
+                            if all(not lane.get("schedule_evaluation_failed")
+                                   for lane in next_interval["evaluated"]) else None)
             finish_phase("evaluate")
             try:
                 manual_states = self._manual_control_service.list_active_states()
@@ -9149,12 +10402,17 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 log.debug("SchedulerEngine: failed loading cached manual control states: %s", exc)
                 manual_states = None
             finish_phase("manual_state_read")
+            tracker = getattr(configuration_cache, "tracker", None)
+            if tracker is not None and source_revision is not None and tracker.key() != source_revision[0]:
+                raise ScheduleSourceError("Configuration changed during schedule evaluation")
             return {
                 "phase_timings": phase_timings,
                 "lanes": tuple(dict(row) for row in lanes if isinstance(row, dict)),
                 "evaluated": tuple(evaluated),
                 "evaluated_at_utc": evaluated_at,
                 "valid_until_utc": valid_until,
+                "next_interval": next_interval,
+                "source_revision": source_revision,
                 "manual_states": tuple(manual_states) if manual_states is not None else None,
                 "completed_monotonic": self._monotonic_clock(),
                 "elapsed_ms": max(
@@ -9203,9 +10461,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 valid_until = result.get("valid_until_utc")
                 evaluated_at = result.get("evaluated_at_utc")
                 current_utc = self._utc_now()
-                if (not isinstance(valid_until, datetime.datetime)
-                        or not isinstance(evaluated_at, datetime.datetime)
-                        or not evaluated_at <= current_utc < valid_until):
+                if self._schedule_lane_projection_interval(result, current_utc) is None:
                     # A slow evaluation or clock adjustment crossed its boundary.
                     # Keep command authority closed and request fresh evaluation.
                     self._request_active_schedule_lane_rows_refresh(force=True)
@@ -9231,6 +10487,9 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     "evaluated": tuple(dict(row) for row in result.get("evaluated", ()) if isinstance(row, dict)),
                     "evaluated_at_utc": evaluated_at,
                     "valid_until_utc": valid_until,
+                    "next_interval": (dict(result["next_interval"])
+                                      if isinstance(result.get("next_interval"), dict) else None),
+                    "source_revision": result.get("source_revision"),
                 }
                 states: Dict[int, SchedulerManualControlState] = {}
                 for state in result.get("manual_states") or ():
@@ -9318,11 +10577,12 @@ class SchedulerEngine(QObject, NetTuningMixin):
         if request_refresh:
             self._request_active_schedule_lane_rows_refresh(force=force)
         current_utc = now_utc or self._utc_now()
-        cache = getattr(self, "_active_schedule_lane_rows_cache", None) or {}
-        if not self._schedule_lane_projection_is_current(current_utc):
+        interval = self._current_schedule_lane_projection_interval(current_utc)
+        if interval is None:
             return []
-        return [dict(lane) for lane in cache.get("evaluated", ())
-                if int(lane.get("device_profile_id") or 0) not in getattr(self, "_operator_sources_pending", set())]
+        return [dict(lane) for lane in interval.get("evaluated", ())
+                if not lane.get("schedule_evaluation_failed")
+                and int(lane.get("device_profile_id") or 0) not in getattr(self, "_operator_sources_pending", set())]
 
     def schedule_projection_status(self) -> str:
         """Cache-only presentation; a failed load is distinct from pending work."""
@@ -9332,8 +10592,14 @@ class SchedulerEngine(QObject, NetTuningMixin):
 
     def schedule_display_cache_key(self):
         """Memory-only publication and temporal-validity key for UI readers."""
+        now = self._utc_now()
+        interval = self._schedule_lane_projection_interval(
+            getattr(self, "_active_schedule_lane_rows_cache", None) or {}, now)
         return (int(getattr(self, "_schedule_publication_revision", 0)),
-                self._schedule_lane_projection_is_current(self._utc_now()),
+                self._schedule_lane_projection_is_current(now),
+                interval.get("evaluated_at_utc") if interval is not None else None,
+                bool(getattr(self, "_schedule_config_refresh_pending", False)),
+                bool(getattr(self, "_schedule_projection_failed", False)),
                 tuple(sorted(getattr(self, "_operator_sources_pending", set()))))
 
     def schedule_lane_display_snapshot(self) -> List[Dict[str, object]]:
@@ -9342,21 +10608,44 @@ class SchedulerEngine(QObject, NetTuningMixin):
         Presentation only: automatic writers must use active_schedule_lanes and
         its validity fence, never this retained view.
         """
-        current = self._schedule_lane_projection_is_current(self._utc_now())
+        now = self._utc_now()
+        current = self._schedule_lane_projection_is_current(now)
         cache = getattr(self, "_active_schedule_lane_rows_cache", None) or {}
-        return [{**dict(lane), "schedule_projection_pending": not current or int(lane.get("device_profile_id") or 0) in getattr(self, "_operator_sources_pending", set())}
-                for lane in cache.get("evaluated", ()) if isinstance(lane, Mapping)]
+        interval = self._schedule_lane_projection_interval(cache, now) or cache
+        rechecking = getattr(self, "_schedule_config_refresh_pending", False) or getattr(self, "_schedule_projection_failed", False)
+        pending_radios = getattr(self, "_operator_sources_pending", set())
+        rows = []
+        for lane in interval.get("evaluated", ()):
+            if not isinstance(lane, Mapping):
+                continue
+            radio_pending = int(lane.get("device_profile_id") or 0) in pending_radios
+            rows.append({**lane, "schedule_projection_pending": not current or radio_pending,
+                         "schedule_assignment_rechecking": rechecking or radio_pending})
+        return rows
 
     def _schedule_lane_projection_is_current(self, now_utc: datetime.datetime) -> bool:
+        return self._current_schedule_lane_projection_interval(now_utc) is not None
+
+    def _current_schedule_lane_projection_interval(self, now_utc):
+        # A proxy worker may read during owner-thread publication. Capture one
+        # publication for both validity and selection, never mix two snapshots.
         if (getattr(self, "_schedule_projection_failed", False)
                 or getattr(self, "_schedule_config_refresh_pending", False)):
-            return False
+            return None
         cache = getattr(self, "_active_schedule_lane_rows_cache", None) or {}
-        evaluated_at = cache.get("evaluated_at_utc")
-        valid_until = cache.get("valid_until_utc")
-        return (isinstance(evaluated_at, datetime.datetime)
-                and isinstance(valid_until, datetime.datetime)
-                and evaluated_at <= now_utc < valid_until)
+        return self._schedule_lane_projection_interval(cache, now_utc)
+
+    @staticmethod
+    def _schedule_lane_projection_interval(cache, now_utc):
+        """Select only an independently worker-evaluated half-open interval."""
+        for interval in (cache, cache.get("next_interval")):
+            if not isinstance(interval, dict):
+                continue
+            start, end = interval.get("evaluated_at_utc"), interval.get("valid_until_utc")
+            if (isinstance(start, datetime.datetime) and isinstance(end, datetime.datetime)
+                    and start <= now_utc < end):
+                return interval
+        return None
 
     @staticmethod
     def _schedule_lane_projection_deadline(rows, now_utc: datetime.datetime) -> datetime.datetime:
@@ -9381,22 +10670,26 @@ class SchedulerEngine(QObject, NetTuningMixin):
             net_rows = list(lane.get("net_rows") or [])
             sop_rows = list(lane.get("sop_rows") or [])
             policy_rows = list(lane.get("policy_rows") or [])
+            current_entries_valid = True
             try:
                 hf_active = self._find_active_hf_entry(now_utc, hf_rows)
             except Exception as exc:
                 log.debug("SchedulerEngine: failed active HF lane evaluation for %s: %s", lane.get("device_name"), exc)
                 hf_active = None
+                current_entries_valid = False
             try:
                 net_active = self._find_active_net_entry(now_utc, net_rows)
             except Exception as exc:
                 log.debug("SchedulerEngine: failed active Net lane evaluation for %s: %s", lane.get("device_name"), exc)
                 net_active = None
+                current_entries_valid = False
             try:
                 sop_active, sop_meta = self._find_active_sop_entry(now_utc, sop_rows)
             except Exception as exc:
                 log.debug("SchedulerEngine: failed active SOP lane evaluation for %s: %s", lane.get("device_name"), exc)
                 sop_active = None
                 sop_meta = {}
+                current_entries_valid = False
             source, active_entry, policy_override = self._select_runtime_source(
                 now_utc=now_utc,
                 hf_entry=hf_active,
@@ -9411,6 +10704,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     net_sched=net_rows,
                     sop_sched=sop_rows,
                     policy_rows=policy_rows,
+                    current_entries=(hf_active, net_active, sop_active) if current_entries_valid else None,
                 )
             except Exception as exc:
                 log.debug("SchedulerEngine: failed next lane evaluation for %s: %s", lane.get("device_name"), exc)
@@ -9419,7 +10713,11 @@ class SchedulerEngine(QObject, NetTuningMixin):
             out.update(
                 {
                     "current_source": source,
-                    "schedule_gap": bool(lane.get("has_assigned_plan") and not lane.get("schedule_source_error") and not active_entry),
+                    "schedule_evaluation_failed": not current_entries_valid,
+                    "schedule_inputs_known": current_entries_valid,
+                    "schedule_source_error": (lane.get("schedule_source_error") or
+                                              ("Schedule evaluation unavailable" if not current_entries_valid else "")),
+                    "schedule_gap": bool(current_entries_valid and lane.get("has_assigned_plan") and not lane.get("schedule_source_error") and not active_entry),
                     "current_entry": dict(active_entry) if isinstance(active_entry, dict) else {},
                     "hf_entry": dict(hf_active) if isinstance(hf_active, dict) else {},
                     "net_entry": dict(net_active) if isinstance(net_active, dict) else {},
@@ -10128,6 +11426,36 @@ class SchedulerEngine(QObject, NetTuningMixin):
             schedule_entry=entry,
         )
 
+    def _record_schedule_mode_transition(self, radio_id, mode):
+        """One bounded semantic event, not one record per scheduler poll."""
+        states = getattr(self, '_schedule_mode_by_radio', None)
+        if states is None:
+            states = self._schedule_mode_by_radio = {}
+        key = (mode['state'], mode['detail'])
+        previous = states.get(radio_id)
+        if previous == key:
+            return False
+        states[radio_id] = key
+        while len(states) > 128:
+            states.pop(next(iter(states)))
+        if mode['state'] in {'off', 'unconfigured', 'gap'}:
+            getattr(self, '_last_off_schedule_prompt_by_radio', {}).pop(radio_id, None)
+            suppressions = getattr(self, '_off_schedule_prompt_suppress_until_by_key', {})
+            for identity in tuple(suppressions):
+                if identity and identity[0] == radio_id:
+                    suppressions.pop(identity, None)
+            try:
+                self.radio_off_schedule_cleared.emit(int(radio_id))
+            except RuntimeError:
+                pass  # Lightweight tests may construct an engine without QObject.
+        if mode['state'] in {'off', 'unconfigured', 'gap'} or (
+                mode['state'] == 'scheduled' and previous is not None):
+            log.info('SchedulerEngine: radio=%s %s. %s', radio_id, mode['label'], mode['detail'])
+            self._record_scheduler_event('info', 'schedule_mode_changed', source='NONE', entry={},
+                action=mode['label'], detail=mode['detail'], device_profile_id=radio_id,
+                schedule_mode=mode['state'])
+        return True
+
     def _apply_active_schedule_lanes(
         self,
         *,
@@ -10157,6 +11485,17 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 radio_id = 0
             if radio_id <= 0:
                 continue
+            from freqinout.core.manual_schedule_mode import classify_schedule_mode
+            schedule_mode = classify_schedule_mode(lane)
+            mode_changed = self._record_schedule_mode_transition(radio_id, schedule_mode)
+            if schedule_mode['state'] in {'off', 'unconfigured'} and mode_changed:
+                self._clear_fldigi_busy_check_state(radio_id)
+                self._clear_scheduler_health_issue(self._radio_no_active_schedule_health_key(radio_id),
+                    scope=str(lane.get('device_name') or f'radio {radio_id}'), radio_profile_id=f'radio_{radio_id}')
+            if schedule_mode['state'] in {'off', 'unconfigured'} and self._entry_is_primary(None, radio_id):
+                self.current_schedule_entry = {}
+                self.current_source = 'NONE'
+                self._fldigi_apply_pending = False
             if self._entry_is_primary(None, radio_id) and hasattr(self, "next_change_utc"):
                 next_time = lane.get("next_entry_start_utc")
                 next_source = str(lane.get("next_entry_source") or "NONE")
@@ -10207,10 +11546,6 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 f"endpoint-ownership:{radio_id}",
                 device_profile_id=radio_id,
             )
-            if writer_ids and radio_id not in writer_ids:
-                # A compatible alias is represented by the deterministic
-                # lowest-profile writer for its shared route.
-                continue
             source_error = str(lane.get("schedule_source_error") or "")
             if source_error:
                 self._record_scheduler_health_issue(
@@ -10225,6 +11560,12 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 )
                 continue
             self._clear_scheduler_health_issue(f"schedule-source:{radio_id}", device_profile_id=radio_id)
+            if schedule_mode['state'] in {'checking', 'unavailable'}:
+                continue
+            if schedule_mode['state'] in {'off', 'unconfigured'}:
+                # This presentation-only mode does not disable endpoint/PTT/RF
+                # monitoring or confer authority on any manual command.
+                continue
             source = str(lane.get("current_source") or "NONE")
             entry = lane.get("current_entry")
             if not isinstance(entry, dict) or not entry:
@@ -10254,18 +11595,18 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     + "."
                     + next_detail
                 )
-                if lane.get("schedule_gap") and (lane.get("schedule_review") or {}).get("valid"):
+                if schedule_mode['state'] == 'gap' or (lane.get("schedule_gap") and (lane.get("schedule_review") or {}).get("valid")):
                     self._maybe_release_quick_qsy(lane, now_utc)
                     self._clear_scheduler_health_issue(self._radio_no_active_schedule_health_key(radio_id),
                         scope=radio_name, radio_profile_id=f"radio_{radio_id}")
-                    self._record_scheduler_event(
-                        "info", "schedule_gap", source="NONE",
-                        action="Keeping current frequency and mode until the next scheduled change",
-                        detail=detail, device_profile_id=radio_id, frequency_plan_name=plan_name,
-                        throttle_sec=60.0,
-                    )
+                    if mode_changed and schedule_mode['state'] != 'gap':
+                        self._record_scheduler_event(
+                            "info", "schedule_gap", source="NONE",
+                            action="Keeping current frequency and mode until the next scheduled change",
+                            detail=detail, device_profile_id=radio_id, frequency_plan_name=plan_name)
                     continue
-                log.warning("SchedulerEngine: %s", detail)
+                if mode_changed:
+                    log.warning("SchedulerEngine: %s", detail)
                 self._record_scheduler_health_issue(
                     self._radio_no_active_schedule_health_key(radio_id),
                     detail,
@@ -10290,6 +11631,10 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     next_source=next_source,
                 )
                 continue
+            if writer_ids and radio_id not in writer_ids:
+                # Command dispatch has one active writer per shared route;
+                # every radio still receives its own no-entry/status handling.
+                continue
             self._clear_scheduler_health_issue(
                 self._radio_no_active_schedule_health_key(radio_id),
                 scope=str(lane.get("device_name") or f"radio {radio_id}"),
@@ -10299,6 +11644,25 @@ class SchedulerEngine(QObject, NetTuningMixin):
             suspended, _until = self._scheduling_suspended_for_radio(radio_id, now_utc)
             if suspended:
                 continue
+            if handoff is not None:
+                started, key, epoch = handoff
+                registry = getattr(self, "_endpoint_status", None)
+                if (not isinstance(registry, EndpointStatusRegistry)
+                        or key != self._endpoint_keys_by_profile.get(radio_id)
+                        or not isinstance(key, EndpointKey)
+                        or epoch != self._endpoint_config_epochs.get(key.canonical, 0)):
+                    continue
+                snapshot = registry.latest(key, stale_after_s=2.0)
+                if not self._launch_schedule_readback_current(snapshot, started):
+                    continue
+                if self._operating_group_resolution_error(entry):
+                    continue
+                effective_entry, _ = self._entry_with_operating_group_overrides(entry)
+                frequency = self._parse_freq_hz(str(effective_entry.get("frequency") or ""))
+                if frequency and self._launch_schedule_readback_matches(snapshot, effective_entry, frequency):
+                    # Keep fresh launch proof available to the acknowledgement.
+                    # A redundant retune would need clearance from companions.
+                    continue
             row = dict(entry)
             row["target_scope"] = "device_profile"
             row["target_device_profile_id"] = radio_id
@@ -10609,18 +11973,19 @@ class SchedulerEngine(QObject, NetTuningMixin):
             return None
         day = str(row.get("day_utc") or "ALL").strip().upper()
         recurrence = str(row.get("recurrence") or "Weekly")
-        if recurrence == "Daily":
+        if recurrence == "Daily" and '_net_source_day_offset' not in row:
             day = "ALL"
         weeks = self._parse_month_weeks(row.get("month_weeks", "")) or [1]
         midnight = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
         matches = []
         for offset in (-1, 0, 1):
             occurrence_day = midnight + datetime.timedelta(days=offset)
+            recurrence_date = occurrence_day.date() - datetime.timedelta(days=int(row.get('_net_source_day_offset', 0)))
             if day != "ALL" and day != _python_weekday_to_day_name(occurrence_day.weekday()).upper():
                 continue
-            if recurrence in {"Periodic", "Monthly"} and self._month_week_index(occurrence_day.date()) not in weeks:
+            if recurrence in {"Periodic", "Monthly"} and self._month_week_index(recurrence_date) not in weeks:
                 continue
-            if recurrence == "Bi-Weekly" and not biweekly_week_is_eligible(row, occurrence_day.date()):
+            if recurrence == "Bi-Weekly" and not biweekly_week_is_eligible(row, recurrence_date):
                 continue
             start = occurrence_day + datetime.timedelta(minutes=start_min)
             end = occurrence_day + datetime.timedelta(minutes=end_min, days=1 if end_min <= start_min else 0)
@@ -11302,6 +12667,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 return "operator_net_active"
         if source == "QSY":
             self._invalidate_command_authority(entry_radio_id)
+            ignore_js8_busy = ignore_varac_busy = ignore_fldigi_busy = True
         elif source in {"HF", "NET", "SOP"} and (
             getattr(self, "_schedule_projection_failed", False)
             or getattr(self, "_schedule_config_refresh_pending", False)
@@ -11337,7 +12703,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
         vfo_raw = (effective_entry.get("vfo") or "A").strip().upper()
         vfo: Optional[str] = vfo_raw if vfo_raw in ("A", "B") else None
         auto_tune = bool(effective_entry.get("auto_tune"))
-        apply_fldigi = bool(apply_fldigi and getattr(control_settings, "get", lambda _key, default: default)("use_fldigi", True))
+        fldigi_configured = bool(getattr(control_settings, "get", lambda _key, default: default)("use_fldigi", True))
+        apply_fldigi = bool(apply_fldigi and fldigi_configured)
         rig_mode = self._resolve_rig_mode(effective_entry)
 
         # Update internal state regardless of whether we can actually
@@ -11525,19 +12892,58 @@ class SchedulerEngine(QObject, NetTuningMixin):
             occurrence_start = self._active_row_occurrence_start(
                 now_utc or self._utc_now(), effective_entry
             )
+            from freqinout.core.assigned_net_sources import net_source_occurrence_start
+            canonical_start = net_source_occurrence_start(effective_entry, occurrence_start) if effective_entry.get('_net_source_continuity') else occurrence_start
             entry_key += (
-                self._entry_transition_signature(effective_entry),
-                occurrence_start.isoformat() if occurrence_start is not None else "",
+                effective_entry.get('_net_source_continuity') or self._entry_transition_signature(effective_entry),
+                canonical_start.isoformat() if canonical_start is not None else "",
             )
+        elif source in {"HF", "SOP"}:
+            entry_key += (self._entry_transition_signature(effective_entry),)
         endpoint_key = self._control_endpoint_key(
             control_mode,
             rig_client=rig_client,
             js8_client=js8_client,
             entry_key=entry_key,
         )
+        last = getattr(self, "_last_applied_by_endpoint", {}).get(endpoint_key.canonical)
+        automatic = source in {"HF", "NET", "SOP"}
+        fldigi_rx = self._fldigi_receive_monitor(target_radio_id, rig_client) if automatic and fldigi_configured else None
+        if fldigi_rx is not None and hasattr(fldigi_rx, "set_target"):
+            fldigi_rx.set_target(self._expected_fldigi_mode(effective_entry),
+                                 self._expected_fldigi_offset(effective_entry),
+                                 intent=(source, effective_entry.get('_net_source_continuity') or self._entry_transition_signature(effective_entry),
+                                         canonical_start.isoformat() if source == "NET" and canonical_start else ""))
+        quiet = self._fldigi_quiet_seconds(target_radio_id) if automatic and fldigi_configured else 0.0
+        if fldigi_rx is not None and hasattr(fldigi_rx, "diagnostic_snapshot"):
+            diagnostic = fldigi_rx.diagnostic_snapshot(self._monotonic_clock(), quiet)
+            diagnostic["last_applied_matches"] = last == (entry_key, source)
+            diagnostic["forced_evaluation"] = bool(force)
+            diagnostic["restore_candidate_ready"] = fldigi_rx.restore_candidate(self._monotonic_clock(), quiet) is not None
+            if diagnostic["return_pending"] or not diagnostic["observation_ready"]:
+                self._record_scheduler_event(
+                    "info", "fldigi_quiet_return_state", source=source,
+                    entry=effective_entry, device_profile_id=target_radio_id,
+                    action="FLDigi quiet-time state",
+                    # Keep changing clock values out of the throttle signature.
+                    # Timing remains available in structured export metadata.
+                    detail=str({key: value for key, value in diagnostic.items()
+                                if key != "quiet_elapsed_seconds"}), frequency_hz=freq_hz,
+                    quiet_state=diagnostic,
+                    endpoint_key=endpoint_key.canonical, throttle_sec=60.0)
+        if quiet and self._fldigi_tx_recent(rig_client, quiet_seconds=quiet):
+            self.active_entry_changed.emit(effective_entry, source)
+            return "fldigi_recent_tx"
+        if fldigi_rx is not None and fldigi_rx.holding(self._monotonic_clock(), quiet):
+            self.active_entry_changed.emit(effective_entry, source)
+            return "fldigi_receive_hold"
+        # Apply history deduplicates schedule commands; it is not permission
+        # for a timer return. The monitor tracks the current intent, and the
+        # worker rechecks authority, traffic and the actual radio before writes.
+        restore = (fldigi_rx.restore_candidate(self._monotonic_clock(), quiet)
+                   if fldigi_rx is not None and not force else None)
         if source == "NET" and not force and not ignore_net_suppression:
-            last = getattr(self, "_last_applied_by_endpoint", {}).get(endpoint_key.canonical)
-            if last == (entry_key, source):
+            if last == (entry_key, source) and restore is None:
                 # No command is required for this net. Leave operator changes
                 # alone without probing status or creating/dismissing prompts
                 # belonging to another radio.
@@ -11551,6 +12957,11 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 )
                 self.active_entry_changed.emit(effective_entry, source)
                 return
+        if source in {"HF", "SOP"} and not force and not scheduler_transition:
+            if last == (entry_key, source):
+                # Steady schedules leave the operator's modem alone, even
+                # when automatic radio or JS8 reconciliation is needed.
+                apply_fldigi = False
         if force or scheduler_transition:
             self._maybe_refresh_external_status_snapshot(force=True)
         if target_radio_id is not None:
@@ -11572,6 +12983,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
             js8_client=js8_client,
             settings=control_settings,
             allow_external_reads=target_radio_id is None,
+            check_mode=apply_fldigi,
         )
         current_freq_hz = off_state.actual_frequency_hz
         freq_matches = (
@@ -11580,6 +12992,22 @@ class SchedulerEngine(QObject, NetTuningMixin):
             and abs(current_freq_hz - off_state.target_frequency_hz)
             <= self._frequency_tolerance_hz(effective_entry, control_mode)
         )
+        if restore is not None and not actual_state.stale and not freq_matches:
+            self._record_scheduler_event(
+                "hold", "fldigi_quiet_return_frequency_hold", source=source,
+                entry=effective_entry, device_profile_id=target_radio_id,
+                action="FLDigi quiet-time return held: radio frequency differs",
+                detail=f"Observed {current_freq_hz} Hz; scheduled {freq_hz} Hz",
+                endpoint_key=endpoint_key.canonical, frequency_hz=freq_hz, throttle_sec=60.0)
+        if restore is not None and (actual_state.stale or freq_matches):
+            observed = restore[0]
+            desired = (self._expected_fldigi_mode(effective_entry), self._expected_fldigi_offset(effective_entry))
+            if any(wanted is not None and current != (wanted.upper() if isinstance(wanted, str) else wanted)
+                   for current, wanted in zip(observed, desired)):
+                self._queue_modem_prompt_apply(entry, source, ["FLDigi Mode", "FLDigi Offset"],
+                                               fldigi_restore=(fldigi_rx, restore, quiet))
+                return "pending_verification"
+            fldigi_rx.finish_restore(restore)
         want_freq_change = bool(force or scheduler_transition or current_freq_hz is None or not freq_matches)
         want_js8_offset_change = bool(
             apply_js8_offset and off_state.flags.get("offset")
@@ -11601,7 +13029,12 @@ class SchedulerEngine(QObject, NetTuningMixin):
             registry = getattr(self, "_endpoint_status", None)
             if isinstance(target_key, EndpointKey) and isinstance(registry, EndpointStatusRegistry):
                 target_snapshot = registry.latest(target_key, stale_after_s=30.0)
-        varac_status = dict(target_snapshot.varac_status if target_snapshot is not None else self._last_varac_status or {})
+        if target_snapshot is not None:
+            varac_status = dict(target_snapshot.varac_status)
+        elif target_radio_id is None or self._entry_is_primary(effective_entry, target_radio_id):
+            varac_status = dict(self._last_varac_status or {})
+        else:
+            varac_status = {}
         js8_busy = bool(target_snapshot.js8_busy if target_snapshot is not None else self._last_js8_busy)
         if ignore_wait_prompt:
             if self._varac_wait_prompt_active:
@@ -11651,11 +13084,18 @@ class SchedulerEngine(QObject, NetTuningMixin):
             ignore_fldigi_busy=ignore_fldigi_busy,
             radio_id=safety_target_radio_id,
             control_settings=control_settings,
+            receive_guarded=fldigi_rx is not None,
         )
         # Safety: avoid changing frequency while a backend is busy transmitting.
         busy_reasons = []
         ptt_hold_active = False
         ptt_state_known = bool(actual_state.flrig_ptt_known and not actual_state.flrig_ptt_stale)
+        target_ptt_resolved = safety_target_radio_id is not None and ptt_state_known
+        if target_ptt_resolved:
+            self._clear_scheduler_health_issue(
+                "ptt-state", device_profile_id=safety_target_radio_id, endpoint_safety_hold=False,
+                action="Target rig PTT status verified.",
+            )
         requires_target_ptt_evidence = bool(
             safety_target_radio_id is not None
             and want_radio_change
@@ -11748,8 +13188,10 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 self._clear_local_ptt_busy_evidence(radio_id=safety_target_radio_id)
             except TypeError:
                 self._clear_local_ptt_busy_evidence()
-            if safety_target_radio_id is not None:
-                self._clear_scheduler_health_issue("ptt-state", device_profile_id=safety_target_radio_id)
+            if target_ptt_resolved:
+                self._clear_scheduler_health_issue(
+                    "flrig-ptt", device_profile_id=safety_target_radio_id, active_hold=False
+                )
         try:
             shared_ptt = self._shared_ptt_lock_status(
                 force=False if safety_target_radio_id is not None else bool(force),
@@ -11797,17 +13239,18 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 self._clear_shared_ptt_block_evidence(radio_id=safety_target_radio_id)
             except TypeError:
                 self._clear_shared_ptt_block_evidence()
-        if not ptt_hold_active:
-            self._clear_scheduler_health_issue("flrig-ptt", device_profile_id=safety_target_radio_id)
+        if not ptt_hold_active and safety_target_radio_id is None:
+            self._clear_scheduler_health_issue("flrig-ptt")
             if self._last_ptt_active and not ptt_state_known:
                 age = actual_state.flrig_ptt_age_s
+                age_s = round(float(age), 1) if isinstance(age, (int, float)) else None
                 self._record_scheduler_health_issue(
                     "ptt-state",
                     "PTT state is stale or unknown; not holding schedule on stale PTT",
                     cooldown_sec=30.0,
                     source=source,
                     frequency_hz=freq_hz,
-                    ptt_age_s=round(float(age), 1) if isinstance(age, (int, float)) else None,
+                    ptt_age_s=age_s,
                 )
                 self._record_scheduler_event(
                     "status",
@@ -11819,7 +13262,7 @@ class SchedulerEngine(QObject, NetTuningMixin):
                     detail="CommsPlan will not hold the operating plan indefinitely on stale PTT state.",
                     frequency_hz=freq_hz,
                     throttle_sec=30.0,
-                    ptt_age_s=round(float(age), 1) if isinstance(age, (int, float)) else None,
+                    ptt_age_s=age_s,
                 )
 
         js8_delay, js8_reason = self._should_delay_for_external_busy(
@@ -11829,22 +13272,31 @@ class SchedulerEngine(QObject, NetTuningMixin):
             source=source,
             busy=bool(want_radio_change and js8_busy),
             reason="RX/TX",
-            # An explicit QSY override may bypass receive activity, but never
-            # permit an offset mutation while JS8Call reports RX/TX activity.
-            ignore_busy=bool(ignore_js8_busy and not want_js8_offset_change),
+            # Explicit QSY owns receive/offset changes; the worker still
+            # checks real radio PTT immediately before each mutation.
+            ignore_busy=bool(source == "QSY" or ignore_js8_busy and not want_js8_offset_change),
         )
         if js8_delay:
             busy_reasons.append(f"JS8Call is busy ({js8_reason or 'RX/TX'})")
 
-        varac_is_busy = bool(want_freq_change and not self._varac_busy_ok(status=varac_status))
+        varac_link_in_progress = varac_connection_in_progress(varac_status)
+        varac_is_busy = bool((source == "NET" or want_radio_change) and varac_link_in_progress
+                             or want_freq_change and not self._varac_busy_ok(status=varac_status))
         if varac_is_busy:
             varac_reason = str(varac_status.get("reason") or "").strip()
         else:
             varac_reason = ""
-        varac_protected_transfer = bool(varac_status.get("db_transfer_active")) or varac_reason in {
+        varac_protected_traffic = varac_link_in_progress or bool(varac_status.get("db_transfer_active")) or varac_reason in {
             "transfer",
             "file_wait",
         }
+        # Only the per-radio proxy can latch out further VarAC PTT at the NET
+        # deadline. The worker obtains that latch and fresh PTT-off before QSY;
+        # this cached decision merely lets the request reach that boundary.
+        deadline_proxy = getattr(self, "_varac_independent_proxy", lambda _rid: None)(safety_target_radio_id)
+        net_varac_deadline = bool(source == "NET" and want_freq_change
+                                 and self.varac_net_deadline_reached(safety_target_radio_id or 0) is True
+                                 and callable(getattr(deadline_proxy, "schedule_handoff_ready", None)))
         varac_delay, varac_delay_reason = self._should_delay_for_external_busy(
             kind="varac",
             radio_id=safety_target_radio_id,
@@ -11852,11 +13304,14 @@ class SchedulerEngine(QObject, NetTuningMixin):
             source=source,
             busy=varac_is_busy,
             reason=varac_reason or "busy",
-            ignore_busy=bool(ignore_varac_busy and not varac_protected_transfer),
-            protected_busy=varac_protected_transfer,
+            ignore_busy=bool(source == "QSY" or net_varac_deadline or ignore_varac_busy and not varac_protected_traffic),
+            protected_busy=varac_protected_traffic and source != "QSY" and not net_varac_deadline,
         )
         if varac_delay:
-            if varac_delay_reason:
+            if varac_link_in_progress and source == "NET":
+                busy_reasons.append("Net waiting for a VarAC connection attempt" if varac_reason == "connecting"
+                                    else "Net waiting for VarAC to disconnect")
+            elif varac_delay_reason:
                 busy_reasons.append(f"VarAC is busy ({varac_delay_reason})")
             else:
                 busy_reasons.append("VarAC is busy")
@@ -11987,9 +13442,20 @@ class SchedulerEngine(QObject, NetTuningMixin):
         # write.  PTT is intentionally absent here: it gates a required retune,
         # but it is not evidence for or against an already matching frequency.
         apply_record = getattr(self, "_radio_apply_operations", {}).get(endpoint_key.canonical)
-        apply_pending = bool(apply_record and not apply_record["operation"].snapshot()["complete"])
+        apply_operation = apply_record["operation"] if apply_record else None
+        apply_progress = apply_operation.snapshot() if apply_operation else {}
+        apply_pending = bool(apply_record and not (apply_progress.get("complete") or apply_progress.get("blocked")))
+        # The general drift view tolerates absent optional modem data. An
+        # existing blocked modem apply requires actual matching observations.
+        blocked_modem_matches = not apply_progress.get("blocked") or (
+            (not apply_operation.fldigi_mode or
+             actual_state.fldigi_mode == apply_operation.fldigi_mode.strip().upper())
+            and (apply_operation.fldigi_offset is None or
+                 actual_state.fldigi_offset_hz == apply_operation.fldigi_offset)
+        )
         readback_matches_intent = bool(
             not apply_pending
+            and blocked_modem_matches
             and not force
             and not scheduler_transition
             and not actual_state.stale
@@ -11998,6 +13464,10 @@ class SchedulerEngine(QObject, NetTuningMixin):
             and freq_matches
         )
         if readback_matches_intent:
+            if apply_progress.get("blocked"):
+                self._radio_apply_operations.pop(endpoint_key.canonical, None)
+                self._clear_scheduler_health_issue(f"radio-modem:{endpoint_key.canonical}")
+                getattr(self, "_command_results_by_radio", {}).pop(target_radio_id, None)
             self._expected_state_by_endpoint[endpoint_key.canonical] = {
                 "frequency_hz": int(freq_hz),
                 "vfo": str(vfo or "").strip().upper()[:1],
@@ -12144,8 +13614,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
                 freq_hz,
             )
 
-        log.info(
-            "SchedulerEngine applying entry (%s) from %s: radio=%s band=%s freq=%s vfo=%s mode=%s comment=%s",
+        log.debug(
+            "SchedulerEngine evaluating entry (%s) from %s: radio=%s band=%s freq=%s vfo=%s mode=%s comment=%s",
             control_mode,
             source,
             target_radio_id or "-",
@@ -12196,6 +13666,8 @@ class SchedulerEngine(QObject, NetTuningMixin):
             fldigi_offset=fldigi_center if apply_fldigi else None,
             apply_radio=bool(force or scheduler_transition or not freq_matches or off_state.flags.get("vfo")),
             synchronize_js8=bool(getattr(control_settings, "get", lambda _key, default: default)("use_js8call", False)),
+            schedule_frequency_change=bool(source in {"HF", "NET", "SOP"}
+                and (scheduler_transition or current_freq_hz is None or not freq_matches)),
         )
         if not queued:
             log.debug("SchedulerEngine: control action skipped (pending/backoff).")

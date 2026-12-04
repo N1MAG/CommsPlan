@@ -355,6 +355,7 @@ def dispatch_expect_auto_reply(
         response_text,
         timeout_s=timeout_s,
         clear_selected_target=True,
+        automatic=True,
     )
     decision = "sent" if send_result.sent else "blocked"
     reason = send_result.detail

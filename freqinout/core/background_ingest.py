@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -31,6 +32,7 @@ from freqinout.core.multi_rig_runtime_status import (
     build_multi_rig_runtime_status,
 )
 from freqinout.core.multi_radio_store import MultiRadioStore
+from freqinout.core.multi_rig_guardrails import load_varac_bbs_memberships, varac_shared_bbs_members_are_cluster_scoped
 from freqinout.core.observation_backfill import backfill_observations
 from freqinout.core.observation_queries import ObservationQuery, query_observations
 from freqinout.core.peer_schedule_infer import infer_peer_schedules
@@ -490,9 +492,9 @@ class BackgroundIngestController(QObject):
         if not raw:
             return ""
         try:
-            return str(Path(raw).expanduser().resolve()).lower()
+            return os.path.normcase(str(Path(raw).expanduser().resolve()))
         except Exception:
-            return str(Path(raw).expanduser()).lower()
+            return os.path.normcase(str(Path(raw).expanduser()))
 
     @staticmethod
     def _truthy(value: object, default: bool = False) -> bool:
@@ -508,12 +510,17 @@ class BackgroundIngestController(QObject):
         return bool(default)
 
     def _compute_varac_vault_enabled(self) -> bool:
+        worker_settings = None
         try:
             if self._active_varac_vault_profiles():
                 return True
-            return self._truthy(self.settings.get("varac_bbs_vault_enabled", False), False)
+            worker_settings = self._new_worker_settings()
+            return self._truthy(worker_settings.get("varac_bbs_vault_enabled", False), False)
         except Exception:
             return False
+        finally:
+            if worker_settings is not None:
+                worker_settings.close()
 
     def _varac_vault_enabled(self) -> bool:
         """Return the worker-published eligibility snapshot without I/O."""
@@ -726,7 +733,12 @@ class BackgroundIngestController(QObject):
         if "propagation" in requested or "prop_outcomes" in requested:
             self._ingest_prop_outcomes()
 
-    def _submit_job(self, job_name: str, job_func: Callable[[], None]) -> None:
+    def submit_map_link_refresh(self, request) -> Future | None:
+        """Serialize explicit map rebuilds with regular source ingestion."""
+        from freqinout.core.map_link_refresh import refresh_map_links
+        return self._submit_job("map_links_refresh", lambda: refresh_map_links(request))
+
+    def _submit_job(self, job_name: str, job_func: Callable[[], object]) -> Future | None:
         if not self._running:
             return
         health_key = self._job_health_key(job_name)
@@ -751,6 +763,7 @@ class BackgroundIngestController(QObject):
             future = executor.submit(self._run_job, job_name, job_func)
             self._job_futures[job_name] = future
         future.add_done_callback(lambda done, name=job_name: self._on_job_done(name, done))
+        return future
 
     def _run_job(self, job_name: str, job_func: Callable[[], object]) -> object:
         started_at = time.time()
@@ -945,31 +958,24 @@ class BackgroundIngestController(QObject):
         try:
             db_path = worker_settings.config_dir / "freqinout_nets.db"
             indexer = JS8LogLinkIndexer(worker_settings, db_path)
-            last_ts = float(worker_settings.get("js8_links_last_load_utc", 0) or 0)
-            count = self._run_js8_links_for_sources(indexer, last_ts=last_ts)
-            latest_ts = max(indexer._ensure_latest_ts(last_default=time.time()), time.time())
-            try:
-                worker_settings.set("js8_links_last_load_utc", latest_ts)
-            except Exception:
-                pass
+            count = self._run_js8_links_for_sources(indexer)
             if count:
                 log.debug("BackgroundIngest: js8_links ingested=%s", count)
-        except Exception as e:
-            log.debug("BackgroundIngest: js8_links ingest failed: %s", e)
         finally:
             worker_settings.close()
 
-    def _run_js8_links_for_sources(self, indexer: JS8LogLinkIndexer, *, last_ts: float = 0.0) -> int:
+    def _run_js8_links_for_sources(self, indexer: JS8LogLinkIndexer) -> int:
         inventory = self._runtime_ingest_inventory()
         instances = [instance for instance in inventory.app_instances if instance.family == "js8call"]
         was_empty = indexer.link_count() == 0
         if not instances:
-            count = indexer.update(since_ts=last_ts if last_ts > 0 else None)
+            count = indexer.update()
             if count <= 0 and was_empty:
                 log.info("BackgroundIngest: rebuilding empty js8_links from legacy source")
                 count = indexer.update(since_ts=None, force_rebuild=True)
             return count
         total = 0
+        failure = None
         for instance in instances:
             source_by_role = {
                 str(source.metadata.get("role", "") or ""): source
@@ -983,13 +989,11 @@ class BackgroundIngestController(QObject):
             may_run, health = self._health.may_run(health_key, owner="BackgroundIngest")
             if not may_run:
                 self._record_source_skip(health_key, directed_source, "backoff", health)
+                failure = failure or RuntimeError("JS8Call source is waiting to retry.")
                 continue
             started_at = time.time()
             try:
-                counts = indexer.update_from_ingest_sources(
-                    source_by_role.values(),
-                    since_ts=last_ts if last_ts > 0 else None,
-                )
+                counts = indexer.update_from_ingest_sources(source_by_role.values())
                 inserted = sum(int(value or 0) for value in counts.values())
                 if inserted <= 0 and was_empty:
                     log.info(
@@ -1018,6 +1022,7 @@ class BackgroundIngestController(QObject):
                 )
                 self._clear_source_skip(health_key)
             except Exception as exc:
+                failure = failure or exc
                 self._health.record_failure(
                     health_key,
                     owner="BackgroundIngest",
@@ -1035,6 +1040,8 @@ class BackgroundIngestController(QObject):
                     directed_source.label,
                     exc,
                 )
+        if failure is not None:
+            raise failure
         return total
 
     def _runtime_ingest_inventory(self) -> IngestSourceInventory:
@@ -2011,6 +2018,32 @@ class BackgroundIngestController(QObject):
             profiles = self._active_varac_vault_profiles()
             if profiles:
                 store = self._runtime_store()
+                configured_profiles = list(store.list_device_profiles())
+                # Helper-only live-folder changes use the existing worker lane
+                # before catalogue reconciliation can turn a cheap check into
+                # a full source scan. Shared endpoints always take the normal
+                # cluster/scope admission path below.
+                from freqinout.core.bbs_helper_recovery import repair_current_helpers
+                endpoint_counts = {}
+                for candidate in configured_profiles:
+                    key = self._normalized_bbs_dir(candidate.get('varac_bbs_dir'))
+                    if key:
+                        endpoint_counts[key] = endpoint_counts.get(key, 0) + 1
+                recovered = []
+                for profile in profiles:
+                    key = self._normalized_bbs_dir(profile.get('varac_bbs_dir'))
+                    if endpoint_counts.get(key) != 1:
+                        break
+                    saved_profile = store.get_device_profile(int(profile['id']))
+                    if saved_profile is None:
+                        break
+                    settings = _DeviceProfileVaultSettings(saved_profile, worker_settings, store)
+                    result = repair_current_helpers(settings)
+                    if result is None:
+                        break
+                    recovered.append(result)
+                if len(recovered) == len(profiles):
+                    return recovered
                 try:
                     catalog_db_path = bbs_library_db_path_from_settings(worker_settings)
                     with connect_sqlite(catalog_db_path) as catalog_conn:
@@ -2018,7 +2051,7 @@ class BackgroundIngestController(QObject):
                         with catalog_conn:
                             import_legacy_station_bbs_profiles(
                                 catalog_conn,
-                                list(store.list_device_profiles()),
+                                configured_profiles,
                             )
                             reconcile_result = reconcile_bbs_publications(catalog_conn)
                     if reconcile_result.missing or reconcile_result.restored or reconcile_result.expired:
@@ -2034,11 +2067,39 @@ class BackgroundIngestController(QObject):
                     log.warning("BackgroundIngest: station BBS catalog preparation failed: %s", exc)
                 results: list[VaracBbsVaultRunResult] = []
                 by_live_dir: Dict[str, list[Dict[str, object]]] = {}
-                for profile in profiles:
+                # Include active readers as well as publishers. Even a member
+                # with catalog publishing Off can browse the shared folder.
+                users = {int(profile["id"]): profile for profile in configured_profiles
+                         if BackgroundIngestController._truthy(profile.get("enabled"), False)
+                         and BackgroundIngestController._truthy(profile.get("runtime_active"), False)
+                         and BackgroundIngestController._truthy(profile.get("use_varac"), False)}
+                users.update((int(profile["id"]), profile) for profile in profiles)
+                publisher_ids = {int(profile["id"]) for profile in profiles}
+                for profile in users.values():
                     key = self._normalized_bbs_dir(profile.get("varac_bbs_dir", ""))
                     if key:
                         by_live_dir.setdefault(key, []).append(profile)
-                duplicate_dirs = {key for key, rows in by_live_dir.items() if len(rows) > 1}
+                publish_dirs = {self._normalized_bbs_dir(profile.get("varac_bbs_dir")) for profile in profiles}
+                duplicate_dirs = {key for key, rows in by_live_dir.items() if len(rows) > 1 and key in publish_dirs}
+                shared_dirs: set[str] = set()
+                if duplicate_dirs:
+                    connection = store.connect_readonly()
+                    try:
+                        memberships = load_varac_bbs_memberships(connection)
+                    finally:
+                        connection.close()
+                    shared_dirs = {
+                        key for key in duplicate_dirs
+                        if varac_shared_bbs_members_are_cluster_scoped(
+                            by_live_dir[key], key, memberships, normalize_path=self._normalized_bbs_dir,
+                        )
+                    }
+                    duplicate_dirs -= shared_dirs
+                shared_owners: dict[str, int] = {}
+                for profile in sorted(profiles, key=lambda row: int(row["id"])):
+                    key = self._normalized_bbs_dir(profile.get("varac_bbs_dir"))
+                    if key in shared_dirs:
+                        shared_owners.setdefault(key, int(profile["id"]))
                 warning_signature = tuple(sorted(
                     (key, tuple(sorted((str(row.get("id", "")), str(row.get("name", ""))) for row in by_live_dir[key])))
                     for key in duplicate_dirs
@@ -2072,6 +2133,9 @@ class BackgroundIngestController(QObject):
                         if warn_duplicates:
                             log.warning("BackgroundIngest: VarAC vault skipped duplicate live BBS directory for %s", profile_name)
                         continue
+                    shared = live_key in shared_dirs
+                    if shared and shared_owners[live_key] != profile_id:
+                        continue
                     # The active-profile cache is fenced by configuration
                     # changes, not by the vault's session and cursor writes.
                     # Read those fields from storage before touching the live
@@ -2089,7 +2153,20 @@ class BackgroundIngestController(QObject):
                         "varac_bbs_vault_runtime_state_v1": saved_profile.get("varac_bbs_vault_runtime_state_v1", {}),
                         "varac_bbs_vault_last_summary": saved_profile.get("varac_bbs_vault_last_summary", ""),
                     }
-                    vault_result = run_varac_bbs_vault(_DeviceProfileVaultSettings(vault_profile, worker_settings, store))
+                    settings = _DeviceProfileVaultSettings(vault_profile, worker_settings, store)
+                    if shared:
+                        vault_result = run_varac_bbs_vault(settings, shared_cluster=True)
+                        for peer in by_live_dir[live_key]:
+                            peer_id = int(peer["id"])
+                            if peer_id == profile_id or peer_id not in publisher_ids:
+                                continue
+                            saved_peer = store.get_device_profile(peer_id)
+                            if saved_peer and saved_peer.get("varac_bbs_vault_last_summary") != vault_result.summary:
+                                store.save_device_profile({
+                                    "id": peer_id, "varac_bbs_vault_last_summary": vault_result.summary,
+                                })
+                    else:
+                        vault_result = run_varac_bbs_vault(settings)
                     results.append(vault_result)
                     if bool(vault_result.enabled) and (
                         int(vault_result.processed_events or 0) > 0 or bool(vault_result.published)

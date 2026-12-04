@@ -15,8 +15,10 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import math
+import time
 from typing import Any
 
+from PySide6.QtGui import QIcon
 from PySide6.QtCore import QEvent, QTimer, Qt, Signal, QSize, QRect
 from PySide6.QtWidgets import (
     QComboBox,
@@ -30,6 +32,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QStyle,
+    QStyleOptionButton,
     QStyleOptionComboBox,
     QStylePainter,
     QSizePolicy,
@@ -40,7 +43,7 @@ from PySide6.QtWidgets import (
 )
 
 from freqinout.core.operating_group_frequency import normalize_frequency_hz
-from freqinout.gui.theme import button_style, fit_combo_box_to_contents, font_derived_widget_height, get_theme, station_control_card_style, status_chip_style, quiet_control_style, control_icon, icon_button_metrics, icon_button_style
+from freqinout.gui.theme import button_style, fit_combo_box_to_contents, font_derived_widget_height, get_theme, station_control_card_style, status_chip_style, quiet_control_style, control_icon, icon_button_metrics, icon_button_style, station_dashboard_chip_style
 from freqinout.gui.widget_updates import set_widget_value
 
 
@@ -83,6 +86,11 @@ class ResponsiveAwarenessRail(QFrame):
     def addStretch(self, _stretch: int = 0) -> None:
         """Ignore the old horizontal spacer; wrapping owns all free space."""
 
+    def clock_only_width(self) -> int:
+        if self._clock is None or self._clock.isHidden() or any(not item.isHidden() for item in self._controls):
+            return 0
+        return max(self._clock.minimumWidth(), self._clock.sizeHint().width())
+
     def _schedule_reflow(self) -> None:
         if not self.isVisible() or self._reflow_timer.isActive():
             return
@@ -98,7 +106,9 @@ class ResponsiveAwarenessRail(QFrame):
             margins = self._layout.contentsMargins()
             available = max(1, int(self.width()) - margins.left() - margins.right())
             spacing = 6
-            hints = [max(1, int(widget.minimumWidth() or widget.sizeHint().width())) for widget in visible]
+            for widget in visible:
+                if isinstance(widget, DashboardRadioButton): widget.setMaximumWidth(available)
+            hints = [min(available, max(1, int(widget.minimumWidth() or widget.sizeHint().width()))) for widget in visible]
             rows: list[list[QWidget]] = []
             row_width = 0
             for widget, hint in zip(visible, hints):
@@ -301,6 +311,7 @@ class RadioCardDisplay:
     current_group: str = ""
     current_band: str = ""
     authority: str = "On schedule"
+    authority_detail: str = ""
     authority_role: str = "info"
     next_text: str = "No next destination"
     notice: str = ""
@@ -313,6 +324,12 @@ class RadioCardDisplay:
     sop_tuning_enabled: bool = True
     routine_schedule_enabled: bool = True
     timer_policy: Mapping[str, str] | None = None
+    dashboard_state: str = "unknown"
+    dashboard_detail: str = ""
+    dashboard_app: str = ""
+    dashboard_wait_kind: str = ""
+    dashboard_wait_id: str = ""
+    action_reminder: str = ""
     cat_verified: bool = False
     cat_status: str = "Unknown · delayed"
 
@@ -348,6 +365,7 @@ class RadioCardDisplay:
             current_group=_text(value.get("current_group")),
             current_band=_text(value.get("current_band")),
             authority=_text(value.get("authority"), "On schedule"),
+            authority_detail=_text(value.get("authority_detail")),
             authority_role=_text(value.get("authority_role"), "info"),
             next_text=_text(value.get("next_text"), "No next destination"),
             notice=_text(value.get("notice")),
@@ -364,6 +382,12 @@ class RadioCardDisplay:
                 if isinstance(value.get("timer_policy"), Mapping)
                 else None
             ),
+            dashboard_state=_text(value.get("dashboard_state"), "unknown"),
+            dashboard_detail=_text(value.get("dashboard_detail")),
+            dashboard_app=_text(value.get("dashboard_app")),
+            dashboard_wait_kind=_text(value.get("dashboard_wait_kind")),
+            dashboard_wait_id=_text(value.get("dashboard_wait_id")),
+            action_reminder=_text(value.get("action_reminder")),
             cat_verified=bool(value.get("cat_verified", False)),
             cat_status=_text(
                 value.get("cat_status"),
@@ -391,6 +415,33 @@ class RadioCardCallbacks:
     js8_offset: Callable[[int], None] | None = None
     navigation: Callable[[str], None] | None = None
     dock: Callable[[], None] | None = None
+
+
+class DashboardRadioButton(QPushButton):
+    """Keep a full accessible status; elide only unusually long visible names."""
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        space = 28 + (self.iconSize().width() + 6 if not self.icon().isNull() else 0)
+        return QSize(max(hint.width(), self.fontMetrics().horizontalAdvance(self.text()) + space), hint.height())
+
+    def minimumSizeHint(self) -> QSize:
+        hint = self.sizeHint()
+        return QSize(min(hint.width(), self.fontMetrics().horizontalAdvance("M") * 16), hint.height())
+
+    def closed_display_text(self) -> str:
+        space = 28 + (self.iconSize().width() + 6 if not self.icon().isNull() else 0)
+        tail = self.text()[-2:] if self.text().endswith(("▾", "▴")) else ""
+        body = self.text()[:-2] if tail else self.text()
+        room = max(1, self.width() - space - self.fontMetrics().horizontalAdvance(tail))
+        return self.fontMetrics().elidedText(body, Qt.ElideRight, room) + tail
+
+    def paintEvent(self, event) -> None:
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = self.closed_display_text()
+        painter = QStylePainter(self)
+        painter.drawControl(QStyle.CE_PushButton, option)
 
 
 class DestinationComboBox(QComboBox):
@@ -467,6 +518,10 @@ class RadioControlCard(QFrame):
         self._name_full_text = f"Radio {self.radio_id}"
         self._authority_full_text = "On schedule"
         self._identity_layout_signature: bool | None = None
+        self._single_radio_full_view = False
+        self._single_radio_inline = False
+        self._shared_tools: QWidget | None = None
+        self._tools_inline = False
         self._fields_layout_signature: bool | None = None
         self._actions_layout_signature: bool | None = None
         self._app_evidence_available = False
@@ -576,6 +631,7 @@ class RadioControlCard(QFrame):
         layout.addWidget(fields)
 
         actions = QWidget(self)
+        self._actions_widget = actions
         actions.setObjectName("radioCardActions")
         actions_layout = QGridLayout(actions)
         actions_layout.setContentsMargins(0, 0, 0, 0)
@@ -684,7 +740,6 @@ class RadioControlCard(QFrame):
         self._reflow_card_layouts()
         self.duration_combo.hide()
         self._fields_widget = fields
-        self._actions_widget = actions
 
     def set_minimized(self, minimized: bool) -> None:
         minimized = bool(minimized)
@@ -755,11 +810,11 @@ class RadioControlCard(QFrame):
         self._icons_signature = signature
         for button, name, icon_role in ((self.qsy_button, "arrow-right", "on_accent" if self.qsy_button.isEnabled() else "text"),
                 (self.hold_button, "resume" if held else "pause", "on_warning" if held else "text"),
-                (self.net_button, "headset", "on_accent" if net_active else "text"),
+                (self.net_button, "net-control", "on_accent" if net_active else "text"),
                 (self.sop_button, "list-checks" if sop_enabled else "list-x", "on_danger" if self._sop_urgency == "due" else "on_warning" if self._sop_urgency == "approaching" else "on_accent" if sop_enabled else "text"),
                 (self.sources_button, "calendar-days", "text"),
                 (self.policy_button, "sliders-horizontal", "text"),
-                (self.authority_label, "headset" if net_active else "pause" if held else "schedule" if scheduled else "issue", "warning" if held else "success" if scheduled and role == "info" else "text" if role == "info" else role)):
+                (self.authority_label, "net-control" if net_active else "pause" if held else "schedule" if scheduled else "issue", "warning" if held else "success" if scheduled and role == "info" else "text" if role == "info" else role)):
             button.setIcon(control_icon(name, self._theme, size, self.devicePixelRatioF(), icon_role))
             button.setIconSize(QSize(size, size))
         self.next_icon.setPixmap(control_icon("clock", self._theme, size, self.devicePixelRatioF(), "text_muted").pixmap(QSize(size, size)))
@@ -812,20 +867,28 @@ class RadioControlCard(QFrame):
         if not hasattr(self, "name_button"):
             return
         full_text = _text(self._name_full_text, f"Radio {self.radio_id}")
-        name_width = min(self.name_button.fontMetrics().horizontalAdvance(full_text) + 24, self.fontMetrics().horizontalAdvance("FTDX-101D") + 24)
+        available = self._available_card_width()
+        metrics = self.name_button.fontMetrics()
+        text_width = metrics.horizontalAdvance(full_text)
+        name_padding = 24
+        if self._single_radio_full_view:
+            option = QStyleOptionButton()
+            self.name_button.initStyleOption(option)
+            option.text = full_text
+            natural_size = self.name_button.style().sizeFromContents(
+                QStyle.CT_PushButton, option, QSize(text_width, metrics.height()), self.name_button,
+            )
+            name_padding = max(name_padding, natural_size.width() - text_width)
+            name_limit = available // 3 if self._single_radio_inline else available // 2
+        else:
+            name_limit = self.fontMetrics().horizontalAdvance("FTDX-101D") + 24
         frequency_floor = 0 if self._identity_layout_signature else self._frequency_closed_width_floor()
-        available = self.width()
-        ancestor = self.parentWidget()
-        while ancestor is not None:
-            if isinstance(ancestor, QScrollArea):
-                available = min(available, ancestor.viewport().width())
-                break
-            ancestor = ancestor.parentWidget()
         budget = max(self.fontMetrics().horizontalAdvance("MMM") + 12,
                      available - frequency_floor - self.qsy_button.sizeHint().width() - 36)
-        self.name_button.setFixedWidth(min(name_width, budget))
-        available = max(50, int(self.name_button.width() or 0))
-        shown = self.name_button.fontMetrics().elidedText(full_text, Qt.ElideRight, available - 24)
+        width = min(text_width + name_padding + 2, name_limit, budget)
+        if width != self.name_button.minimumWidth() or width != self.name_button.maximumWidth():
+            self.name_button.setFixedWidth(width)
+        shown = metrics.elidedText(full_text, Qt.ElideRight, max(0, width - name_padding))
         set_widget_value(self.name_button, "text", shown)
         set_widget_value(self.name_button, "toolTip", full_text)
         set_widget_value(self.name_button, "accessibleName", full_text)
@@ -858,6 +921,9 @@ class RadioControlCard(QFrame):
             tooltip_suffix = "\nRoutine schedule destinations are disabled for this radio."
         if full_text.lower().startswith(("scheduling off", "scheduling paused")):
             tooltip_suffix += "\nUse the schedule calendar to inspect the assigned plan and current validation. Hold/Resume is the operator pause control."
+        detail = _text(self.authority_label.property("radioCardAuthorityDetail"))
+        if detail and detail != full_text:
+            tooltip_suffix = "\n" + detail + tooltip_suffix
         set_widget_value(self.authority_label, "toolTip", full_text + tooltip_suffix)
         set_widget_value(self.authority_label, "accessibleName", f"{self._name_full_text}: {text}. {full_text}")
 
@@ -889,11 +955,45 @@ class RadioControlCard(QFrame):
         self._update_authority_text()
         self._update_sop_button_text()
 
+    def set_single_radio_full_view(self, enabled: bool) -> None:
+        if enabled != self._single_radio_full_view:
+            self._single_radio_full_view = enabled
+            self._reflow_card_layouts()
+            self._update_name_text()
+
+    def set_shared_tools(self, tools: QWidget | None) -> None:
+        if tools is self._shared_tools:
+            return
+        if self._shared_tools is not None:
+            self.layout().removeWidget(self._shared_tools)
+            self._identity_layout.removeWidget(self._shared_tools)
+        self._shared_tools = tools
+        self._identity_layout_signature = None
+        self._reflow_card_layouts()
+
+    def _available_card_width(self) -> int:
+        ancestor = self.parentWidget()
+        while ancestor is not None:
+            if isinstance(ancestor, QScrollArea):
+                return min(self.width(), ancestor.viewport().width())
+            ancestor = ancestor.parentWidget()
+        return self.width()
+
     def _reflow_card_layouts(self) -> None:
         em = max(1, self.fontMetrics().horizontalAdvance("M"))
+        available = self._available_card_width()
         narrow = self.width() < max(420, em * 38)
-        if narrow != self._identity_layout_signature:
+        single_inline = self._single_radio_full_view and available >= max(740, em * 65)
+        tools_inline = (single_inline and self._shared_tools is not None
+                        and available >= em * 42 + self._shared_tools.minimumWidth())
+        if (narrow != self._identity_layout_signature or single_inline != self._single_radio_inline
+                or tools_inline != self._tools_inline):
             self._identity_layout_signature = narrow
+            self._single_radio_inline = single_inline
+            self._tools_inline = tools_inline
+            # The top-aligned card still takes its natural height. Allow Qt
+            # to use the height at this width for wrapped text in Full view.
+            self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred if single_inline else QSizePolicy.Fixed)
             self._actions_layout_signature = None
             self._status_layout_signature = None
             for layout in (self._identity_layout, self._fields_layout, self._actions_layout):
@@ -909,28 +1009,41 @@ class RadioControlCard(QFrame):
                 self._identity_layout.addWidget(self.frequency_combo, 1, 0, 1, 2)
             else:
                 self._identity_layout.addWidget(self.frequency_combo, 0, 1)
+            if single_inline:
+                self._identity_layout.addWidget(self.next_row, 0, 2)
+                self._identity_layout.setColumnStretch(2, 1)
+                self.next_row.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            else:
+                self.next_row.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            if self._shared_tools is not None:
+                if tools_inline:
+                    self._identity_layout.addWidget(self._shared_tools, 0, 3, Qt.AlignRight)
+                else:
+                    self.layout().insertWidget(1, self._shared_tools)
+                self._shared_tools.show()
             self.frequency_combo.setProperty("radioCardCompactDestination", narrow)
             if hasattr(self, "_selector_geometry_timer") and not self._selector_geometry_timer.isActive():
                 self._selector_geometry_timer.start(0)
             self._identity_layout.setColumnStretch(1, 1)
             self.duration_combo.hide()
-            # In narrow cards keep essential actions above wrapping app
-            # evidence, so Large Text never pushes them below the Dock fold.
-            actions = self.qsy_button.parentWidget()
-            self.layout().removeWidget(actions)
-            app_index = self.layout().indexOf(self.app_frame)
-            self.layout().insertWidget(app_index if narrow else app_index + 1, actions)
+            # Keep essential actions ahead of app evidence in every layout.
+            actions = self._actions_widget
+            focused = QApplication.focusWidget()
+            if focused is not None and not actions.isAncestorOf(focused):
+                focused = None
+            if not single_inline:
+                self.layout().removeWidget(actions)
+                app_index = self.layout().indexOf(self.app_frame)
+                self.layout().insertWidget(app_index, actions)
+                actions.show()
+            self._update_name_text()
+            self._reflow_status_row(available - 24)
+            if focused is not None:
+                focused.setFocus(Qt.OtherFocusReason)
         # Wrap the icon row before its natural width can force a compact card
         # beyond the viewport. Never shrink icons to accommodate Large Text.
         buttons = (self.qsy_button, self.net_button, self.hold_button,
                    self.sop_button, self.sources_button, self.policy_button)
-        available = self.width()
-        ancestor = self.parentWidget()
-        while ancestor is not None:
-            if isinstance(ancestor, QScrollArea):
-                available = min(available, ancestor.viewport().width())
-                break
-            ancestor = ancestor.parentWidget()
         widths = tuple(icon_button_metrics(button)[2] + (icon_button_metrics(button)[3] if button in (self.hold_button, self.qsy_button) else 0)
                        for button in buttons)
         columns = 3 if sum(widths) + 5 * self._actions_layout.horizontalSpacing() > available - 24 else 6
@@ -952,9 +1065,13 @@ class RadioControlCard(QFrame):
         """Keep Where/When evidence together, wrapping before it can clip."""
         text = str(self.authority_label.property("radioCardAuthorityText") or "Scheduled")
         metrics = self.authority_label.fontMetrics()
-        authority_width = min(metrics.horizontalAdvance(text) + 36,
-                              metrics.horizontalAdvance("On schedule · verified") + 24)
+        width_floor = max(metrics.horizontalAdvance(label) for label in (
+            "On schedule · verified", "Endpoint unavailable",
+        )) + 38
+        authority_width = width_floor if self._single_radio_inline else min(metrics.horizontalAdvance(text) + 38, width_floor)
         cat_width = self.cat_label.sizeHint().width()
+        if self._single_radio_inline:
+            cat_width = max(cat_width, self.cat_label.fontMetrics().horizontalAdvance("CAT unavailable") + 2)
         next_width = (self.next_label.fontMetrics().horizontalAdvance(self.next_label.text())
                       + self.next_icon.sizeHint().width() + 4)
         inline = authority_width + next_width + cat_width + 12 <= max(0, available)
@@ -968,17 +1085,25 @@ class RadioControlCard(QFrame):
             self._status_layout.takeAt(0)
         for column in range(3):
             self._status_layout.setColumnStretch(column, 0)
-        if stacked:
+            self._status_layout.setColumnMinimumWidth(column, 0)
+        if self._single_radio_inline:
+            self._status_layout.addWidget(self.authority_label, 0, 0)
+            self._status_layout.addWidget(self.cat_label, 0, 1, Qt.AlignLeft)
+            self._status_layout.addWidget(self._actions_widget, 0, 2, Qt.AlignLeft)
+            self._status_layout.setColumnMinimumWidth(1, cat_width)
+            self._status_layout.setColumnStretch(2, 1)
+            self._actions_widget.show()
+        elif stacked:
             self._status_layout.addWidget(self.authority_label, 0, 0, 1, 3)
-            self._identity_layout.addWidget(self.cat_label, 0, 1, Qt.AlignRight)
-            self._status_layout.addWidget(self.next_row, 1, 0, 1, 3)
+            self._status_layout.addWidget(self.cat_label, 1, 0, 1, 3)
+            self._status_layout.addWidget(self.next_row, 2, 0, 1, 3)
         else:
             self._status_layout.addWidget(self.authority_label, 0, 0)
             self._status_layout.addWidget(self.cat_label, 0, 2)
-        if inline:
+        if not self._single_radio_inline and inline:
             self._status_layout.addWidget(self.next_row, 0, 1)
             self._status_layout.setColumnStretch(1, 1)
-        elif not stacked:
+        elif not self._single_radio_inline and not stacked:
             self._status_layout.addWidget(self.next_row, 1, 0, 1, 3)
             self._status_layout.setColumnStretch(1, 1)
         self.next_row.setVisible(bool(self.next_label.text()))
@@ -1046,6 +1171,7 @@ class RadioControlCard(QFrame):
             if combo.minimumHeight() != height:
                 combo.setMinimumHeight(height)
         self._reflow_card_layouts()
+        self._update_name_text()
         self._update_actual_readback()
 
     def eventFilter(self, watched, event) -> bool:
@@ -1113,7 +1239,7 @@ class RadioControlCard(QFrame):
         self._qsy_with_duration(-1)
 
     def _qsy_with_duration(self, duration: int | None) -> None:
-        if self.callbacks.qsy:
+        if self.qsy_button.isEnabled() and self.callbacks.qsy:
             self.callbacks.qsy(self.radio_id, self._selected_meta(), duration)
 
     def _hold_or_resume(self) -> None:
@@ -1174,7 +1300,15 @@ class RadioControlCard(QFrame):
         controls_available = bool(self.property("radioCardFrequencyControlsAvailable"))
         qsy_enabled = qsy_enabled and controls_available
         set_widget_value(self.qsy_button, "enabled", qsy_enabled)
-        set_widget_value(self.qsy_button, "toolTip", f"Quick QSY {self._name_full_text} to the selected configured destination until the next active schedule change. Menu: QSY until Resume or for a duration." if qsy_enabled else "Choose a different configured destination before QSY." if controls_available else "QSY is unavailable for this radio.")
+        if qsy_enabled:
+            qsy_tip = f"Quick QSY {self._name_full_text} to the selected configured destination until the next active schedule change. Menu: QSY until Resume or for a duration."
+        elif not controls_available:
+            qsy_tip = "QSY is unavailable for this radio."
+        elif delayed:
+            qsy_tip = "QSY is waiting for current CAT readback."
+        else:
+            qsy_tip = "Choose a different configured destination before QSY."
+        set_widget_value(self.qsy_button, "toolTip", qsy_tip)
         set_widget_value(self.hold_button, "accessibleName", f"{'Resume' if held else 'Hold'} schedule for {self._name_full_text}")
         set_widget_value(self.hold_button, "toolTip", "Resume scheduled changes." if held else "Pause scheduled changes until Resume. The menu offers optional durations.")
         set_widget_value(self.hold_button, "enabled", controls_available)
@@ -1510,6 +1644,7 @@ class RadioControlCard(QFrame):
             evidence.current_group,
             evidence.current_band,
             evidence.authority,
+            evidence.authority_detail,
             evidence.authority_role,
             evidence.next_text,
             evidence.notice,
@@ -1574,10 +1709,10 @@ class RadioControlCard(QFrame):
                 + "\nAssignment follows automatically when current validation and safety checks permit."
                 + " Hold/Resume pauses the assigned schedule for this radio.")
             self.authority_label.setProperty("radioCardAuthorityRole", evidence.authority_role or "info")
+            self.authority_label.setProperty("radioCardAuthorityDetail", evidence.authority_detail)
             self.setProperty("selected", bool(selected))
             self.name_button.setChecked(bool(selected))
-            combo_enabled = bool(evidence.frequency_controls_available) and evidence.display_state not in {"delayed", "unavailable", "invalidated"}
-            set_widget_value(self.frequency_combo, "enabled", combo_enabled)
+            set_widget_value(self.frequency_combo, "enabled", bool(evidence.frequency_controls_available))
             blocked_tip = "Frequency control is unavailable for this radio." if not evidence.frequency_controls_available else ""
             set_widget_value(self.frequency_combo, "toolTip", blocked_tip)
             set_widget_value(self.qsy_button, "toolTip", blocked_tip)
@@ -1609,8 +1744,16 @@ class RadioControlCard(QFrame):
             # Command progress/failure is operator-critical and must remain
             # visible even when a delayed readback notice is also present.
             notice = evidence.qsy_progress or evidence.notice
-            if not evidence.qsy_progress and evidence.cat_verified and notice.casefold() == "cat verified":
+            cat_text = self.cat_label.text().casefold()
+            if (notice.casefold() == "cat verified" and evidence.cat_verified
+                    or cat_text == "cat unavailable" and notice.casefold() in {"cat unavailable", "radio readback unavailable"}):
                 notice = ""
+            if not notice and evidence.authority_role in {"warning", "danger"}:
+                detail = evidence.authority_detail
+                if detail and detail.casefold() not in {cat_text, evidence.authority.casefold()}:
+                    notice = detail
+                elif self.authority_label.text().endswith("…") and evidence.authority.casefold() != cat_text:
+                    notice = evidence.authority
             set_widget_value(self.notice_label, "text", notice)
             self.notice_label.setVisible(bool(notice))
             self._set_app_rows(
@@ -1649,13 +1792,22 @@ class RadioControlPanel(QWidget):
         callbacks: RadioCardCallbacks | None = None,
         theme: Mapping[str, object] | None = None,
         parent: QWidget | None = None,
+        dashboard_mode: bool = False,
     ) -> None:
         super().__init__(parent)
+        self._dashboard_mode = dashboard_mode
+        self._dashboard_expanded_id = 0
+        self._dashboard_chips = {}
+        self._dashboard_displays = {}
+        self._dashboard_checking_since = {}
         self.callbacks = callbacks or RadioCardCallbacks()
         self._theme = dict(theme or {})
         self._cards: dict[int, RadioControlCard] = {}
         self._selected_id = 0
         self._page = 0
+        self._page_size = 2
+        self._tools_card: RadioControlCard | None = None
+        self._global_awareness_rail: ResponsiveAwarenessRail | None = None
         self._radio_menu_signature = None
         self._pager_layout_signature = None
         self._dock_mode = False
@@ -1691,7 +1843,9 @@ class RadioControlPanel(QWidget):
         self.global_context_layout = QHBoxLayout(self.global_context)
         self.global_context_layout.setContentsMargins(0, 0, 0, 0)
         self.global_context_layout.setSpacing(6)
-        toolbar = QGridLayout()
+        self._toolbar_widget = QWidget(self)
+        self._toolbar_widget.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        toolbar = QGridLayout(self._toolbar_widget)
         toolbar.setContentsMargins(0, 0, 0, 0)
         self._toolbar_layout = toolbar
         self._toolbar_stacked = None
@@ -1713,7 +1867,30 @@ class RadioControlPanel(QWidget):
         toolbar.addWidget(self.global_context, 0, 0)
         toolbar.addWidget(self.utility_rail, 0, 1)
         toolbar.setColumnStretch(0, 1)
-        root.addLayout(toolbar)
+        root.addWidget(self._toolbar_widget)
+        self.dashboard_row = ResponsiveAwarenessRail(self)
+        self.dashboard_row.setAccessibleName("Radio status; select a radio to expand inline controls")
+        toolbar.addWidget(self.dashboard_row, 0, 0)
+        self.dashboard_reminder = QLabel(self)
+        self.dashboard_reminder.setWordWrap(True)
+        self.dashboard_reminder.setAccessibleName("Upcoming operator actions")
+        root.addWidget(self.dashboard_reminder)
+        self.dashboard_reminder.hide()
+        self.dashboard_collapse = QPushButton("Collapse radio controls ▴", self)
+        self.dashboard_collapse.clicked.connect(lambda: self._toggle_dashboard_radio(self._dashboard_expanded_id))
+        root.addWidget(self.dashboard_collapse)
+        self.dashboard_collapse.hide()
+        self.dashboard_row.setVisible(self._dashboard_mode)
+        self._expand_action.setVisible(not self._dashboard_mode)
+        self._dashboard_mode_action = self.view_menu.addAction("Expanded station view")
+        self._dashboard_mode_action.setCheckable(True)
+        self._dashboard_mode_action.setChecked(not self._dashboard_mode)
+        self._dashboard_mode_action.triggered.connect(lambda checked: self.set_dashboard_mode(not checked))
+        if self._dashboard_mode:
+            self.view_button.setText("Station ▾")
+            self.view_button.clicked.disconnect(self._toggle_dock)
+            self.view_button.setMenu(self.view_menu)
+            self.view_button.setAccessibleName("Station view and layout options")
         self.radio_pages = QWidget(self)
         self.radio_pages.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         pages_layout = QGridLayout(self.radio_pages)
@@ -1874,10 +2051,11 @@ class RadioControlPanel(QWidget):
     @property
     def visible_radio_ids(self) -> tuple[int, ...]:
         ids = tuple(self._cards)
-        return ids[self._page * 2:self._page * 2 + 2]
+        start = self._page * self._page_size
+        return ids[start:start + self._page_size]
 
     def _set_page(self, page: int) -> None:
-        page = max(0, min(int(page), max(0, (len(self._cards) - 1) // 2)))
+        page = max(0, min(int(page), max(0, (len(self._cards) - 1) // self._page_size)))
         if page == self._page:
             return
         self._page = page
@@ -1891,7 +2069,7 @@ class RadioControlPanel(QWidget):
     def _reveal_radio(self, radio_id: int) -> None:
         ids = list(self._cards)
         if radio_id in self._cards:
-            self._set_page(ids.index(radio_id) // 2)
+            self._set_page(ids.index(radio_id) // self._page_size)
 
     def _reflow_radio_pages(self) -> None:
         buttons = (self.previous_radios, self.radio_picker, self.next_radios)
@@ -1919,25 +2097,37 @@ class RadioControlPanel(QWidget):
 
     def _sync_radio_pages(self) -> None:
         count = len(self._cards)
-        self._page = min(self._page, max(0, (count - 1) // 2))
-        self.radio_pages.setVisible(count > 2)
+        size = self._page_size
+        self._page = min(self._page, max(0, (count - 1) // size))
+        self.radio_pages.setVisible(count > size)
+        set_widget_value(self.previous_radios, "accessibleName", "Show previous radio" if size == 1 else "Show previous two radios")
+        set_widget_value(self.next_radios, "accessibleName", "Show next radio" if size == 1 else "Show next two radios")
         set_widget_value(self.previous_radios, "enabled", self._page > 0)
-        set_widget_value(self.next_radios, "enabled", (self._page + 1) * 2 < count)
+        set_widget_value(self.next_radios, "enabled", (self._page + 1) * size < count)
+        visible = self.visible_radio_ids
+        off_page = [card for ident, card in self._cards.items() if ident not in visible]
         off_page_attention = sum(
-            1 for ident, card in self._cards.items()
-            if ident not in self.visible_radio_ids and (
+            1 for card in off_page if (
                 card.authority_label.property("radioCardAuthorityRole") in {"warning", "danger"}
                 or bool(card.notice_label.text())
+                or self._cat_attention(card)
             )
         )
-        text = f"Radios {self._page * 2 + 1}–{min(count, self._page * 2 + 2)}/{count}"
-        if off_page_attention:
-            text += f" · !{off_page_attention}"
+        suffix = f" · !{off_page_attention}" if off_page_attention else ""
+        if size == 1 and off_page:
+            metrics = self.radio_picker.fontMetrics()
+            prefix = "Other: "
+            room = max(60, self.width() // 2) - metrics.horizontalAdvance(prefix + suffix) - 20
+            text = prefix + metrics.elidedText(off_page[0]._name_full_text, Qt.ElideRight, max(20, room))
+        else:
+            text = f"Radios {self._page * size + 1}–{min(count, (self._page + 1) * size)}/{count}"
+        text += suffix
         set_widget_value(self.radio_picker, "text", text)
+        set_widget_value(self.radio_picker, "accessibleName", "Choose radio" + (f" · {off_page[0]._name_full_text}{suffix}" if size == 1 and off_page else ""))
         set_widget_value(self.radio_picker, "toolTip", f"Select a radio or receiver. {off_page_attention} off-page radios have notices.")
         self._reflow_radio_pages()
         signature = tuple((ident, card._name_full_text, card._authority_full_text,
-                           card.notice_label.text()) for ident, card in self._cards.items())
+                           card.notice_label.text() or self._cat_attention(card)) for ident, card in self._cards.items())
         if signature == self._radio_menu_signature or self.radio_menu.isVisible():
             return
         self._radio_menu_signature = signature
@@ -1947,6 +2137,13 @@ class RadioControlPanel(QWidget):
             if notice:
                 label += f" · {notice}"
             self.radio_menu.addAction(label, lambda _checked=False, value=ident: self._card_selected(value))
+
+    @staticmethod
+    def _cat_attention(card: RadioControlCard) -> str:
+        if (card.property("radioCardFrequencyControlsAvailable")
+                and card.property("radioCardDisplayState") in {"delayed", "unavailable", "invalidated"}):
+            return card.cat_label.text()
+        return ""
 
     def _card_selected(self, radio_id: int) -> None:
         if int(radio_id or 0) not in self._cards:
@@ -1970,23 +2167,78 @@ class RadioControlPanel(QWidget):
         if self.callbacks.select:
             self.callbacks.select(self._selected_id)
 
+    def set_awareness_rail(self, rail: ResponsiveAwarenessRail) -> None:
+        previous = self._global_awareness_rail
+        if previous is not None and previous is not rail:
+            self.global_context_layout.removeWidget(previous)
+            previous.hide()
+            previous.deleteLater()
+        self._global_awareness_rail = rail
+        self.global_context_layout.addWidget(rail)
+        rail.show()
+        self._reflow()
+
+    def _place_toolbar(self, card: RadioControlCard | None) -> None:
+        if card is self._tools_card:
+            return
+        focus = QApplication.focusWidget()
+        restore_focus = focus is not None and self._toolbar_widget.isAncestorOf(focus)
+        if self._tools_card is not None:
+            self._tools_card.set_shared_tools(None)
+        self._tools_card = card
+        if card is not None:
+            card.set_shared_tools(self._toolbar_widget)
+        else:
+            self.layout().insertWidget(0, self._toolbar_widget)
+            self._toolbar_widget.show()
+        if restore_focus:
+            focus.setFocus(Qt.OtherFocusReason)
+
     def _reflow(self) -> None:
-        stacked = self.width() < max(600, self.fontMetrics().horizontalAdvance("M") * 60)
+        if self._dashboard_mode and not self._dock_mode:
+            self._reflow_dashboard()
+            return
+        self.dashboard_row.hide()
+        self.cards_scroll.show()
+        self.dashboard_reminder.hide()
+        self.dashboard_collapse.hide()
+        em = max(1, self.fontMetrics().horizontalAdvance("M"))
+        margins = self.layout().contentsMargins()
+        width = self.width() - margins.left() - margins.right()
+        single_radio_full_view = len(self._cards) == 1 and not self._dock_mode
+        rail = self._global_awareness_rail
+        clock_width = rail.clock_only_width() if rail is not None else 0
+        embedded = single_radio_full_view and clock_width > 0
         utility_width = self.view_button.sizeHint().width() + 6
         if not self.navigation_button.isHidden():
             utility_width += self.navigation_button.sizeHint().width() + 6
+        stacked = (width < clock_width + utility_width + 36 if embedded
+                   else self.width() < max(600, em * 60))
         self.utility_rail.setMinimumWidth(0 if stacked else utility_width)
+        tool_width = (max(clock_width, utility_width) if stacked else clock_width + utility_width + 6) if embedded else 0
+        if self._toolbar_widget.minimumWidth() != tool_width:
+            self._toolbar_widget.setMinimumWidth(tool_width)
         if stacked != self._toolbar_stacked:
             self._toolbar_stacked = stacked
             self._toolbar_layout.removeWidget(self.global_context)
             self._toolbar_layout.removeWidget(self.utility_rail)
             self._toolbar_layout.addWidget(self.global_context, 0, 0, 1, 2 if stacked else 1)
             self._toolbar_layout.addWidget(self.utility_rail, 1 if stacked else 0, 0 if stacked else 1, 1, 2 if stacked else 1)
+        minimum_card_width = max(300, em * 32)
+        pair_width = minimum_card_width * 2 + 10 + self.cards_scroll.verticalScrollBar().sizeHint().width()
+        page_size = 1 if len(self._cards) == 2 and not self._dock_mode and width < pair_width else 2
+        if page_size != self._page_size:
+            visible = self.visible_radio_ids
+            anchor = self._selected_id if self._selected_id in visible else next(iter(visible), 0)
+            self._page_size = page_size
+            if anchor in self._cards:
+                self._page = list(self._cards).index(anchor) // page_size
         self._sync_radio_pages()
+        for card in self._cards.values():
+            card.set_single_radio_full_view(single_radio_full_view)
+        self._place_toolbar(next(iter(self._cards.values())) if embedded else None)
         ids = list(self.visible_radio_ids)
         viewport_width = int(self.cards_scroll.viewport().width() or self.width()) if hasattr(self, "cards_scroll") else self.width()
-        em = max(1, self.fontMetrics().horizontalAdvance("M"))
-        minimum_card_width = max(300, em * 32)
         columns = 1 if len(ids) < 2 or self._dock_mode or viewport_width < minimum_card_width * 2 + 10 else 2
         signature = (tuple(ids), columns, bool(self._dock_mode))
         if signature == self._layout_signature:
@@ -2036,7 +2288,7 @@ class RadioControlPanel(QWidget):
     def _publish_geometry(self) -> None:
         # Publish only changed natural geometry after child wrapping settles.
         # Status wording and repeated LayoutRequests never resize the host.
-        signature = (self._minimized, self._toolbar_layout.sizeHint().height(),
+        signature = (self._minimized, self._dashboard_mode, self._dashboard_expanded_id, self._toolbar_layout.sizeHint().height(),
             tuple((ident, card.sizeHint().height(), card.minimumSizeHint().height(),
                 card.heightForWidth(card.width()) if card.hasHeightForWidth() else 0)
                 for ident, card in self._cards.items() if not card.isHidden()))
@@ -2062,11 +2314,14 @@ class RadioControlPanel(QWidget):
         self._theme = dict(theme or {})
         for card in self._cards.values():
             card.set_theme(self._theme)
+        self._sync_dashboard_chips()
 
     def set_minimized(self, minimized: bool) -> None:
         """Show the compact identity/attention view while retaining cards."""
 
         minimized = bool(minimized)
+        if self._dashboard_mode and not self._dock_mode:
+            return
         if minimized == self._minimized:
             return
         self._minimized = minimized
@@ -2101,6 +2356,7 @@ class RadioControlPanel(QWidget):
         Existing card instances are reused by id. Removed profiles are the
         only normal condition that deletes a card widget.
         """
+        self._dashboard_displays = {int(ident): RadioCardDisplay.from_mapping(value) for ident, value in (display_by_id or {}).items()}
         previous_selected_id = self._selected_id
         incoming: dict[int, object] = {}
         for snapshot in snapshots or ():
@@ -2113,6 +2369,8 @@ class RadioControlPanel(QWidget):
         for ident in tuple(self._cards):
             if ident not in incoming:
                 card = self._cards.pop(ident)
+                if card is self._tools_card:
+                    self._place_toolbar(None)
                 card.setParent(None)
                 card.deleteLater()
         for ident, snapshot in incoming.items():
@@ -2146,24 +2404,172 @@ class RadioControlPanel(QWidget):
             "text",
             selected_card.name_button.text() if selected_card is not None else "No radio selected",
         )
+        self._sync_dashboard_chips()
         self._reflow()
         for card in self._cards.values():
-            card.set_minimized(self._minimized)
+            card.set_minimized(False if self._dashboard_mode else self._minimized)
+
+    def set_dashboard_mode(self, enabled: bool) -> None:
+        """Presentation only. Retain cards, editors, selection and guarded callbacks."""
+        self._dashboard_mode = bool(enabled)
+        self._expand_action.setVisible(not enabled or self._dock_mode)
+        if enabled and self.view_button.menu() is None:
+            self.view_button.clicked.disconnect(self._toggle_dock)
+            self.view_button.setMenu(self.view_menu)
+            self.view_button.setText("Station ▾")
+            self.view_button.setAccessibleName("Station view and layout options")
+        self._dashboard_mode_action.setChecked(not enabled)
+        self._layout_signature = None
+        self._place_toolbar(None)
+        self._sync_dashboard_chips()
+        self._reflow()
+        self.geometry_changed.emit()
+
+    def _toggle_dashboard_radio(self, ident: int) -> None:
+        if ident not in self._cards:
+            return
+        self._dashboard_expanded_id = 0 if self._dashboard_expanded_id == ident else ident
+        if self._dashboard_expanded_id:
+            self._card_selected(ident)
+        self._layout_signature = None
+        self._sync_dashboard_chips()
+        self._reflow()
+        self.geometry_changed.emit()
+
+    def _sync_dashboard_chips(self) -> None:
+        for ident in tuple(self._dashboard_chips):
+            if ident not in self._cards:
+                self._dashboard_checking_since.pop(ident, None)
+                chip = self._dashboard_chips.pop(ident)
+                self.dashboard_row._controls.remove(chip)
+                chip.hide(); chip.deleteLater()
+        if self._dashboard_expanded_id not in self._cards:
+            self._dashboard_expanded_id = 0
+        for ident, card in self._cards.items():
+            chip = self._dashboard_chips.get(ident)
+            if chip is None:
+                chip = DashboardRadioButton(self.dashboard_row); chip.setCheckable(True)
+                chip.clicked.connect(lambda _checked=False, radio_id=ident: self._toggle_dashboard_radio(radio_id))
+                self.dashboard_row.addWidget(chip); chip.show(); self._dashboard_chips[ident] = chip
+            display = self._dashboard_displays.get(ident, RadioCardDisplay())
+            state = display.dashboard_state
+            checking = state == "coordination_wait" and display.dashboard_wait_kind == "checking"
+            if checking:
+                identity = (display.dashboard_wait_id, display.observed_hz)
+                previous = self._dashboard_checking_since.get(ident)
+                if previous is None or previous[0] != identity:
+                    previous = (identity, time.monotonic())
+                    self._dashboard_checking_since[ident] = previous
+                checking_long = time.monotonic() - previous[1] >= 15.0
+            else:
+                self._dashboard_checking_since.pop(ident, None)
+                checking_long = False
+            healthy = (state == "on_schedule" and display.cat_verified
+                       and display.display_state == "current" and not display.notice and not display.qsy_progress
+                       and display.authority_role not in {"warning", "danger"} and not display.dashboard_app)
+            labels = {"on_schedule": "On schedule", "unknown": "Unknown", "stale": "Stale",
+                "unavailable": "Unavailable", "checking": "Checking", "delayed": "Schedule delayed", "paused": "Paused",
+                "manual": "Manual control", "net": "Net control", "off_schedule": "Off schedule",
+                "sources_off": "Scheduling off", "schedule_manual": "Manual · no schedule", "inactive": "Inactive", "observer": "Read-only",
+                "deferred": "Settings deferred", "applying": "Applying schedule", "unverified": "Verify settings",
+                "blocked": "Blocked", "needs_attention": "Needs attention", "app_issue": "App attention", "updating": "Schedule updating", "pending": "QSY pending", "coordination_wait": "Schedule waiting"}
+            if state == "on_schedule" and not healthy: state = "unknown"
+            status = labels.get(state, "Needs attention")
+            if state == 'sources_off' and display.authority in {'Scheduling off', 'Daily/net plan off', 'Schedule sources off'}:
+                status = display.authority
+            if (state in {"deferred", "applying", "unverified"}
+                    and display.authority.casefold() not in {"on schedule", "on schedule · verified", "control state unavailable"}
+                    and len(display.authority) <= 48):
+                status = display.authority
+            if state in {"blocked", "needs_attention"} and display.dashboard_detail:
+                reason = display.dashboard_detail.splitlines()[0]
+                status = reason if len(reason) <= 48 else status
+            role = "success" if healthy else "danger" if state in {"unavailable", "blocked"} else "muted" if state in {"inactive", "observer", "sources_off", "schedule_manual"} else "info" if state in {"manual", "net"} else "warning"
+            if state == "coordination_wait":
+                role = "warning" if checking_long else "info"
+            expanded = ident == self._dashboard_expanded_id
+            prefix = "● " if healthy else ""
+            tail = "" if healthy else " · " + status
+            if state != "coordination_wait" and display.dashboard_app and display.dashboard_app.casefold() not in status.casefold():
+                tail += " · " + display.dashboard_app
+            set_widget_value(chip, "text", f"{prefix}{card._name_full_text}{tail} {'▴' if expanded else '▾'}")
+            if chip.isChecked() != expanded: chip.setChecked(expanded)
+            set_widget_value(chip, "styleSheet", station_dashboard_chip_style(self._theme or get_theme("light"), role))
+            tip = f"{card._name_full_text} · {status}\n{display.dashboard_detail or display.authority_detail or display.notice}\nClick to {'collapse' if expanded else 'expand'} inline radio controls."
+            set_widget_value(chip, "toolTip", tip)
+            why = display.dashboard_detail or display.authority_detail or display.notice
+            accessible_why = f"; {why}" if state == "coordination_wait" and why else ""
+            set_widget_value(chip, "accessibleName", f"{card._name_full_text}: {status}{accessible_why}; {'collapse' if expanded else 'expand'} controls")
+            icon = "schedule" if state == "coordination_wait" else display.dashboard_app if display.dashboard_app in {"FLDigi", "JS8", "VarAC"} else "net-control" if state == "net" else "schedule" if state in {"delayed", "off_schedule", "updating", "sources_off", "schedule_manual", "deferred", "applying", "unverified"} else "pause" if state == "paused" else "" if healthy else "issue"
+            icon_signature = (icon, role, self.fontMetrics().lineSpacing(), self.devicePixelRatioF(), repr(self._theme))
+            if icon_signature != chip.property("dashboardIconSignature"):
+                chip.setProperty("dashboardIconSignature", icon_signature)
+                chip.setIcon(control_icon(icon, self._theme or get_theme("light"), self.fontMetrics().lineSpacing(), self.devicePixelRatioF(), role) if icon else QIcon())
+                chip.setIconSize(QSize(self.fontMetrics().lineSpacing(), self.fontMetrics().lineSpacing()))
+        self.dashboard_row._schedule_reflow()
+
+    def _reflow_dashboard(self) -> None:
+        self._place_toolbar(None)
+        self.dashboard_row.show()
+        self.radio_pages.hide()
+        self.navigation_row.hide()
+        self._toolbar_widget.setMinimumWidth(0)
+        # Configured awareness keeps its existing responsive wrapping and callbacks.
+        em = max(1, self.fontMetrics().horizontalAdvance("M"))
+        stacked = self.width() < em * 115
+        signature = ("dashboard", stacked)
+        if self._toolbar_stacked != signature:
+            self._toolbar_stacked = signature
+            for widget in (self.dashboard_row, self.global_context, self.utility_rail):
+                if widget is not None: self._toolbar_layout.removeWidget(widget)
+            for col in range(self._toolbar_layout.columnCount()):
+                self._toolbar_layout.setColumnStretch(col, 0)
+            self._toolbar_layout.addWidget(self.dashboard_row, 0, 0, 1, 2 if stacked else 1)
+            self._toolbar_layout.addWidget(self.global_context, 1 if stacked else 0, 0 if stacked else 1)
+            self._toolbar_layout.addWidget(self.utility_rail, 1 if stacked else 0, 1 if stacked else 2)
+            self._toolbar_layout.setColumnStretch(0, 1)
+            self._toolbar_layout.setColumnStretch(1, 0 if stacked else 1)
+        self.utility_rail.setMinimumWidth(0)
+        ident = self._dashboard_expanded_id
+        signature = ("dashboard", ident, tuple(self._cards))
+        if signature != self._layout_signature:
+            self._layout_signature = signature
+            while self.cards_layout.count(): self.cards_layout.takeAt(0)
+            for col in range(self.cards_layout.columnCount()): self.cards_layout.setColumnStretch(col, 0)
+            for key, card in self._cards.items():
+                card.set_single_radio_full_view(False)
+                card.setVisible(key == ident)
+                if key == ident:
+                    card.set_minimized(False)
+                    self.cards_layout.addWidget(card, 0, 0, Qt.AlignTop)
+            self.cards_layout.setColumnStretch(0, 1)
+        self.cards_scroll.setVisible(bool(ident))
+        self.dashboard_collapse.setVisible(bool(ident))
+        reminders = [f"{self._cards[key]._name_full_text}: {d.action_reminder}" for key, d in self._dashboard_displays.items() if key in self._cards and d.action_reminder]
+        set_widget_value(self.dashboard_reminder, "text", "  ·  ".join(reminders))
+        self.dashboard_reminder.setVisible(bool(reminders))
+        self.dashboard_reminder.setStyleSheet(quiet_control_style(self._theme or get_theme("light"), "info"))
 
     def focus_selected_target(self) -> None:
         card = self._cards.get(self._selected_id)
         if card is not None:
+            if self._dashboard_mode and self._dashboard_expanded_id != self._selected_id:
+                self._toggle_dashboard_radio(self._selected_id)
             card.focus_target()
 
     def set_dock_mode(self, enabled: bool) -> None:
         """Synchronize the visual toggle when the host closes the Dock."""
 
         self._dock_mode = bool(enabled)
+        if self.property("clockInNavigation") and self._global_awareness_rail is not None:
+            clock = self._global_awareness_rail._clock
+            if clock is not None: clock.setVisible(self._dock_mode)
+        self._expand_action.setVisible(not self._dashboard_mode or self._dock_mode)
         self.setProperty("dockMode", self._dock_mode)
         self.dock_button.setText("Full view" if self._dock_mode else "Dock view")
         self._dock_action.setText(self.dock_button.text())
-        set_widget_value(self.view_button, "text", self.dock_button.text())
-        self.view_button.setAccessibleName("Switch to " + self.dock_button.text())
+        set_widget_value(self.view_button, "text", "Station ▾" if self.view_button.menu() is not None else self.dock_button.text())
+        self.view_button.setAccessibleName("Station view and layout options" if self.view_button.menu() is not None else "Switch to " + self.dock_button.text())
         self.navigation_button.setVisible(self._dock_mode)
         # The card viewport is the sole vertical scroll owner in both the
         # full shell and the detached Dock. The host summary scroll is

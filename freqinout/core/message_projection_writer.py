@@ -14,8 +14,9 @@ schema-free runtime helpers; do not add schema assurance to this module.
 from __future__ import annotations
 
 from concurrent.futures import Future
+from collections import OrderedDict
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import sqlite3
 import threading
@@ -77,6 +78,21 @@ def _clean_json(value: object, default: str = "{}") -> str:
         return json.dumps(clean(value), sort_keys=True, separators=(",", ":"))
     except Exception:
         return default
+
+
+def _intelligence_signature(value: object) -> str:
+    # Operator context corrections are not source-owned and survive source replay.
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return _stored_json(value)
+    if isinstance(value, Mapping):
+        from freqinout.core.message_traffic_policy import compact_intelligence_metadata
+        value = compact_intelligence_metadata({k:v for k,v in value.items() if k != 'operator_item_contexts'})
+        if isinstance(value.get('items_v1'),Mapping):
+            value['items_v1']={k:v for k,v in value['items_v1'].items() if k!='prepared_order_ns'}
+    return _clean_json(value)
 
 
 def _stored_json(value: object, default: str = "{}") -> str:
@@ -218,7 +234,7 @@ def _message_signature(
         _clean_text(message.recommended_action),
         int(message.intelligence_version or 0),
         _clean_text(message.intelligence_utc),
-        _clean_json(message.intelligence),
+        _intelligence_signature(message.intelligence),
         1 if prior_pinned else (1 if message.pinned else 0),
         1 if prior_archived else (1 if message.archived else 0),
         1 if prior_deleted else (1 if message.deleted else 0),
@@ -274,7 +290,7 @@ def _stored_message_signature(row: sqlite3.Row | None) -> tuple[object, ...] | N
         _clean_text(row["recommended_action"]),
         int(row["intelligence_version"] or 0),
         _clean_text(row["intelligence_utc"]),
-        _stored_json(row["intelligence_json"]),
+        _intelligence_signature(row["intelligence_json"]),
         1 if bool(row["pinned"]) else 0,
         1 if bool(row["archived"]) else 0,
         1 if bool(row["deleted"]) else 0,
@@ -374,6 +390,7 @@ class ProjectionBundle:
     artifacts: tuple[MessageArtifactRecord, ...] = field(default_factory=tuple)
     dirty_keys: tuple[str, ...] = field(default_factory=tuple)
     dirty_owner: str = ""
+    derived_observation: object | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "refs", tuple(self.refs))
@@ -507,6 +524,9 @@ class ProjectionBundleWriter:
         self._connection: sqlite3.Connection | None = None
         self._connection_owner: int | None = None
         self._closed = False
+        # No-op preparations still supersede older in-flight preparations in
+        # this writer lifetime without producing source/row writes or wakeups.
+        self._preparation_watermarks = OrderedDict()
         self._pending_slots = threading.BoundedSemaphore(max(1, int(max_pending_batches)))
         self._executor = DaemonSerialExecutor(max_workers=1, thread_name_prefix="fio-message-projection")
 
@@ -546,6 +566,245 @@ class ProjectionBundleWriter:
         emit_span("messages.writer.queue_wait", (time.monotonic() - queued_at) * 1000.0,
                   meta={"bundles": len(items), "operation": getattr(operation, "__name__", "write")}, min_ms=2.0)
         return operation(items, cancel_event=cancel_event)
+
+    def submit_intelligence_review(self, *, parent_id, expected_revision, actor, reason,
+                                   item_id='', kind='', spans=None, expected_review_version=None):
+        if self._closed:
+            future=Future()
+            future.set_exception(ValueError('Projection writer closed'))
+            return future
+        return self._executor.submit(self._review_intelligence,parent_id,expected_revision,
+                                     actor,reason,item_id,kind,spans,expected_review_version)
+
+    def submit_incident_review(self, *, action, expected, payload, actor, reason):
+        """Incident judgments share the canonical projection writer's ownership."""
+        if self._closed:
+            future = Future()
+            future.set_exception(ValueError('Projection writer closed'))
+            return future
+        # Detach mutable GUI/caller payloads before scheduling the transaction.
+        arguments = json.loads(json.dumps(dict(action=action, expected=expected,
+            payload=payload, actor=actor, reason=reason)))
+        return self._executor.submit(self._review_incident, arguments)
+
+    def _review_incident(self, arguments):
+        from freqinout.core.intelligence_incident_store import apply_incident_review
+        with self._serial_lock:
+            conn = self._connection_for_current_thread()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                result = apply_incident_review(conn, **arguments)
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
+
+    def submit_accepted_incident_brief(self, **arguments):
+        if self._closed:
+            future = Future()
+            future.set_exception(ValueError('Projection writer closed'))
+            return future
+        detached = json.loads(json.dumps(arguments))
+        return self._executor.submit(self._accept_incident_brief, detached)
+
+    def submit_entry_review(self, **arguments):
+        return self._submit_analyst_action('entry', arguments)
+
+    def submit_assessment_review(self, **arguments):
+        return self._submit_analyst_action('assessment', arguments)
+
+    def submit_topic_rule_review(self, **arguments):
+        return self._submit_analyst_action('topic_rule', arguments)
+
+    def submit_topic_feedback(self, **arguments):
+        return self._submit_analyst_action('topic_feedback', arguments)
+
+    def submit_topic_evaluation(self, **arguments):
+        return self._submit_analyst_action('topic_evaluation', arguments)
+
+    def _submit_analyst_action(self, kind, arguments):
+        if self._closed:
+            future=Future(); future.set_exception(ValueError('Projection writer closed')); return future
+        return self._executor.submit(self._analyst_action, kind, json.loads(json.dumps(arguments)))
+
+    def _analyst_action(self, kind, arguments):
+        from freqinout.core.intelligence_analyst import apply_entry_review, apply_assessment_review
+        from freqinout.core.intelligence_topic_feedback import apply_topic_rule_review, apply_topic_feedback, apply_topic_evaluation
+        with self._serial_lock:
+            conn=self._connection_for_current_thread()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                operation={'entry':apply_entry_review,'assessment':apply_assessment_review,
+                    'topic_rule':apply_topic_rule_review,'topic_feedback':apply_topic_feedback,
+                    'topic_evaluation':apply_topic_evaluation}[kind]
+                result=operation(conn, **arguments)
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
+
+    def submit_evidence_review(self, **arguments):
+        if self._closed:
+            future=Future(); future.set_exception(ValueError('Projection writer closed')); return future
+        return self._executor.submit(self._review_evidence,json.loads(json.dumps(arguments)))
+
+    def submit_official_refresh_start(self, *, feed_id):
+        return self._submit_official_action('start',{'feed_id':feed_id})
+
+    def submit_official_refresh_result(self, *, reservation, result):
+        return self._submit_official_action('result',{'reservation':reservation,'result':result})
+
+    def _submit_official_action(self, action, arguments):
+        if self._closed:
+            future=Future();future.set_exception(ValueError('Projection writer closed'));return future
+        return self._executor.submit(self._official_action,action,json.loads(json.dumps(arguments)))
+
+    def _official_action(self, action, arguments):
+        from freqinout.core.official_context import reserve_official_refresh,commit_official_refresh
+        with self._serial_lock:
+            conn=self._connection_for_current_thread()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                operation=reserve_official_refresh if action=='start' else commit_official_refresh
+                result=operation(conn,**arguments)
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
+
+    def _review_evidence(self, arguments):
+        from freqinout.core.intelligence_evidence_quality import apply_evidence_review
+        with self._serial_lock:
+            conn=self._connection_for_current_thread()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                result=apply_evidence_review(conn,**arguments)
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
+
+    def _accept_incident_brief(self, arguments):
+        from freqinout.core.traffic_summary_incidents_v1 import accept_incident_brief
+        with self._serial_lock:
+            conn = self._connection_for_current_thread()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                result = accept_incident_brief(conn, **arguments)
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
+
+    def _review_intelligence(self,parent_id,expected_revision,actor,reason,item_id,kind,spans,expected_review_version):
+        from freqinout.core.message_intelligence_item_store import (save_intelligence_segmentation,
+            commit_intelligence_segmentation,override_intelligence_item_context,intelligence_review_version)
+        with self._serial_lock:
+            conn=self._connection_for_current_thread()
+            manual=save_intelligence_segmentation(conn,parent_id,expected_revision,spans,reason,actor) if spans is not None else None
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                row=conn.execute('SELECT parent_revision FROM message_intelligence_parents WHERE parent_id=?',(parent_id,)).fetchone()
+                if not row or row[0]!=expected_revision:
+                    raise ValueError('Source changed; reload before saving correction')
+                if expected_review_version is None or intelligence_review_version(conn,parent_id)!=expected_review_version:
+                    raise ValueError('Another review changed this source grouping or context; reload before saving')
+                if manual is not None:
+                    commit_intelligence_segmentation(conn,manual,spans,reason,actor)
+                else:
+                    belongs=conn.execute('SELECT 1 FROM message_intelligence_items WHERE item_id=? AND parent_id=?',(item_id,parent_id)).fetchone()
+                    if not belongs:
+                        raise ValueError('Item changed; reload before saving correction')
+                    override_intelligence_item_context(conn,item_id,kind,reason,actor)
+                conn.commit()
+                return {'saved':True,'parent_id':parent_id}
+            except Exception:
+                conn.rollback()
+                raise
+
+    def commit_index_repairs(self, repairs, *, cancel_event=None):
+        from freqinout.core.intelligence_index_repair import commit_index_repairs
+        with self._serial_lock:
+            if self._closed or self._cancelled(cancel_event):return {'processed':0,'repaired':0}
+            conn=self._connection_for_current_thread()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                result=commit_index_repairs(conn,repairs,cancelled=lambda:self._cancelled(cancel_event))
+                if result['processed']:
+                    conn.execute('UPDATE message_projection_generation SET generation=generation+1 WHERE singleton=1')
+                conn.commit();return result
+            except Exception:
+                conn.rollback();raise
+
+    def reconcile_intelligence_contexts(self, *, cancel_event=None):
+        """One bounded maintenance transaction on the same serialized writer lane."""
+        with self._serial_lock:
+            if self._closed or self._cancelled(cancel_event):
+                return {'processed':0,'remaining':0}
+            conn=self._connection_for_current_thread()
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='intelligence_context_reconcile_queue'").fetchone():
+                return {'processed':0,'remaining':0}
+            backfill_rows=[]
+            backfill_state=None
+            has_observations = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='observation_projection'").fetchone())
+            if has_observations:
+                backfill_state=conn.execute('SELECT last_id,complete FROM intelligence_observation_source_cursor WHERE singleton=1').fetchone()
+                if backfill_state and not backfill_state[1]:
+                    # Read/JSON decoding occurs before the short write transaction.
+                    backfill_rows=conn.execute('''SELECT observation_id,
+                        COALESCE(CASE WHEN json_valid(provenance_json) THEN json_extract(provenance_json,'$.parent_source_ref') END,
+                            CASE WHEN instr(source_ref,'#item:')>0 THEN substr(source_ref,1,instr(source_ref,'#item:')-1) ELSE source_ref END)
+                        FROM observation_projection WHERE observation_id>? ORDER BY observation_id LIMIT 25''',(backfill_state[0],)).fetchall()
+            row=conn.execute('SELECT parent_id,after_id FROM intelligence_context_reconcile_queue ORDER BY parent_id LIMIT 1').fetchone()
+            repair_table = conn.execute("SELECT 1 FROM sqlite_master WHERE name='intelligence_native_link_repair'").fetchone()
+            repair_pending = bool(has_observations and repair_table and conn.execute("SELECT 1 FROM intelligence_native_link_repair WHERE repair_key='whole-native-v1' AND complete=0").fetchone())
+            if not row and not backfill_rows and not repair_pending and (not backfill_state or backfill_state[1]):
+                return {'processed':0,'remaining':0}
+            from freqinout.core.intelligence_receipt_context import reconcile_linked_observations,queue_context_reconciliation,queue_native_link_repair_batch
+            try:
+                started = time.monotonic()
+                conn.execute('BEGIN IMMEDIATE')
+                for observation_id,source_ref in backfill_rows:
+                    conn.execute('INSERT OR IGNORE INTO intelligence_observation_sources VALUES(?,?)',(observation_id,source_ref))
+                    linked=conn.execute('SELECT parent_id FROM intelligence_receipt_links WHERE source_ref=?',(source_ref,)).fetchone()
+                    if linked and linked[0]:
+                        queue_context_reconciliation(conn,linked[0])
+                if backfill_state and not backfill_state[1]:
+                    cursor=backfill_rows[-1][0] if backfill_rows else backfill_state[0]
+                    conn.execute('UPDATE intelligence_observation_source_cursor SET last_id=?,complete=? WHERE singleton=1',(cursor,int(len(backfill_rows)<25)))
+                repair = queue_native_link_repair_batch(conn) if repair_pending else {'scanned':0,'remaining':0}
+                # Drain small sources without one idle timer interval per empty
+                # parent/alias step. Both row and step caps bound empty sources;
+                # the time budget yields between sources, never halfway through one.
+                processed = 0
+                result = {'next_cursor':''}
+                for _ in range(25):
+                    if self._cancelled(cancel_event) or time.monotonic()-started >= MAX_TRANSACTION_SECONDS:
+                        break
+                    row=conn.execute('SELECT parent_id,after_id FROM intelligence_context_reconcile_queue ORDER BY parent_id LIMIT 1').fetchone()
+                    if not row:
+                        break
+                    result=reconcile_linked_observations(conn,row[0],after_id=row[1],batch_size=25-processed)
+                    processed += result['processed']
+                    if result['remaining']:
+                        conn.execute('UPDATE intelligence_context_reconcile_queue SET after_id=? WHERE parent_id=?',(result['next_cursor'],row[0]))
+                    else:
+                        conn.execute('DELETE FROM intelligence_context_reconcile_queue WHERE parent_id=?',(row[0],))
+                    if processed >= 25 or time.monotonic()-started >= MAX_TRANSACTION_SECONDS:
+                        break
+                if backfill_rows or processed:
+                    conn.execute('UPDATE message_projection_generation SET generation=generation+1 WHERE singleton=1')
+                remaining=bool(repair['remaining'] or len(backfill_rows)==25 or conn.execute('SELECT 1 FROM intelligence_context_reconcile_queue LIMIT 1').fetchone())
+                conn.commit()
+                return {'processed':processed+len(backfill_rows),'remaining':int(remaining),'next_cursor':result.get('next_cursor',''),'repair_scanned':repair['scanned']}
+            except Exception:
+                conn.rollback()
+                raise
 
     def submit_deletions(
         self,
@@ -1235,6 +1494,9 @@ class ProjectionBundleWriter:
                     # this changed-message upsert.  It is intentionally not
                     # called for hash-identical messages.
                     upsert_message_projection(conn, bundle.message)
+                    if bundle.source.source_id == 'local_ncs:reports':
+                        from freqinout.core.local_ncs_projection import sync_local_ncs_observation
+                        sync_local_ncs_observation(conn, bundle)
                     message_upserts += 1
                     indexed_messages += 1
                     wrote_bundle = True
@@ -1334,7 +1596,29 @@ class ProjectionBundleWriter:
         ref_rows = self._load_ref_rows(conn, (ref for bundle in bundles for ref in bundle.refs))
         artifact_rows = self._load_artifact_rows(conn, (artifact for bundle in bundles for artifact in bundle.artifacts))
         prepared: list[_PreparedBundle] = []
+        # A canonical payload can be unchanged while its derived index is absent.
+        # The same serialized upsert must repair that gap, not acknowledge it.
+        health={}
+        ids=[b.message.message_id for b in bundles]
+        for chunk in self._chunked(ids):
+            marks=','.join('?' for _ in chunk)
+            for row in conn.execute('SELECT p.parent_id,p.parent_revision,p.body_complete,(SELECT count(*) FROM message_intelligence_items i WHERE i.parent_id=p.parent_id) FROM message_intelligence_parents p WHERE p.parent_id IN ('+marks+')',tuple(chunk)):
+                health[row[0]]=tuple(row[1:])
         for bundle in bundles:
+            payload=bundle.message.intelligence.get('items_v1',{})
+            token=int(payload.get('prepared_order_ns',0))
+            key=bundle.message.message_id
+            watermark=self._preparation_watermarks.get(key,0)
+            if token and token < watermark:
+                raise ValueError('Stale preparation superseded by newer source evidence; refresh before retrying')
+            if token:
+                self._preparation_watermarks[key]=max(token,watermark)
+                self._preparation_watermarks.move_to_end(key)
+                while len(self._preparation_watermarks)>100000:
+                    self._preparation_watermarks.popitem(last=False)
+            from freqinout.core.message_intelligence_item_store import apply_segmentation_override
+            bundle=replace(bundle,message=apply_segmentation_override(conn,bundle.message))
+            payload=bundle.message.intelligence.get('items_v1',{})
             source_id = _clean_text(bundle.source.source_id)
             refs = tuple(
                 ref for ref in bundle.refs
@@ -1352,6 +1636,7 @@ class ProjectionBundleWriter:
                     message_needs_write=(
                         _stored_message_signature(existing_message)
                         != _message_signature(bundle.message, existing_message)
+                        or (bool(payload.get('body_complete')) and health.get(key)!=(payload.get('parent_revision'),1,len(payload.get('items',()))))
                     ),
                     refs_to_write=refs,
                     artifacts_to_write=artifacts,

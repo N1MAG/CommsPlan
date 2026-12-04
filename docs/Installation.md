@@ -1,30 +1,28 @@
-# Installing and Updating CommsPlan — 2.0.5
+# Installing and Updating CommsPlan
 
-> CommsPlan 2.0.5 installation documentation. Historical native replacement
-> remains bounded by the platform procedures in
-> [the CommsPlan migration guide](CommsPlan-migration.md); successful
-> installation does not by itself prove station continuity or historical
-> rollback.
+Follow [the CommsPlan migration guide](CommsPlan-migration.md) for historical
+native replacements and for the steps to verify station continuity and rollback.
 
 The [CommsPlan GitHub Release page](https://github.com/N1MAG/CommsPlan/releases/latest)
 is the source for release notes, source archives, SHA-256 checksums, and any
-published native packages for Windows x86-64, Linux amd64, macOS Intel, and
-macOS Apple Silicon. Source installation remains supported on Windows 10/11,
-current macOS releases, and common Linux desktop distributions.
+published native packages for Windows x86-64, Linux amd64, and macOS 15 or
+later on Intel and Apple Silicon. Source installation supports Windows 10/11,
+macOS 15 or later, and common Linux desktop distributions.
 
-Windows and macOS packages are unsigned and include `-unsigned` in
-their download filenames. Windows may display **Unknown publisher** or a
-SmartScreen prompt. macOS may require **Open Anyway** under Privacy & Security.
-Historical 2.0.4 packages install **FreqInOut**; the 2.0.5 release packages
-install **CommsPlan**. Verify downloads against `SHA256SUMS.txt` on the release
-page and preserve the historical installer for recovery.
+Unsigned Windows and macOS packages include `-unsigned` in their filenames.
+Windows may display **Unknown publisher** or a SmartScreen prompt. macOS may
+require **Open Anyway** under Privacy & Security. Historical 2.0.4 packages
+install **FreqInOut**. Later releases install **CommsPlan**. Verify downloads
+against `SHA256SUMS.txt` on the selected release page and keep the historical
+installer for recovery.
 
-The 2.0.5 package filenames are:
+Choose the asset for your platform from the release you want to install. The
+filename pattern uses `<version>` for the selected release version.
 
-- `CommsPlan-2.0.5-windows-x86_64-setup-unsigned.exe`
-- `CommsPlan-2.0.5-linux-amd64.deb`
-- `CommsPlan-2.0.5-macos-arm64-unsigned.dmg`
-- `CommsPlan-2.0.5-macos-x86_64-unsigned.dmg`
+- Windows x86-64 installer `CommsPlan-<version>-windows-x86_64-setup-unsigned.exe`
+- Linux amd64 package `CommsPlan-<version>-linux-amd64.deb`
+- Apple Silicon disk image `CommsPlan-<version>-macos-arm64-unsigned.dmg`
+- Intel Mac disk image `CommsPlan-<version>-macos-x86_64-unsigned.dmg`
 
 Python 3.10 through 3.13 is accepted for source installation; Python 3.11 is
 the tested and recommended release interpreter. Companion radio applications
@@ -94,7 +92,7 @@ verified backup then and updates the receipt.
 
 ## Upgrade an existing station
 
-1. Close CommsPlan, FreqInOut, FLRig, FLDigi, JS8Call, CommsPlan Spotter, VarAC, CommStat, and
+1. Close CommsPlan, FreqInOut, FLRig, FLDigi, your JS8 application, CommsPlan Spotter, VarAC, CommStat, and
    other companion radio applications.
 2. Download the appropriate package from the CommsPlan GitHub Release, or update
    the existing public source checkout using the manual procedure below.
@@ -115,8 +113,8 @@ also exits CommsPlan. No migration writes occur, and the same upgrade is require
 the next launch.
 
 Windows stations still on historical 1.2.8 must first complete the established
-FreqInOut 2.0.4 upgrade, verify the station there, and only then proceed to
-CommsPlan 2.0.5. Linux 1.2.8 source installations retain the documented source
+FreqInOut 2.0.4 upgrade and verify the station there before proceeding to
+CommsPlan. Linux 1.2.8 source installations retain the documented source
 installation and informed upgrade path; the native Linux package path does not
 replace that source procedure. Keep the historical application, installer, and
 verified profile backup until the station is accepted.
@@ -127,8 +125,7 @@ folder from the reported `pre-install-...` backup, and launch the retained
 
 ## Windows 10/11
 
-Download and run
-`CommsPlan-2.0.5-windows-x86_64-setup-unsigned.exe` from the CommsPlan GitHub
+Download and run the Windows x86-64 installer from the selected CommsPlan GitHub
 Release. Windows may require **More info** followed by **Run anyway** while the
 installer remains unsigned. A historical 1.2.8 station must use the FreqInOut
 2.0.4 intermediate release before this package.
@@ -157,16 +154,31 @@ Use only installers attached to the official CommsPlan GitHub Release.
 
 ## macOS
 
-Download the disk image matching the Mac processor from the CommsPlan GitHub
-Release, open it, and follow the manual replacement procedure in
+Use macOS 15 or later. Download the disk image matching your Mac processor from
+the CommsPlan GitHub Release, open it, and follow the manual replacement procedure in
 `CommsPlan-macos-upgrade.txt`. The image contains **CommsPlan.app**. While the
 disk images remain unsigned, macOS may require **Open Anyway** under Privacy &
-Security on the first launch; retain the historical FreqInOut application and
-installer until station verification and rollback checks are complete.
+Security on the first launch. Keep the historical application and installer
+until station verification and rollback checks are complete.
+
+The disk image includes the tested Qt interface runtime; no separate Qt or
+Python installation is needed for that route.
 
 For a manual source installation, install Python 3.11 from Python.org or
-Homebrew. Do not use an obsolete system Python. Open Terminal in the public
-checkout and run:
+Homebrew. Do not use an obsolete system Python. Source setup also needs the
+matching `CommsPlan-Qt-6.12.1-macos15-universal2.zip` runtime archive. Extract it
+into `.qt-runtime/macos15` inside the checkout, or point
+`COMMSPLAN_QT_WHEELHOUSE` to the extracted folder. Setup checks the exact runtime
+files before changing the Python environment. It preserves an older environment
+when replacing the prior Qt installation; settings and drafts remain in the
+station profile. Do not substitute the stock PyPI Qt wheels for this archive.
+
+The 2.1.0 runtime archive is currently prepared locally for qualification; it is
+not yet a published download. Maintainer source setups may supply an archive URL
+through `COMMSPLAN_QT_RUNTIME_URL`; CI uses the repository variable
+`MACOS_QT_RUNTIME_URL`. Both verify its pinned checksum.
+
+Open Terminal in the public checkout and run:
 
 ```bash
 python3.11 install_freqinout.py
@@ -187,12 +199,12 @@ needed by those configured paths.
 
 ## Linux
 
-On Debian/Ubuntu-family amd64 systems, download
-`CommsPlan-2.0.5-linux-amd64.deb` from the CommsPlan GitHub Release and install
-it with:
+On Debian/Ubuntu-family amd64 systems, download the Linux amd64 package from the
+selected CommsPlan GitHub release. Substitute the downloaded filename in the
+command below.
 
 ```bash
-sudo apt install ./CommsPlan-2.0.5-linux-amd64.deb
+sudo apt install './CommsPlan-<version>-linux-amd64.deb'
 commsplan
 ```
 

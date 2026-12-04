@@ -138,7 +138,11 @@ def build_multi_instance_adoption_plan(
     )
 
 
-def validate_multi_instance_launch_records(records: Sequence[Mapping[str, Any]]) -> tuple[MultiInstanceIssue, ...]:
+def validate_multi_instance_launch_records(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    profiles_by_id: Mapping[int, Mapping[str, Any]] | None = None,
+) -> tuple[MultiInstanceIssue, ...]:
     """Return deterministic launch blockers for independently planned instances.
 
     Same-instance records are permitted: launch planning may legitimately dedupe
@@ -151,7 +155,7 @@ def validate_multi_instance_launch_records(records: Sequence[Mapping[str, Any]])
     issues.extend(_endpoint_issues(rows, app_name="JS8Call", family="js8call"))
     issues.extend(_endpoint_issues(rows, app_name="FLRig", family="fast_light"))
     issues.extend(_endpoint_issues(rows, app_name="FLDigi", family="fast_light"))
-    issues.extend(_varac_resource_issues(rows))
+    issues.extend(_varac_resource_issues(rows, profiles_by_id or {}))
     return tuple(sorted(issues, key=lambda item: (item.family_key, item.code, item.radio_ids, item.paths)))
 
 
@@ -196,7 +200,10 @@ def _endpoint_issues(
     return issues
 
 
-def _varac_resource_issues(records: Sequence[Mapping[str, Any]]) -> list[MultiInstanceIssue]:
+def _varac_resource_issues(
+    records: Sequence[Mapping[str, Any]],
+    profiles_by_id: Mapping[int, Mapping[str, Any]],
+) -> list[MultiInstanceIssue]:
     varac = [record for record in records if _text(record.get("name")).casefold() == "varac"]
     by_resource: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     for record in varac:
@@ -210,6 +217,8 @@ def _varac_resource_issues(records: Sequence[Mapping[str, Any]]) -> list[MultiIn
     for (resource_name, resource), rows in by_resource.items():
         if len({_identity(row) for row in rows}) < 2:
             continue
+        if resource_name == "db_path" and _uses_cluster_database(rows, resource, profiles_by_id):
+            continue
         radio_ids, radio_names = _radios(rows)
         label = resource_name.replace("_", " ")
         issues.append(
@@ -220,11 +229,43 @@ def _varac_resource_issues(records: Sequence[Mapping[str, Any]]) -> list[MultiIn
                 radio_ids=radio_ids,
                 radio_names=radio_names,
                 detail=f"VarAC launch entries for {', '.join(radio_names)} share the same {label}: {resource}.",
-                remediation="Give each independently launched VarAC node its own INI, database, incoming, and outbox locations; review and apply native changes only through a backed-up explicit action.",
+                remediation=(
+                    "Use separate databases or assign the radios unique instance numbers in the same VarAC cluster and configure its shared database."
+                    if resource_name == "db_path"
+                    else f"Assign each independently launched VarAC node a unique {label}."
+                ),
                 paths=(resource,),
             )
         )
     return issues
+
+
+def _uses_cluster_database(
+    records: Sequence[Mapping[str, Any]],
+    resource: str,
+    profiles_by_id: Mapping[int, Mapping[str, Any]],
+) -> bool:
+    """Require each launch claim to match a distinct saved member of one cluster."""
+    cluster_ids: set[int] = set()
+    instance_numbers: set[int] = set()
+    node_ids: set[int] = set()
+    for record in records:
+        radio_ids, _ = _radios((record,))
+        if len(radio_ids) != 1:
+            return False
+        profile = profiles_by_id.get(radio_ids[0], {})
+        cluster = profile.get("varac_launch_cluster")
+        if not isinstance(cluster, Mapping) or _canonical_path(cluster.get("shared_db_path")) != resource:
+            return False
+        cluster_id = _positive_int(cluster.get("id"))
+        instance_number = _positive_int(cluster.get("instance_number"))
+        node_id = _positive_int(profile.get("varac_node_id"))
+        if cluster_id is None or instance_number is None or node_id is None:
+            return False
+        cluster_ids.add(cluster_id)
+        instance_numbers.add(instance_number)
+        node_ids.add(node_id)
+    return len(cluster_ids) == 1 and len(instance_numbers) == len(node_ids) == len(records)
 
 
 def _guidance_for(family: str, state: str) -> tuple[str, ...]:
@@ -243,7 +284,7 @@ def _guidance_for(family: str, state: str) -> tuple[str, ...]:
         )
     return (
         general,
-        "Clustered VarAC nodes need separate INI, database, incoming, and outbox resources.",
+        "VarAC nodes need separate INI, incoming, and outbox resources. Members of one configured cluster may use its shared database.",
         "Do not adopt a discovered native path into more than one independent node without an explicit backed-up apply.",
     )
 

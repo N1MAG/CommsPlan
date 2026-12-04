@@ -516,6 +516,15 @@ class MessageIngestor:
                             ),
                         )
                         imported_id = int(cur.lastrowid or 0)
+                        try:
+                            from freqinout.core.spotter_receive_evidence import record_receive_evidence
+                            record_receive_evidence(conn, imported_id, source_kind="directed",
+                                transport_sender=str(parsed.get("transport_sender") or ""),
+                                frame_kind=str(parsed.get("receive_frame_kind") or ""),
+                                time_basis=str(parsed.get("receive_time_basis") or "unknown"))
+                        except Exception:
+                            # Receiver auditing is optional; retain the ordinary receipt.
+                            pass
                         self._upsert_spotter_station_status(
                             cur,
                             from_call=from_call,
@@ -722,6 +731,15 @@ class MessageIngestor:
                         ),
                     )
                     imported_id = int(cur.lastrowid or 0)
+                    try:
+                        from freqinout.core.spotter_receive_evidence import record_receive_evidence
+                        record_receive_evidence(conn, imported_id, source_kind="js8-api",
+                            transport_sender=str(parsed.get("transport_sender") or ""),
+                            frame_kind=str(parsed.get("receive_frame_kind") or ""),
+                            time_basis=str(parsed.get("receive_time_basis") or "unknown"))
+                    except Exception:
+                        # Receiver auditing is optional; retain the ordinary receipt.
+                        pass
                     self._upsert_spotter_station_status(
                         cur,
                         from_call=from_call,
@@ -823,6 +841,7 @@ class MessageIngestor:
                 source_radio_id=self._int_or_none(source_radio_id),
                 source_app=str(js8_instance_id or "").strip(),
                 received_utc=utc_str,
+                conn=conn,
             ):
                 upsert_observation_conn(conn, alert_observation)
         except Exception as exc:
@@ -1848,6 +1867,10 @@ class MessageIngestor:
             "spotter_token": token,
             "raw_form": raw_form,
             "relay_via": relay_via,
+            # Preserve receiver evidence separately from the body *DE* origin.
+            "transport_sender": relay_via,
+            "receive_frame_kind": "DIRECTED.TXT",
+            "receive_time_basis": "js8_directed_log_utc" if len(dt_str.strip()) == 19 else "directed_log_time_unqualified",
         }
 
     def _parse_js8_spotter_event(self, event: Dict[str, Any]) -> Optional[Dict[str, str | float]]:
@@ -1871,8 +1894,11 @@ class MessageIngestor:
         if raw_form.endswith("\u2662"):
             raw_form = raw_form[:-1].rstrip()
         token_match = re.search(r"(#[A-Z0-9]{3,})", raw_form.upper())
-        utc_str, utc_ts = parse_js8_api_utc(params.get("UTC") or event.get("time"))
+        utc_input = params.get("UTC") or event.get("time")
+        time_basis = "js8_api_utc" if params.get("UTC") else "js8_api_event_time"
+        utc_str, utc_ts = parse_js8_api_utc(utc_input)
         if utc_ts <= 0:
+            time_basis = "processing_time_fallback"
             utc_ts = time.time()
             utc_str = datetime.datetime.fromtimestamp(utc_ts, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         transport_sender = str(params.get("FROM") or "").strip().upper()
@@ -1900,6 +1926,9 @@ class MessageIngestor:
             "spotter_token": token_match.group(1) if token_match else "",
             "raw_form": raw_form,
             "relay_via": transport_sender if transport_sender != from_call else "",
+            "transport_sender": transport_sender,
+            "receive_frame_kind": str(event.get("type") or "").strip().upper(),
+            "receive_time_basis": time_basis,
         }
 
     @staticmethod

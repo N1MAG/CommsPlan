@@ -14,7 +14,9 @@ from freqinout.core.message_file_scanner import FileRecord
 
 
 FILE_METADATA_ORIGINS = {"bbs", "flamp", "flmsg", "varac"}
-FILE_METADATA_PARSER_VERSION = 9
+# Reparse cached date-first forms so corrected sender metadata reaches existing
+# messages through the normal background metadata/projection refresh.
+FILE_METADATA_PARSER_VERSION = 10
 
 
 MESSAGE_FILE_METADATA_COLUMNS: tuple[tuple[str, str], ...] = (

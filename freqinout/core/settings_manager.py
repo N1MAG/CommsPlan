@@ -343,6 +343,11 @@ class SettingsManager:
             log.error("SettingsManager: failed to write key %s: %s", key, e)
             raise
 
+    def remember_committed_value(self, key: str, value: Any) -> None:
+        """Refresh one cached key after a worker confirms its durable write."""
+        self._assert_thread_affinity()
+        self._data[key] = value
+
     def set_runtime_checkpoint(self, key: str, value: Any) -> None:
         """Bounded worker-only retry; memory advances only after durable commit."""
         self._assert_thread_affinity()
@@ -405,21 +410,21 @@ class SettingsManager:
         from freqinout.core.station_bbs_state import project_station_bbs_settings
         return project_station_bbs_settings(self._data, getattr(self, '_station_bbs_catalog', None))
 
+    def publish_cached_value(self, key: str, value: Any) -> None:
+        """Publish an already-persisted commit to this owner's memory only.
+
+        Used by independent GUI/scheduler settings owners; never writes SQLite
+        or reloads peer values. all() returns a projection, not mutable storage.
+        """
+        from copy import deepcopy
+        self._assert_thread_affinity()
+        self._data[key] = deepcopy(value)
+
     def publish_station_bbs_catalog(self, snapshot) -> None:
         """Accept detached worker-published metadata without UI-thread I/O."""
         from copy import deepcopy
         self._assert_thread_affinity()
         self._station_bbs_catalog = deepcopy(snapshot)
-
-    def publish_committed_values(self, values: Dict[str, Any]) -> None:
-        """Publish another owner's committed values without SQLite I/O.
-
-        This is a memory handoff, not an edit or persistence API. The caller
-        must have committed the values before publishing them on this thread.
-        Keep the detached values independent of the publisher's later edits.
-        """
-        self._assert_thread_affinity()
-        self._data.update(deepcopy(values))
 
     def close(self) -> None:
         conn = self._conn

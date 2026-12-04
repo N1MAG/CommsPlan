@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, Signal, QSize, QRectF, QModelIndex
+from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, Signal, QSize, QRectF, QModelIndex, QSignalBlocker
 from PySide6.QtGui import (
     QFont,
     QFontMetrics,
@@ -77,6 +77,9 @@ from freqinout.core.observation_queries import (
     query_observations,
 )
 from freqinout.core.observation_store import list_observations, upsert_observation
+from freqinout.core.ops_search import OpsSearchRequest, OpsSearchScope
+from freqinout.core.ops_search_session import OpsSearchSession
+from freqinout.gui.ops_search_toolbar import OpsSearchToolbar
 from freqinout.core.ops_focus import (
     OpsFocus,
     OpsFocusSnapshot,
@@ -100,7 +103,7 @@ from freqinout.core.operational_view_registry import (
     operational_view_for,
 )
 from freqinout.core.plan_context_service import PlanContextService
-from freqinout.core.propagation_service import PropagationService
+from freqinout.core.propagation_service import PropagationService, propagation_service_for_profile, guidance_evidence_text
 from freqinout.core.schedule_targeting import (
     normalize_schedule_target_fields,
     schedule_row_matches_target_context,
@@ -131,6 +134,7 @@ from freqinout.core.traffic_actionability import (
     filter_traffic_messages,
     load_projected_traffic_group_volumes,
     load_operator_traffic_context,
+    traffic_action_item,
 )
 from freqinout.core.varac_bbs_inventory import build_bbs_inventory, format_bbs_inventory_detail
 from freqinout.core.view_contracts import compose_intent_from_map_context, map_context_from_mapping
@@ -577,6 +581,21 @@ class _OperatorRosterReadWorker:
                     pass
 
 
+class _OpsViewportContent(QWidget):
+    """Let the selected detail page own overflow below the search controls.
+
+    The wrapping toolbar has a height-for-width layout. Propagating that hint
+    through QScrollArea adds a second outer scroll even when all fixed controls
+    fit. Preserve child minimum sizes, but let the dashboard use the remainder.
+    """
+
+    def hasHeightForWidth(self):  # noqa: N802 - Qt override
+        return False
+
+    def heightForWidth(self, width):  # noqa: N802 - Qt override
+        return -1
+
+
 class ControlFreqTab(QWidget, OutlookRules):
     """
     ControlFreq: summary/console view for activity and operational status.
@@ -754,13 +773,8 @@ class ControlFreqTab(QWidget, OutlookRules):
         self._sop_tomorrow_cache_ttl_sec = 180.0
         self._sop_cache_epoch = 0
         self._sop_outlook_refresh_pending = False
-        self._prop_service = PropagationService(
-            default_profiles=PROP_DEFAULT_PROFILES,
-            profiles_path=None,
-            climatology_db_path=get_config_dir() / "config" / "propagation" / "prop_climatology.db",
-            outcome_db_path=get_config_dir() / "config" / "freqinout_nets.db",
-            db_index_mode="round_halfdeg",
-        )
+        self._prop_service = propagation_service_for_profile(
+            default_profiles=PROP_DEFAULT_PROFILES, config_dir=get_config_dir() / 'config')
         self._prefs_timer = QTimer(self)
         self._prefs_timer.setSingleShot(True)
         self._prefs_timer.timeout.connect(self._persist_ui_state)
@@ -821,7 +835,7 @@ class ControlFreqTab(QWidget, OutlookRules):
         self._shortwave_listening_action_ready.connect(self._on_shortwave_listening_action_ready)
         self._focus_autocomplete_timer = QTimer(self)
         self._focus_autocomplete_timer.setSingleShot(True)
-        self._focus_autocomplete_timer.setInterval(125)
+        self._focus_autocomplete_timer.setInterval(150)
         self._focus_autocomplete_timer.timeout.connect(self._request_focus_suggestions)
         self.destroyed.connect(lambda *_args: self._shutdown_background_executors())
         from freqinout.gui.ops_outlook_publication import OpsOutlookPublication
@@ -830,6 +844,16 @@ class ControlFreqTab(QWidget, OutlookRules):
         self._build_ui()
         refresh_hold_duration_combo(self.hold_duration_combo, self.settings, self._runtime_hold_duration_profile())
         self._restore_ui_state()
+        self._ops_search_session = OpsSearchSession(self._brief_db_path)
+        self._ops_search_session.set_active(False)
+        self._ops_applied_scope = self._capture_ops_scope()
+        self._ops_publication = None
+        self._ops_search_revision = 0
+        self._ops_results_origin = "overview"
+        self._ops_search_poll = QTimer(self)
+        self._ops_search_poll.setInterval(75)
+        self._ops_search_poll.timeout.connect(self._poll_ops_search)
+        self._sync_ops_search_toolbar()
         self._apply_theme()
         if self._defer_initial_refresh:
             # A clock-only first frame makes the dashboard immediately
@@ -852,7 +876,7 @@ class ControlFreqTab(QWidget, OutlookRules):
         self.controlfreq_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         outer.addWidget(self.controlfreq_scroll, 1)
 
-        self.controlfreq_content = QWidget(self.controlfreq_scroll)
+        self.controlfreq_content = _OpsViewportContent(self.controlfreq_scroll)
         root = QVBoxLayout(self.controlfreq_content)
         self.controlfreq_root_layout = root
         root.setContentsMargins(8, 8, 8, 8)
@@ -914,7 +938,6 @@ class ControlFreqTab(QWidget, OutlookRules):
         self.search_edit.setAccessibleDescription(
             "Type an operational entity. Suggestions do not refresh the dashboard until selected."
         )
-        self.search_edit.textChanged.connect(self._clear_intelligence_search)
         self.search_edit.textChanged.connect(self._on_focus_search_text_changed)
         self.search_edit.returnPressed.connect(self._apply_best_focus_suggestion)
         self.search_edit.setMinimumWidth(220)
@@ -949,14 +972,15 @@ class ControlFreqTab(QWidget, OutlookRules):
         self.intelligence_search_btn.setMenu(search_menu)
 
         self.group_combo = QComboBox()
+        self.group_combo.addItem("All groups", "")
         self.group_combo.setMinimumWidth(130)
         self.group_combo.currentIndexChanged.connect(self._on_filters_changed)
 
         self.traffic_source_combo = QComboBox()
         self.traffic_source_combo.setToolTip("Limit Ops Center traffic to one message source.")
-        self.traffic_source_combo.addItem("Traffic Source: All", "")
+        self.traffic_source_combo.addItem("All sources", "")
         self.traffic_source_combo.addItem("FLMsg/FLAmp", "nbems")
-        self.traffic_source_combo.addItem("JS8Call", "js8call")
+        self.traffic_source_combo.addItem("JS8", "js8call")
         self.traffic_source_combo.addItem("CommsPlan Spotter", "spotter")
         self.traffic_source_combo.addItem("CommStat", "commstat")
         self.traffic_source_combo.addItem("Mesh", "meshcore")
@@ -970,12 +994,12 @@ class ControlFreqTab(QWidget, OutlookRules):
             "Bound traffic counts and action queues by when CommsPlan received each message."
         )
         for label, seconds in (
-            ("Traffic: 1h", 60 * 60),
-            ("Traffic: 6h", 6 * 60 * 60),
-            ("Traffic: 24h", 24 * 60 * 60),
-            ("Traffic: 7d", 7 * 24 * 60 * 60),
-            ("Traffic: 30d", 30 * 24 * 60 * 60),
-            ("Traffic: All", 0),
+            ("1 hour", 60 * 60),
+            ("6 hours", 6 * 60 * 60),
+            ("24 hours", 24 * 60 * 60),
+            ("7 days", 7 * 24 * 60 * 60),
+            ("30 days", 30 * 24 * 60 * 60),
+            ("All retained", 0),
         ):
             self.traffic_age_combo.addItem(label, seconds)
         self.traffic_age_combo.setCurrentIndex(2)
@@ -1012,15 +1036,18 @@ class ControlFreqTab(QWidget, OutlookRules):
         focus_text_layout.setSpacing(2)
         self.focus_title_label = QLabel("Focused")
         self.focus_title_label.setObjectName("controlfreqFocusTitle")
+        self.focus_title_label.setTextFormat(Qt.PlainText)
         self.focus_title_label.setStyleSheet("font-weight: 700;")
         self.focus_title_label.setWordWrap(True)
         focus_text_layout.addWidget(self.focus_title_label)
         self.focus_current_label = QLabel("")
         self.focus_current_label.setObjectName("controlfreqFocusCurrent")
+        self.focus_current_label.setTextFormat(Qt.PlainText)
         self.focus_current_label.setWordWrap(True)
         focus_text_layout.addWidget(self.focus_current_label)
         self.focus_history_label = QLabel("")
         self.focus_history_label.setObjectName("controlfreqFocusHistory")
+        self.focus_history_label.setTextFormat(Qt.PlainText)
         self.focus_history_label.setWordWrap(True)
         focus_text_layout.addWidget(self.focus_history_label)
         focus_layout.addLayout(focus_text_layout, 1)
@@ -1808,7 +1835,7 @@ class ControlFreqTab(QWidget, OutlookRules):
 
         # Keyboard shortcuts
         self.shortcut_refresh = QShortcut(QKeySequence("Ctrl+R"), self)
-        self.shortcut_refresh.activated.connect(self._refresh_all)
+        self.shortcut_refresh.activated.connect(self._refresh_active_dashboard)
         self.shortcut_set_frequency = QShortcut(QKeySequence("Ctrl+Return"), self)
         self.shortcut_set_frequency.activated.connect(self._on_freq_set_clicked)
         self.shortcut_resume_schedule = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
@@ -1823,6 +1850,7 @@ class ControlFreqTab(QWidget, OutlookRules):
         root.setSpacing(max(4, self.fontMetrics().lineSpacing() // 4))
         self.dashboard = OpsDashboard(self, action_role=self._schedule_action_button_role,
                                       action_tooltip=self._schedule_action_tooltip)
+        self.dashboard.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self._dashboard_traffic_volumes = None
         self._dashboard_traffic_expanded = self.traffic_group_title.isChecked()
         for widget in (self.sop_attention_widget, self.search_brief_widget,
@@ -1842,22 +1870,47 @@ class ControlFreqTab(QWidget, OutlookRules):
         self.dashboard_filters = QWidget()
         self.dashboard_filters.setLayout(self.filter_row)
         self.dashboard_filters.hide()
-        toolbar = QGridLayout()
-        self.dashboard_toolbar = toolbar
-        for widget in (self.search_edit, self.app_search_btn, self.command_palette_btn,
-                       self.intelligence_search_btn, self.refresh_btn):
+        # Reuse the existing scope controls; the toolbar owns presentation only.
+        old_controls = (self.search_edit, self.app_search_btn, self.intelligence_search_btn,
+                        self.refresh_btn, self.clear_filters_btn)
+        for widget in (*old_controls, self.command_palette_btn, self.group_combo,
+                       self.traffic_source_combo, self.traffic_age_combo, self.time_toggle_btn):
             self.filter_row.removeWidget(widget)
-        self.search_edit.setMinimumWidth(160)
-        self.dashboard_filters_btn = QPushButton("Filters")
-        self.dashboard_filters_btn.setCheckable(True)
-        self.dashboard_filters_btn.setToolTip("Show group, source, age and time filters. Applied scope remains visible.")
-        self.dashboard_filters_btn.toggled.connect(self.dashboard_filters.setVisible)
-        self._arrange_dashboard_toolbar()
-        # Rebuild only the disclosed secondary controls into one compact row.
-        self._arrange_filter_controls(compact=False)
+        self.ops_search_toolbar = OpsSearchToolbar(self, filter_widgets=(
+            self.group_combo, self.traffic_source_combo, self.traffic_age_combo))
+        self.search_edit = self.ops_search_toolbar.edit
+        self.search_edit.setCompleter(self._focus_completer)
+        self.search_edit.textChanged.connect(self._on_focus_search_text_changed)
+        self.ops_search_toolbar.searchRequested.connect(self._submit_ops_search)
+        self.ops_search_toolbar.refreshRequested.connect(self._refresh_ops_search)
+        self.ops_search_toolbar.clearRequested.connect(self._clear_ops_search)
+        self.ops_search_toolbar.clearFiltersRequested.connect(self._reset_ops_filter_draft)
+        self.refresh_btn = self.ops_search_toolbar.refresh_button
+        self.clear_filters_btn = self.ops_search_toolbar.clear_filters_button
+        self.app_search_btn = self.ops_search_toolbar.search_button
+        self.dashboard_filters_btn = self.ops_search_toolbar.filters_button
+        self.dashboard_toolbar = self.ops_search_toolbar.layout()
+        for widget in old_controls:
+            widget.hide()
+            widget.deleteLater()
+        self.command_palette_btn.setText("Find a screen or action…")
+        self.command_palette_btn.setToolTip("App navigation and commands (Ctrl+K); separate from Ops traffic search.")
+        header.addWidget(self.command_palette_btn)
+        header.addWidget(self.time_toggle_btn)
         header.addWidget(self.dashboard.attention_button)
-        root.insertLayout(2, toolbar)
-        root.insertWidget(3, self.dashboard_filters)
+        root.insertWidget(2, self.ops_search_toolbar)
+        self.dashboard_filters.hide()  # Empty compatibility owner; no hidden filter fields.
+        root.removeWidget(self.applied_filters_label)
+        self.applied_filters_label.hide()
+        root.removeWidget(self.focus_banner)
+        self.dashboard.page_layouts["search"].addWidget(self.focus_banner)
+        self.focus_clear_btn.hide()  # One Clear search action, beside the applied context.
+        self.focus_inbox_btn.hide()  # Evidence keeps the exact-source Inbox handoff.
+        # The toolbar already owns applied query, scope, freshness and errors.
+        # Keep sources/coverage and evidence below, without repeating that block.
+        self.search_brief_widget.status.hide()
+        self.search_brief_widget.closed.disconnect()
+        self.search_brief_widget.closed.connect(self._close_ops_results)
         self.inbox_box.layout().removeWidget(self.traffic_action_summary)
         root.insertWidget(4, self.traffic_action_summary)
         self.dashboard.add_panel("overview", self.inbox_box)
@@ -1890,8 +1943,49 @@ class ControlFreqTab(QWidget, OutlookRules):
         root.addWidget(self.dashboard, 1)
         self._dashboard_page_changed("overview")
 
+    def _refresh_active_dashboard(self):
+        stack = getattr(self, '_today_page_stack', None)
+        host = getattr(self.window(), '_today_agenda_host', None)
+        if stack is not None and stack.currentIndex() == 1 and host is not None:
+            host.controller.invalidate()
+            return
+        if hasattr(self, "_ops_search_session"):
+            self._refresh_ops_search()
+        else:
+            self._refresh_all()
+
+    def attach_today_view(self, view):
+        """Today owns its scroll/footer; retain the entire dashboard unchanged."""
+        if not hasattr(self, '_today_page_stack'):
+            from freqinout.gui.current_page_stack import CurrentPageStack
+            outer = self.layout()
+            outer.removeWidget(self.controlfreq_scroll)
+            self._today_page_stack = CurrentPageStack(self)
+            self.controlfreq_scroll.setProperty('fioOwnsContentScroll', True)
+            self._today_page_stack.addWidget(self.controlfreq_scroll)
+            outer.addWidget(self._today_page_stack, 1)
+        view.setProperty('fioOwnsContentScroll', True)
+        self._today_page_stack.addWidget(view)
+        self._today_page_stack.setCurrentWidget(view)
+
     def _dashboard_page_changed(self, key: str) -> None:
         """Presentation only: the same traffic table moves, never duplicates."""
+        # Today is a read-only preparation surface. Hidden overview command
+        # shortcuts must not remain active while its agenda has keyboard focus.
+        for name in ('shortcut_set_frequency', 'shortcut_resume_schedule'):
+            shortcut = getattr(self, name, None)
+            if shortcut is not None:
+                shortcut.setEnabled(key != 'today')
+        if key == 'today':
+            if hasattr(self, '_today_page_stack'):
+                self._today_page_stack.setCurrentIndex(1)
+            else:
+                opener = getattr(self.window(), '_open_today_agenda', None)
+                if callable(opener):
+                    opener()
+            return
+        if hasattr(self, '_today_page_stack'):
+            self._today_page_stack.setCurrentIndex(0)
         if key in {"overview", "traffic"}:
             self.dashboard.page_layouts[key].insertWidget(0, self.inbox_box)
             self.inbox_box.show()
@@ -1914,6 +2008,8 @@ class ControlFreqTab(QWidget, OutlookRules):
         return hasattr(self, "dashboard") or bool(self._view_cards.get(key, True))
 
     def _arrange_dashboard_toolbar(self) -> None:
+        if hasattr(self, "ops_search_toolbar"):
+            return  # The shared wrapping toolbar owns its geometry.
         controls = (self.search_edit, self.app_search_btn, self.command_palette_btn,
                     self.dashboard_filters_btn, self.intelligence_search_btn, self.refresh_btn)
         layout = self.dashboard_toolbar
@@ -2030,6 +2126,8 @@ class ControlFreqTab(QWidget, OutlookRules):
         self._sync_top_panel_heights()
 
     def _arrange_filter_controls(self, compact: bool) -> None:
+        if hasattr(self, "ops_search_toolbar"):
+            return
         layout = getattr(self, "filter_row", None)
         if layout is None:
             return
@@ -2221,8 +2319,8 @@ class ControlFreqTab(QWidget, OutlookRules):
                 # Focus is deliberately session-only. Persistent monitoring is
                 # represented by Pins, not a restored hidden dashboard lens.
                 "controlfreq_search": "",
-                "controlfreq_group_filter": (self.group_combo.currentData() or "").strip().upper(),
-                "controlfreq_traffic_age_seconds": int(self.traffic_age_combo.currentData() or 0),
+                "controlfreq_group_filter": self._committed_ops_group().strip().upper(),
+                "controlfreq_traffic_age_seconds": self._traffic_age_seconds(),
                 "controlfreq_activity_window_min": int(self.activity_window_combo.currentData() or 120),
                 "controlfreq_intersection_window_min": int(self.intersection_window_combo.currentData() or 120),
                 "controlfreq_view_preset": str(self._view_preset or "Operations"),
@@ -2754,14 +2852,21 @@ class ControlFreqTab(QWidget, OutlookRules):
             theme = self._theme()
             if hasattr(self, "dashboard"):
                 self.dashboard.apply_theme(theme)
+            if hasattr(self, "ops_search_toolbar"):
+                self.ops_search_toolbar.apply_theme(theme)
+                today_host = getattr(self.window(), '_today_agenda_host', None)
+                if today_host is not None:
+                    today_host.apply_theme()
                 self.dashboard_filters_btn.setStyleSheet(button_style("muted", theme))
                 self.dashboard_traffic_all_btn.setStyleSheet(button_style("muted", theme))
                 self.dashboard_manage_sop_btn.setStyleSheet(button_style("secondary", theme))
             self.help_btn.setStyleSheet(button_style("secondary", theme))
-            self.intelligence_search_btn.setStyleSheet(button_style("secondary", theme))
+            if not hasattr(self, "ops_search_toolbar"):
+                self.intelligence_search_btn.setStyleSheet(button_style("secondary", theme))
             self.sop_attention_widget.apply_theme(theme)
             self.search_brief_widget.apply_theme(theme)
-            self.app_search_btn.setStyleSheet(button_style("secondary", theme))
+            if not hasattr(self, "ops_search_toolbar"):
+                self.app_search_btn.setStyleSheet(button_style("secondary", theme))
             self.command_palette_btn.setStyleSheet(button_style("muted", theme))
             focus_bg, focus_fg, focus_border = self._semantic_panel_colors("secondary")
             self.focus_banner.setStyleSheet(
@@ -2777,7 +2882,8 @@ class ControlFreqTab(QWidget, OutlookRules):
                 self.focus_clear_btn,
             ):
                 button.setStyleSheet(button_style("secondary", theme))
-            self.refresh_btn.setStyleSheet(button_style("muted", theme))
+            if not hasattr(self, "ops_search_toolbar"):
+                self.refresh_btn.setStyleSheet(button_style("muted", theme))
             self.clear_filters_btn.setStyleSheet(button_style("muted", theme))
             self.freq_action_btn.setStyleSheet(button_style("muted", theme))
             if hasattr(self, "operational_compose_btn"):
@@ -2979,7 +3085,17 @@ class ControlFreqTab(QWidget, OutlookRules):
             self._outlook.request()
         else:
             self._outlook.deactivate()
-        if not self._active:
+        if hasattr(self, "_ops_search_session"):
+            self._ops_search_session.set_active(self._active)
+            if not self._active:
+                self._ops_search_poll.stop()
+                self._focus_autocomplete_timer.stop()
+                self._focus_completer.popup().hide()
+                self._focus_completion_model.clear()
+                self._focus_suggestions = ()
+            elif self._ops_search_session.applied is not None:
+                self._refresh_ops_search()
+        elif not self._active:
             self._clear_intelligence_search()
         if self._active:
             self._ensure_operator_roster_read()
@@ -3491,6 +3607,9 @@ class ControlFreqTab(QWidget, OutlookRules):
     def set_sop_attention_snapshot(self, snapshot) -> None:
         """Shell-published immutable data only; no queries or aggregation."""
         if snapshot != getattr(self, "_last_sop_attention_snapshot", None):
+            if hasattr(self, "_ops_search_revision"):
+                # A warm result must not reuse an older procedure snapshot.
+                self._ops_search_revision += 1
             self._last_sop_attention_snapshot = snapshot
             self.sop_attention_widget.set_snapshot(snapshot)
             if hasattr(self, "dashboard"):
@@ -3505,7 +3624,190 @@ class ControlFreqTab(QWidget, OutlookRules):
         self._brief_poll.start()
         self._poll_intelligence_publications()
 
+    def _capture_ops_scope(self) -> OpsSearchScope:
+        return OpsSearchScope(str(self.group_combo.currentData() or ""),
+            str(self.traffic_source_combo.currentData() or ""),
+            int(self.traffic_age_combo.currentData() or 0),
+            " · ".join((self.traffic_age_combo.currentText().replace("Traffic:", "Received:"),
+                         self.group_combo.currentText(), self.traffic_source_combo.currentText())))
+
+    def _committed_ops_query(self) -> str:
+        session = getattr(self, "_ops_search_session", None)
+        return (session.applied.text if session.applied is not None else "") if session is not None else (self.search_edit.text() or "")
+
+    def _committed_ops_group(self) -> str:
+        scope = getattr(self, "_ops_applied_scope", None)
+        return scope.group if scope is not None else str(self.group_combo.currentData() or "")
+
+    def _committed_ops_source(self) -> str:
+        scope = getattr(self, "_ops_applied_scope", None)
+        return scope.source if scope is not None else str(self.traffic_source_combo.currentData() or "")
+
+    def _sync_ops_search_toolbar(self, status: str = "") -> None:
+        session = self._ops_search_session
+        if not status:
+            status = getattr(self, "_ops_search_error", "")
+        dirty = session.dirty or self._capture_ops_scope() != self._ops_applied_scope
+        publication = getattr(self, "_ops_publication", None)
+        context = self._ops_applied_scope.label
+        if session.applied is not None and session.applied.text:
+            context += " · Search: " + session.applied.text
+        if publication is not None:
+            context += " · Checked " + dt.datetime.fromtimestamp(publication.checked_at, dt.timezone.utc).strftime("%H:%M:%S UTC")
+        self.ops_search_toolbar.set_context(context, session.applied is not None)
+        self.ops_search_toolbar.set_state(status, loading=session.searching, dirty=dirty)
+        self._update_clear_filters_style()
+
+    def _submit_ops_search(self, text=None, *, selected=None, force=False, navigate=True) -> None:
+        if not self._active or getattr(self, "_closing", False):
+            return
+        session = self._ops_search_session
+        session.set_active(True)
+        if force:
+            if session.applied is None:
+                self._refresh_all()
+                self._sync_ops_search_toolbar()
+                return
+            previous = session.applied
+            request = OpsSearchRequest(previous.text, self._ops_applied_scope, previous.selected)
+        else:
+            query = self.search_edit.text() if text is None else str(text)
+            if len(query.split()) > 12:
+                self._sync_ops_search_toolbar("Use at most 12 search words, or narrow the filters.")
+                return
+            if text is not None:
+                with QSignalBlocker(self.search_edit):
+                    self.search_edit.setText(query)
+            session.edit(self.search_edit.text())
+            request = OpsSearchRequest(query, self._capture_ops_scope(), selected)
+        sop = getattr(self, "_last_sop_attention_snapshot", None)
+        if not session.submit(request, self._configured_focus_entities(), sop,
+                              revision=self._ops_search_revision, force=force):
+            return
+        self._ops_search_error = ""
+        self._ops_applied_scope = request.scope
+        self._awareness_topic_filter = ""
+        self._source_family_filter = request.scope.source
+        self._focus_autocomplete_timer.stop()
+        self._focus_completion_model.clear()
+        self._focus_suggestions = ()
+        self._focus_completer.popup().hide()
+        self._set_ops_result_actions(False)
+        for button in self.traffic_action_summary.buttons.values():
+            button.setEnabled(False)
+        self.traffic_group_table.setEnabled(False)
+        if self._ops_publication is None:
+            self.search_brief_widget.set_loading("Ops", request.text or "selected filters")
+        self.search_brief_widget.show()
+        self.dashboard.search_hint.hide()
+        if navigate:
+            if self.dashboard.current_page != "search":
+                self._ops_results_origin = self.dashboard.current_page
+            self.dashboard.select_page("search")
+        self._sync_ops_search_toolbar("Searching… Previous results remain until this search is ready." if self._ops_publication else "Searching…")
+        self._ops_search_poll.start()
+        # Only the committed query/scope feed the existing dashboard producers.
+        self._operational_snapshot_cache_key = ()
+        self._activity_cache_key = ()
+        self._ops_projection_refresh = True
+        self._run_filter_refresh()
+        self._poll_ops_search()
+
+    def _refresh_ops_search(self) -> None:
+        self._submit_ops_search(force=True, navigate=False)
+
+    def _set_ops_result_actions(self, enabled: bool) -> None:
+        for button in (self.focus_inbox_btn, self.focus_map_btn, self.focus_pin_btn,
+                       self.focus_history_btn, self.focus_more_btn):
+            button.setEnabled(enabled)
+        for button in (self.search_brief_widget.inbox_button, self.search_brief_widget.map_button,
+                       self.search_brief_widget.compose_button):
+            button.setEnabled(enabled and self.search_brief_widget._selected is not None)
+        self.search_brief_widget.evidence_list.setEnabled(enabled)
+        self.search_brief_widget.previous_button.setEnabled(enabled and self.search_brief_widget._page > 0)
+        self.search_brief_widget.next_button.setEnabled(enabled and
+            (self.search_brief_widget._page + 1) * self.search_brief_widget.PAGE_SIZE < len(self.search_brief_widget._items))
+
+    def _poll_ops_search(self) -> None:
+        session = self._ops_search_session
+        if not self._active or getattr(self, "_closing", False):
+            return
+        for event in session.poll():
+            if event.kind == "suggestions":
+                if event.generation == session.draft_generation and not event.error:
+                    self._focus_suggestion_request_id += 1
+                    self._on_focus_suggestions_ready(self._focus_suggestion_request_id, event.value, "")
+                continue
+            if event.generation != session.generation:
+                continue
+            if event.error:
+                self._ops_search_error = event.error
+                if self._ops_publication is None:
+                    self.search_brief_widget.set_error(event.error)
+                self._sync_ops_search_toolbar(event.error + " Previous results, if shown, are unchanged.")
+                continue
+            publication = event.value
+            self._ops_search_error = ""
+            self._ops_publication = publication
+            self._active_ops_focus = publication.focus
+            self.search_brief_widget.set_result(publication.brief)
+            self.search_brief_widget.title.setText("Related traffic and evidence")
+            self.search_brief_widget.show()
+            self.focus_banner.setVisible(publication.context is not None)
+            if publication.context is not None:
+                self._focus_snapshot_request_id += 1
+                self._on_focus_snapshot_ready(self._focus_snapshot_request_id, publication.context, "")
+                icon = QIcon(str(self._focus_icon_path(publication.focus.kind)))
+                self.focus_icon_label.setPixmap(icon.pixmap(24, 24))
+                self._retarget_propagation_for_focus(publication.focus)
+            else:
+                self._operational_awareness_context = {"search_query": publication.request.text}
+                self._operational_activity_context = dict(self._operational_awareness_context)
+            self._set_ops_result_actions(True)
+            self.focus_pin_btn.setEnabled(publication.focus is not None and publication.focus.kind in {"callsign", "group", "topic"})
+            self._sync_ops_search_toolbar(publication.context_error)
+        if not session.pending:
+            self._ops_search_poll.stop()
+
+    def _close_ops_results(self) -> None:
+        # Close the detail page, retaining the shared applied query and publication.
+        self.dashboard.select_page(self._ops_results_origin if self._ops_results_origin != "search" else "overview")
+        if self._ops_publication is not None:
+            self.search_brief_widget.show()
+
+    def _clear_ops_search(self) -> None:
+        self._ops_search_session.clear()
+        self._ops_publication = None
+        self._ops_search_error = ""
+        self._active_ops_focus = None
+        self._ops_search_poll.stop()
+        self._focus_autocomplete_timer.stop()
+        self._focus_completion_model.clear()
+        self._focus_suggestions = ()
+        with QSignalBlocker(self.search_edit):
+            self.search_edit.clear()
+        self.focus_banner.hide()
+        self.search_brief_widget.hide()
+        self.dashboard.search_hint.show()
+        self._awareness_topic_filter = ""
+        self._operational_awareness_context = {}
+        self._operational_activity_context = {}
+        self._sync_ops_search_toolbar()
+        self._ops_projection_refresh = True
+        self._run_filter_refresh()
+
+    def _reset_ops_filter_draft(self) -> None:
+        for combo, value in ((self.group_combo, ""), (self.traffic_source_combo, ""),
+                             (self.traffic_age_combo, 86400)):
+            with QSignalBlocker(combo):
+                index = combo.findData(value)
+                combo.setCurrentIndex(index if index >= 0 else 0)
+        self._sync_ops_search_toolbar()
+
     def _start_intelligence_search(self, kind: str) -> None:
+        if hasattr(self, "_ops_search_session"):
+            self._submit_ops_search()
+            return
         if not self._active:
             return
         query = self.search_edit.text().strip()[:120]
@@ -3572,6 +3874,9 @@ class ControlFreqTab(QWidget, OutlookRules):
             self._brief_poll.stop()
 
     def _on_filters_changed(self, *_args) -> None:
+        if hasattr(self, "_ops_search_session"):
+            self._sync_ops_search_toolbar()
+            return  # Selections are a draft until Search; no query or persistence.
         self._clear_intelligence_search()
         self._update_clear_filters_style()
         self._update_applied_filters_label()
@@ -3601,6 +3906,13 @@ class ControlFreqTab(QWidget, OutlookRules):
             log.debug("ControlFreq: filter refresh failed: %s", e)
 
     def _clear_filters(self) -> None:
+        if hasattr(self, "_ops_search_session"):
+            self._reset_ops_filter_draft()
+            self._clear_ops_search()
+            self._ops_applied_scope = self._capture_ops_scope()
+            self._source_family_filter = ""
+            self._run_filter_refresh()
+            return
         self._clear_intelligence_search()
         self._clear_ops_focus(clear_search=True, refresh=False)
         self.search_edit.clear()
@@ -3665,7 +3977,7 @@ class ControlFreqTab(QWidget, OutlookRules):
         self._show_command_palette()
 
     def _show_command_palette(self) -> None:
-        query = (self.search_edit.text() or "").strip()
+        query = "" if hasattr(self, "ops_search_toolbar") else (self.search_edit.text() or "").strip()
         if not query:
             query, ok = QInputDialog.getText(
                 self,
@@ -3694,6 +4006,11 @@ class ControlFreqTab(QWidget, OutlookRules):
         return self._focus_executor
 
     def _shutdown_background_executors(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if hasattr(self, "_ops_search_session"):
+            self._ops_search_session.close()
+            self._ops_search_poll.stop()
         if hasattr(self, "_outlook"):
             self._outlook.close()
         self._closing = True
@@ -3829,6 +4146,10 @@ class ControlFreqTab(QWidget, OutlookRules):
         future.add_done_callback(_done)
 
     def _on_focus_backfill_ready(self, complete: bool, indexed: int) -> None:
+        if hasattr(self, "_ops_search_session") and indexed:
+            self._ops_search_revision += 1
+            self._ops_search_session.invalidate()
+            self._sync_ops_search_toolbar("New indexed information is available. Refresh to check it.")
         self._focus_backfill_pending = False
         self._focus_backfill_complete = bool(complete)
         if indexed and (self.search_edit.text() or "").strip():
@@ -3867,6 +4188,16 @@ class ControlFreqTab(QWidget, OutlookRules):
         return tuple(entities)
 
     def _on_focus_search_text_changed(self, text: str) -> None:
+        if hasattr(self, "_ops_search_session"):
+            self._ops_search_session.edit(text)
+            self._focus_completion_model.clear()
+            self._focus_suggestions = ()
+            self._sync_ops_search_toolbar()
+            if text.strip() and self._active:
+                self._focus_autocomplete_timer.start(150)
+            else:
+                self._focus_autocomplete_timer.stop()
+            return
         self._update_clear_filters_style()
         query = str(text or "").strip()
         if not query:
@@ -3876,6 +4207,11 @@ class ControlFreqTab(QWidget, OutlookRules):
         self._focus_autocomplete_timer.start(125)
 
     def _request_focus_suggestions(self) -> None:
+        if hasattr(self, "_ops_search_session"):
+            if self._active:
+                self._ops_search_session.suggest(self._configured_focus_entities())
+                self._ops_search_poll.start()
+            return
         query = (self.search_edit.text() or "").strip()
         if not query:
             return
@@ -4001,6 +4337,9 @@ class ControlFreqTab(QWidget, OutlookRules):
             self._request_focus_suggestions()
 
     def _apply_ops_focus(self, focus: OpsFocus) -> None:
+        if hasattr(self, "_ops_search_session"):
+            self._submit_ops_search(focus.display_label, selected=focus)
+            return
         self._active_ops_focus = focus
         self._focus_apply_when_ready = False
         previous = self.search_edit.blockSignals(True)
@@ -4023,6 +4362,9 @@ class ControlFreqTab(QWidget, OutlookRules):
         self._on_filters_changed()
 
     def _clear_ops_focus(self, *, clear_search: bool = True, refresh: bool = True) -> None:
+        if hasattr(self, "_ops_search_session"):
+            self._clear_ops_search()
+            return
         self._active_ops_focus = None
         self._focus_snapshot_request_id += 1
         self.focus_banner.setVisible(False)
@@ -4039,6 +4381,8 @@ class ControlFreqTab(QWidget, OutlookRules):
             self._run_filter_refresh()
 
     def _request_focus_snapshot(self) -> None:
+        if hasattr(self, "_ops_search_session"):
+            return  # Context and evidence are one worker publication now.
         focus = self._active_ops_focus
         if focus is None:
             return
@@ -4122,13 +4466,13 @@ class ControlFreqTab(QWidget, OutlookRules):
             self._bounded_cache_put(self._focus_snapshot_cache, cache_key, snapshot, limit=32)
         apply_started = time.perf_counter()
         aliases = tuple(alias for alias in snapshot.aliases if alias != snapshot.focus.display_label)
-        title = f"Focused on {snapshot.focus.display_label} · {snapshot.focus.kind.title()}"
+        title = ("Context · " if hasattr(self, "_ops_search_session") else "Focused on ") + f"{snapshot.focus.display_label} · {snapshot.focus.kind.title()}"
         if aliases:
             title += f" · formerly {', '.join(aliases)}"
         self.focus_title_label.setText(title)
         counts = []
         if snapshot.current_unread:
-            counts.append(f"{snapshot.current_unread} new")
+            counts.append(f"{snapshot.current_unread} unread")
         if snapshot.current_actionable:
             counts.append(f"{snapshot.current_actionable} actionable")
         self.focus_current_label.setText(
@@ -4187,7 +4531,7 @@ class ControlFreqTab(QWidget, OutlookRules):
             context["source_family"] = active.canonical_id
         elif active.kind == "geography":
             prefix, _, value = active.canonical_id.partition(":")
-            context["grid_filter" if prefix == "grid" else "state_filter"] = value or active.display_label
+            context[{"grid": "grid_filter", "region": "fema_region_filter"}.get(prefix, "state_filter")] = value or active.display_label
         return context
 
     def _set_focus_action_context(self, focus: OpsFocus) -> None:
@@ -4242,7 +4586,8 @@ class ControlFreqTab(QWidget, OutlookRules):
         finally:
             self._prop_target_syncing = False
         try:
-            self.settings.set_many({"prop_target_type": target_type, "prop_target_value": target_value})
+            if not hasattr(self, "_ops_search_session"):
+                self.settings.set_many({"prop_target_type": target_type, "prop_target_value": target_value})
         except Exception:
             pass
         QTimer.singleShot(0, self._refresh_propagation_snapshot)
@@ -4250,18 +4595,28 @@ class ControlFreqTab(QWidget, OutlookRules):
     def _update_clear_filters_style(self) -> None:
         try:
             theme = self._theme()
-            role = "eligible_warning" if self._filters_active() else "muted"
+            if hasattr(self, "_ops_search_session"):
+                draft = self._capture_ops_scope()
+                active = bool(draft.group or draft.source or draft.age_seconds != 86400)
+            else:
+                active = self._filters_active()
+            role = "eligible_warning" if active else "muted"
             self.clear_filters_btn.setStyleSheet(button_style(role, theme))
         except Exception:
             pass
 
     def _traffic_age_seconds(self) -> int:
+        if hasattr(self, "_ops_applied_scope"):
+            return self._ops_applied_scope.age_seconds
         try:
             return max(0, int(self.traffic_age_combo.currentData() or 0))
         except Exception:
             return 24 * 60 * 60
 
     def _update_applied_filters_label(self) -> None:
+        if hasattr(self, "_ops_search_session"):
+            self._sync_ops_search_toolbar()
+            return
         label = getattr(self, "applied_filters_label", None)
         if label is None:
             return
@@ -4281,6 +4636,9 @@ class ControlFreqTab(QWidget, OutlookRules):
             pass
 
     def _on_traffic_source_filter_changed(self, *_args) -> None:
+        if hasattr(self, "_ops_search_session"):
+            self._sync_ops_search_toolbar()
+            return
         self._source_family_filter = str(self.traffic_source_combo.currentData() or "").strip().lower()
         if hasattr(self, "source_lanes_table"):
             try:
@@ -5466,8 +5824,8 @@ class ControlFreqTab(QWidget, OutlookRules):
         if not getattr(self, "_startup_shell_ready", True) or getattr(self, "_closing", False):
             return
         window_minutes = int(self.activity_window_combo.currentData() or 120)
-        search = (self.search_edit.text() or "").strip().upper()
-        group_filter = self.group_combo.currentData() or ""
+        search = self._committed_ops_query().strip().upper()
+        group_filter = self._committed_ops_group() or ""
         self._refresh_operational_activity(window_minutes, search, str(group_filter).strip().upper())
         self._ensure_operator_roster_read()
         roster = getattr(self, "_operator_roster_snapshot", None)
@@ -5858,6 +6216,9 @@ class ControlFreqTab(QWidget, OutlookRules):
                 text = f"Focused source: {source_name} | use Inbox, Reply, or Map from matching traffic."
                 self.awareness_recommend_label.setText(text)
                 self.awareness_recommend_label.setToolTip(text)
+        if hasattr(self, "_ops_search_session"):
+            self._submit_ops_search("" if is_data_source else source_name)
+            return
         self._update_clear_filters_style()
         self._run_filter_refresh()
 
@@ -6750,6 +7111,17 @@ class ControlFreqTab(QWidget, OutlookRules):
                 widget.deleteLater()
 
     def _set_awareness_focus_context(self, context: Dict[str, str]) -> None:
+        if hasattr(self, "_ops_search_session"):
+            values = dict(context or {})
+            query = values.get("topic_filter") or values.get("callsign") or values.get("search_query") or ""
+            source = values.get("source_family")
+            if source:
+                self._set_traffic_source_filter(source)
+            if str(values.get("awareness_topic_chip") or "") and query.casefold() == self._committed_ops_query().casefold():
+                self._clear_ops_search()
+            else:
+                self._submit_ops_search(query)
+            return
         raw_context = dict(context or {})
         topic_chip = str(raw_context.get("awareness_topic_chip") or "").strip()
         topic_filter = str(raw_context.get("topic_filter") or "").strip()
@@ -6794,6 +7166,9 @@ class ControlFreqTab(QWidget, OutlookRules):
             text = f"Focused: {search} | use Inbox, Reply, or Map from matching traffic."
             self.awareness_recommend_label.setText(text)
             self.awareness_recommend_label.setToolTip(text)
+        if hasattr(self, "_ops_search_session"):
+            self._submit_ops_search(search)
+            return
         self._update_clear_filters_style()
         self._run_filter_refresh()
 
@@ -7273,8 +7648,8 @@ class ControlFreqTab(QWidget, OutlookRules):
             self._fit_group_box_to_contents(self.intersection_box)
             self._set_schedule_splitter_content_sizes()
             return
-        group_filter = normalize_group_name(self.group_combo.currentData())
-        search = (self.search_edit.text() or "").strip().upper()
+        group_filter = normalize_group_name(self._committed_ops_group())
+        search = self._committed_ops_query().strip().upper()
         intersection_combo = getattr(self, "intersection_window_combo", self.activity_window_combo)
         horizon_minutes = int(intersection_combo.currentData() or 120)
         operator_meta = {
@@ -8868,6 +9243,7 @@ class ControlFreqTab(QWidget, OutlookRules):
             return False
         now_utc = publication.evaluated_at
         today_rows, week_rows = publication.today, publication.tomorrow
+        group_filtered = bool(self._committed_ops_group())
         broker = getattr(self, '_net_preparation', None)
         if broker is not None:
             today_rows = tuple(dict(row, action=broker.label_for(row)) if row.get('action_kind') == 'prepare_net' else row for row in today_rows)
@@ -8879,7 +9255,7 @@ class ControlFreqTab(QWidget, OutlookRules):
             # scroll, or discarding the operator's selection every five seconds.
             self._next_schedule_outlook_preview = self._next_schedule_outlook_entry(now_utc, today_rows + week_rows)
             if hasattr(self, "dashboard"):
-                self.dashboard.set_upcoming(today_rows + week_rows)
+                self.dashboard.set_upcoming(today_rows + week_rows, group_filtered=group_filtered)
             self._outlook_raw_published()
             return True
         self._outlook_render_identity = render_identity
@@ -8889,7 +9265,7 @@ class ControlFreqTab(QWidget, OutlookRules):
         outer_scroll = self.controlfreq_scroll.verticalScrollBar().value() if hasattr(self, "controlfreq_scroll") else None
         self._next_schedule_outlook_preview = self._next_schedule_outlook_entry(now_utc, today_rows + week_rows)
         if hasattr(self, "dashboard"):
-            self.dashboard.set_upcoming(today_rows + week_rows)
+            self.dashboard.set_upcoming(today_rows + week_rows, group_filtered=group_filtered)
         self._set_awareness_sop_summary(today_rows, week_rows)
         self._render_schedule_timeline(today_rows, week_rows, now_utc=now_utc)
         # Local Nets has an independent bounded projection and never enters the
@@ -9261,6 +9637,9 @@ class ControlFreqTab(QWidget, OutlookRules):
         if tab is None:
             return None
         try:
+            snapshot = getattr(tab, "review_editor_snapshot", None)
+            if callable(snapshot):
+                return snapshot()
             table = tab.table
             cells = []
             for row in range(table.rowCount()):
@@ -9523,6 +9902,7 @@ class ControlFreqTab(QWidget, OutlookRules):
     def _open_traffic_action_bucket(self, bucket: str) -> None:
         if not bucket:
             return
+        scope = getattr(self, "_traffic_summary_scope", (self._committed_ops_query(), self._committed_ops_group(), self._committed_ops_source(), self._traffic_age_seconds()))
         message_ids, count = self.traffic_action_summary.navigation_snapshot(bucket)
         host = self.window()
         if hasattr(host, "open_messages_section"):
@@ -9531,9 +9911,9 @@ class ControlFreqTab(QWidget, OutlookRules):
                 action_filter=bucket,
                 traffic_message_ids=message_ids,
                 traffic_count_at_click=count,
-                age_filter_seconds=self._traffic_age_seconds(),
-                group_filter=str(self.group_combo.currentData() or ""),
-                source_family=str(self.traffic_source_combo.currentData() or ""),
+                age_filter_seconds=scope[3],
+                group_filter=str(scope[1] or ""),
+                source_family=str(scope[2] or ""),
             )
 
     def _open_traffic_group_row(self, item: QTableWidgetItem) -> None:
@@ -9552,7 +9932,7 @@ class ControlFreqTab(QWidget, OutlookRules):
                 "inbox",
                 group_filter=group,
                 age_filter_seconds=self._traffic_age_seconds(),
-                source_family=str(self.traffic_source_combo.currentData() or ""),
+                source_family=str(self._committed_ops_source() or ""),
             )
 
     def _ensure_message_summary_executor(self) -> ThreadPoolExecutor:
@@ -9581,9 +9961,12 @@ class ControlFreqTab(QWidget, OutlookRules):
             if not self._message_summary_cache_rows:
                 self._set_table_rows(self.inbox_table, [["Checking messages...", "", ""]])
             return
-        search = (self.search_edit.text() or "").strip().upper()
+        projection_only = bool(getattr(self, "_ops_projection_refresh", False))
+        self._ops_projection_refresh = False
+        inventory_rows = getattr(self, "_ops_inventory_rows", ((), ()))
+        search = self._committed_ops_query().strip().upper()
         try:
-            group_filter = normalize_group_name(self.group_combo.currentData())
+            group_filter = normalize_group_name(self._committed_ops_group())
         except Exception:
             group_filter = ""
         try:
@@ -9600,7 +9983,7 @@ class ControlFreqTab(QWidget, OutlookRules):
         flamp_dir_txt = str(message_paths.get("flamp", "") or "").strip()
         db_path = self._db_path()
         traffic_age_seconds = self._traffic_age_seconds()
-        source_family = str(self.traffic_source_combo.currentData() or "").strip().lower()
+        source_family = str(self._committed_ops_source() or "").strip().lower()
         now_ts = time.time()
         hf_groups, local_groups = configured_group_names(self.settings)
         self._message_summary_request_id += 1
@@ -9616,43 +9999,53 @@ class ControlFreqTab(QWidget, OutlookRules):
                 group_filter=group_filter,
                 local_operator_call=local_operator_call,
             )
-            bbs_rows = self._collect_bbs_rows(search)
-            file_rows = self._collect_flmsg_flamp_rows(
-                search,
-                flmsg_dir_txt=flmsg_dir_txt,
-                flamp_dir_txt=flamp_dir_txt,
-            )
+            cached_inventory = inventory_rows
+            if projection_only:
+                def matching_inventory(rows):
+                    return [list(row) for row in rows if all(word in " ".join(row).upper() for word in search.split())]
+                bbs_rows, file_rows = (matching_inventory(rows) for rows in inventory_rows)
+            else:
+                cached_inventory = (tuple(tuple(row) for row in self._collect_bbs_rows("")),
+                    tuple(tuple(row) for row in self._collect_flmsg_flamp_rows(
+                        "", flmsg_dir_txt=flmsg_dir_txt, flamp_dir_txt=flamp_dir_txt)))
+                bbs_rows, file_rows = ([list(row) for row in rows if all(word in " ".join(row).upper() for word in search.split())]
+                                       for rows in cached_inventory)
+
             context = load_operator_traffic_context(
                 db_path,
                 callsign=local_operator_call,
                 configured_operating_groups=hf_groups,
                 configured_local_groups=local_groups,
             )
-            try:
-                attention_rows = (
-                    [
-                        dict(row)
-                        for row in list_projected_attention_messages(
-                            db_path,
-                            limit=200,
-                        )
-                    ]
-                    if db_path.exists()
-                    else []
-                )
-            except Exception as exc:
-                log.debug("ControlFreq: actionable traffic projection unavailable: %s", exc)
-                attention_rows = []
-            scoped_rows = filter_traffic_messages(
-                attention_rows,
-                age_seconds=traffic_age_seconds,
-                now_ts=now_ts,
-                source_family=source_family,
-                group_filter=group_filter,
+
+            def matches_attention_scope(row: Mapping[str, object]) -> bool:
+                return bool(filter_traffic_messages(
+                    (row,),
+                    age_seconds=traffic_age_seconds,
+                    now_ts=now_ts,
+                    source_family=source_family,
+                    group_filter=group_filter,
+                )) and traffic_action_item(row, context) is not None
+
+            attention_rows = (
+                [
+                    dict(row)
+                    for row in list_projected_attention_messages(
+                        db_path,
+                        limit=200,
+                        received_after_ts=now_ts - traffic_age_seconds if traffic_age_seconds else 0.0,
+                        row_predicate=matches_attention_scope,
+                        strict_errors=True,
+                    )
+                ]
+                if db_path.exists()
+                else []
             )
             return {
+                "scope_signature": (search, group_filter, source_family, traffic_age_seconds),
+                "inventory_rows": cached_inventory,
                 "source_rows": self._message_summary_rows(message_rows, bbs_rows, file_rows),
-                "traffic_summary": build_traffic_action_summary(scoped_rows, context),
+                "traffic_summary": build_traffic_action_summary(attention_rows, context),
                 "traffic_group_volumes": load_projected_traffic_group_volumes(
                     db_path,
                     age_seconds=traffic_age_seconds,
@@ -9664,54 +10057,74 @@ class ControlFreqTab(QWidget, OutlookRules):
             }
 
         future = self._ensure_message_summary_executor().submit(_work)
-        future.add_done_callback(lambda done, rid=request_id: self._handle_message_summary_future(rid, done))
+        scope_signature = (search, group_filter, source_family, traffic_age_seconds)
+        future.add_done_callback(lambda done, rid=request_id, scope=scope_signature: self._handle_message_summary_future(rid, done, scope))
 
-    def _handle_message_summary_future(self, request_id: int, future: Future) -> None:
+    def _handle_message_summary_future(self, request_id: int, future: Future, scope_signature=None) -> None:
         payload: Dict[str, object]
         error = ""
         try:
             result = future.result()
             payload = result if isinstance(result, dict) else {}
         except Exception as exc:
-            error = str(exc)
-            payload = {
-                "source_rows": [["Messages", "0", "Message summary unavailable"]],
-                "traffic_summary": TrafficActionSummary(),
-            }
+            error = str(exc) or type(exc).__name__
+            payload = {"scope_signature": scope_signature} if scope_signature is not None else {}
         try:
             self._message_summary_ready.emit(int(request_id), payload, error)
         except RuntimeError:
             pass
 
     def _on_message_summary_ready(self, request_id: int, rows: object, error: object) -> None:
-        self._message_summary_pending = False
+        if getattr(self, "_closing", False):
+            return
         if request_id != int(getattr(self, "_message_summary_request_id", 0) or 0):
             return
         if request_id < self._message_summary_applied_id:
             return
+        self._message_summary_pending = False
+        payload = rows if isinstance(rows, dict) else {}
+        current_scope = (self._committed_ops_query().strip().upper(), normalize_group_name(self._committed_ops_group()),
+                         self._committed_ops_source(), self._traffic_age_seconds())
+        if payload.get("scope_signature") is not None and payload["scope_signature"] != current_scope:
+            self._message_summary_followup = False
+            self._ops_projection_refresh = True
+            if self._active:
+                QTimer.singleShot(0, self._schedule_message_summary_refresh)
+            return
         if error:
             log.debug("ControlFreq: message summary worker failed: %s", error)
-        payload = rows if isinstance(rows, dict) else {}
-        rows_value = payload.get("source_rows", [])
-        rows_out = rows_value if isinstance(rows_value, list) else [["Messages", "0", "Message summary unavailable"]]
-        traffic_summary = payload.get("traffic_summary")
-        if not isinstance(traffic_summary, TrafficActionSummary):
-            traffic_summary = TrafficActionSummary()
-        self._message_summary_applied_id = int(request_id)
-        self._message_summary_cache_rows = rows_out
-        self.traffic_action_summary.set_summary(traffic_summary)
-        volume_rows = payload.get("traffic_group_volumes", ())
-        self._render_traffic_group_volumes(
-            tuple(row for row in volume_rows if isinstance(row, TrafficGroupVolume))
-            if isinstance(volume_rows, (tuple, list))
-            else ()
-        )
-        self._set_table_rows(self.inbox_table, rows_out)
-        self._style_message_summary_rows()
-        self._apply_elide_tooltips(self.inbox_table, 2)
+            message = "Traffic summary unavailable."
+            if self._message_summary_applied_id:
+                message += " Previous results retained."
+            self.traffic_action_summary.insight_label.setText(message)
+            for button in self.traffic_action_summary.buttons.values():
+                button.setEnabled(False)
+        else:
+            payload = rows if isinstance(rows, dict) else {}
+            rows_value = payload.get("source_rows", [])
+            rows_out = rows_value if isinstance(rows_value, list) else [["Messages", "0", "Message summary unavailable"]]
+            traffic_summary = payload.get("traffic_summary")
+            if not isinstance(traffic_summary, TrafficActionSummary):
+                traffic_summary = TrafficActionSummary()
+            self._message_summary_applied_id = int(request_id)
+            self._traffic_summary_scope = payload.get("scope_signature", current_scope)
+            self._ops_inventory_rows = payload.get("inventory_rows", ((), ()))
+            self.traffic_group_table.setEnabled(True)
+            self._message_summary_cache_rows = rows_out
+            self.traffic_action_summary.set_summary(traffic_summary)
+            volume_rows = payload.get("traffic_group_volumes", ())
+            self._render_traffic_group_volumes(
+                tuple(row for row in volume_rows if isinstance(row, TrafficGroupVolume))
+                if isinstance(volume_rows, (tuple, list))
+                else ()
+            )
+            self._set_table_rows(self.inbox_table, rows_out)
+            self._style_message_summary_rows()
+            self._apply_elide_tooltips(self.inbox_table, 2)
         if self._message_summary_followup:
             self._message_summary_followup = False
-            QTimer.singleShot(0, self._schedule_message_summary_refresh)
+            if getattr(self, "_active", True) and not getattr(self, "_closing", False):
+                QTimer.singleShot(0, self._schedule_message_summary_refresh)
 
     def _render_traffic_group_volumes(self, volumes: tuple[TrafficGroupVolume, ...]) -> None:
         table = getattr(self, "traffic_group_table", None)
@@ -9746,12 +10159,12 @@ class ControlFreqTab(QWidget, OutlookRules):
                 ) or "Unknown source"
                 latest = self._relative_traffic_age(volume.latest_ts)
                 trend_detail = (
-                    f"{volume.trend} · {volume.unread_count} new · "
+                    f"{volume.trend} · {volume.unread_count} unread · "
                     f"{source_summary} · latest {latest}"
                 )
                 tooltip = (
                     f"{volume.group}: {volume.current_count} in the current window; "
-                    f"{volume.previous_count} in the prior equal window; {volume.unread_count} new. "
+                    f"{volume.previous_count} in the prior equal window; {volume.unread_count} unread. "
                     f"Trend: {volume.trend}. Latest: {latest}. Sources: {source_detail}. "
                     f"{'Associated operating or membership group. ' if volume.is_operator_group else ''}"
                     "Double-click or press Enter to open this group in Messages."
@@ -9769,7 +10182,7 @@ class ControlFreqTab(QWidget, OutlookRules):
                 )
                 if overview:
                     comparison_label = f"{volume.current_count} total" if volume.trend == "All time" else f"{volume.current_count} / {volume.previous_count}"
-                    detail_item_text = f"{volume.trend} · {volume.unread_count} new"
+                    detail_item_text = f"{volume.trend} · {volume.unread_count} unread"
                 else:
                     detail_item_text = trend_detail
                 bar_item = QTableWidgetItem(comparison_label)
@@ -9801,11 +10214,11 @@ class ControlFreqTab(QWidget, OutlookRules):
         increasing = sum(
             1 for volume in volumes if volume.trend.startswith(("Spike", "Rising"))
         )
-        aggregate = f"Traffic by group · {total} total / {unread} new · {increasing} increasing"
+        aggregate = f"Traffic by group · {total} total / {unread} unread · {increasing} increasing"
         self.traffic_group_title.setText(f"Traffic by group · {increasing} increasing" if hasattr(self, "dashboard") else aggregate)
         self.traffic_group_title.setToolTip(aggregate + " · Show or hide group detail")
         if hasattr(self, "dashboard"):
-            self.inbox_box.setTitle(f"Traffic · {total} total / {unread} new")
+            self.inbox_box.setTitle(f"Traffic · {total} total / {unread} unread")
         self._fit_table_height_to_rows(table, min_rows=1, max_rows=4 if overview else 5, empty_rows=1)
         self._sync_top_panel_heights()
         self._apply_ops_table_column_layout(
@@ -10217,7 +10630,9 @@ class ControlFreqTab(QWidget, OutlookRules):
         return [[label, str(total), detail]]
 
     def _collect_bbs_rows(self, search: str) -> List[List[str]]:
-        worker_settings = SettingsManager()
+        # Startup owns migrations and schema setup. Each summary pass needs a
+        # fresh, thread-local settings snapshot, not another startup sequence.
+        worker_settings = SettingsManager(runtime_worker=True)
         try:
             inventory = build_bbs_inventory(worker_settings)
         finally:
@@ -10309,23 +10724,18 @@ class ControlFreqTab(QWidget, OutlookRules):
     ) -> None:
         if not hasattr(self, "prop_table"):
             return
-        if not (dawn_local and day_start_local and sunset_local and night_end_local):
-            self.prop_table.setHorizontalHeaderLabels(
-                ["Zone", "Morning (Dawn-10:00)", "Day (10:00-Sunset)", "Night (Sunset-Dawn)"]
-            )
-            return
-        morning_from = dawn_local.strftime("%H:%M")
-        day_from = day_start_local.strftime("%H:%M")
-        day_to = sunset_local.strftime("%H:%M")
-        night_to = night_end_local.strftime("%H:%M")
-        self.prop_table.setHorizontalHeaderLabels(
-            [
-                "Zone",
-                f"Morning ({morning_from}-{day_from})",
-                f"Day ({day_from}-{day_to})",
-                f"Night ({day_to}-{night_to})",
-            ]
-        )
+        headers = ["Zone", "Morning (Dawn-10:00)", "Day (10:00-Sunset)", "Night (Sunset-Dawn)"]
+        if dawn_local and day_start_local and sunset_local and night_end_local:
+            morning_from = dawn_local.strftime("%H:%M")
+            day_from = day_start_local.strftime("%H:%M")
+            day_to = sunset_local.strftime("%H:%M")
+            night_to = night_end_local.strftime("%H:%M")
+            headers = ["Zone", f"Morning ({morning_from}-{day_from})",
+                       f"Day ({day_from}-{day_to})", f"Night ({day_to}-{night_to})"]
+        current = [self.prop_table.horizontalHeaderItem(i).text()
+                   if self.prop_table.horizontalHeaderItem(i) else '' for i in range(4)]
+        if current != headers:
+            self.prop_table.setHorizontalHeaderLabels(headers)
 
     def _refresh_propagation_snapshot(self) -> None:
         if not getattr(self, "_startup_shell_ready", True) or getattr(self, "_closing", False):
@@ -10347,15 +10757,28 @@ class ControlFreqTab(QWidget, OutlookRules):
         ).strip().upper()
         user_ll = maidenhead_to_latlon(user_grid) if user_grid else None
         if not user_ll:
+            self._propagation_desired_context = None
+            self._propagation_display_context = None
             self._set_prop_window_headers()
-            self._set_table_rows(self.prop_table, [])
-            self.prop_hint.setText(
-                "Tip: Set Grid 6 in Configuration to enable forecast."
-            )
-            self._set_prop_summary("RF Readiness: set operator grid to enable forecast.")
-            self._render_prop_band_ladder((), target_label="", evidence_label="")
-            self._sync_propagation_box_height()
+            hint = "Tip: Set Grid 6 in Configuration to enable forecast."
+            if self.prop_hint.text() != hint:
+                self.prop_hint.setText(hint)
+            summary_changed = self._set_prop_summary("RF Readiness: set operator grid to enable forecast.")
+            if self._clear_prop_estimates() or summary_changed:
+                self._sync_propagation_box_height()
             return
+
+        target_label, regional_points, target_type, target_id = self._resolve_prop_target_points()
+        context = self._propagation_context(user_grid, target_type, target_id, regional_points, tz)
+        self._propagation_desired_context = context
+        if context != getattr(self, '_propagation_display_context', None):
+            self._propagation_display_context = None
+            self._set_prop_summary("RF Readiness: updating propagation guidance…")
+            hint = f"Updating estimate for {target_label} | origin {user_grid}"
+            if self.prop_hint.text() != hint:
+                self.prop_hint.setText(hint)
+            if self._clear_prop_estimates():
+                self._sync_propagation_box_height()
 
         dawn_local, sunset_local = self._sunrise_sunset_local(
             now_local.date(), user_ll[0], user_ll[1], tz
@@ -10379,7 +10802,11 @@ class ControlFreqTab(QWidget, OutlookRules):
 
         publication = self._outlook.publication
         if not self._outlook.raw_current():
-            self.prop_hint.setText("Schedule inputs unavailable or being checked; previous forecast is retained.")
+            hint = ("Schedule inputs unavailable or being checked; previous forecast is retained."
+                    if context == getattr(self, '_propagation_display_context', None)
+                    else "Schedule inputs unavailable or being checked; waiting to build estimate.")
+            if self.prop_hint.text() != hint:
+                self.prop_hint.setText(hint)
             self._outlook.request()
             return
         schedule_entries = publication.propagation
@@ -10402,7 +10829,6 @@ class ControlFreqTab(QWidget, OutlookRules):
                     window_bands["night"].add(band)
 
         all_bands = sorted(band_rows.keys(), key=lambda b: (b not in PROP_BANDS, b))
-        target_label, regional_points, target_type, target_id = self._resolve_prop_target_points()
         national_points = [STATE_CENTERS[s] for s in LOWER48_STATES if s in STATE_CENTERS]
         blend_settings = self._blend_settings_snapshot()
 
@@ -10420,18 +10846,22 @@ class ControlFreqTab(QWidget, OutlookRules):
         self._propagation_request_id += 1
         request_id = self._propagation_request_id
         self._propagation_pending = True
-        self._set_prop_summary("RF Readiness: updating propagation guidance…")
+        self._propagation_inflight_context = context
+        self.prop_summary_label.setToolTip(self.prop_summary_label.text() + "\nRefreshing estimate in the background.")
 
         def _work() -> Dict[str, object]:
+            self._prop_service.begin_forecast(now_utc)
             nat_scores: Dict[str, List[Tuple[str, float]]] = {}
             reg_scores: Dict[str, List[Tuple[str, float]]] = {}
             modeled_nat: Dict[str, List[Tuple[str, float]]] = {}
             modeled_reg: Dict[str, List[Tuple[str, float]]] = {}
+            evidence = {}
             for window, mid_local in window_mid.items():
                 bands = sorted(window_bands.get(window) or all_bands)
                 nat_scores[window] = self._top_bands_modeled(
                     bands, mid_local, user_ll, points=national_points
                 )
+                scheduled_evidence, modeled_evidence = {}, {}
                 reg_scores[window] = self._top_bands_modeled(
                     bands,
                     mid_local,
@@ -10440,7 +10870,8 @@ class ControlFreqTab(QWidget, OutlookRules):
                     origin_grid6=user_grid,
                     target_type=target_type,
                     target_id=target_id,
-                    blend_settings=blend_settings,
+                    blend_settings=blend_settings, evidence_utc=now_utc,
+                    evidence_out=scheduled_evidence,
                 )
                 modeled_nat[window] = self._top_bands_modeled(
                     list(PROP_BANDS), mid_local, user_ll, points=national_points
@@ -10453,8 +10884,10 @@ class ControlFreqTab(QWidget, OutlookRules):
                     origin_grid6=user_grid,
                     target_type=target_type,
                     target_id=target_id,
-                    blend_settings=blend_settings,
+                    blend_settings=blend_settings, evidence_utc=now_utc,
+                    evidence_out=modeled_evidence,
                 )
+                evidence[window] = scheduled_evidence if reg_scores[window] else modeled_evidence
             return {
                 "nat_scores": nat_scores,
                 "reg_scores": reg_scores,
@@ -10464,7 +10897,8 @@ class ControlFreqTab(QWidget, OutlookRules):
                 "user_grid": user_grid,
                 "has_schedule_bands": bool(all_bands),
                 "now_local": now_local,
-                "blend_enabled": bool(blend_settings.get("prop_blend_enabled", 1)),
+                "evidence": evidence,
+                "context": context,
             }
 
         if self._propagation_executor is None:
@@ -10490,14 +10924,36 @@ class ControlFreqTab(QWidget, OutlookRules):
             pass
 
     def _on_propagation_ready(self, request_id: int, payload: object, error: object) -> None:
+        if request_id != self._propagation_request_id or getattr(self, '_closing', False):
+            return
         self._propagation_pending = False
-        if request_id != self._propagation_request_id:
+        result = dict(payload) if isinstance(payload, dict) else {}
+        context = result.get('context', getattr(self, '_propagation_inflight_context', None))
+        stale_context = context != getattr(self, '_propagation_desired_context', context)
+        # Focus/roster changes may queue their refresh for the next event turn.
+        # Check current cached UI inputs as well, before publishing old advice.
+        if context is not None and context != self._current_propagation_context():
+            stale_context = True
+            self._propagation_followup = True
+        if stale_context:
+            if self._propagation_followup:
+                self._propagation_followup = False
+                QTimer.singleShot(0, self._refresh_propagation_snapshot)
             return
         if error:
             log.debug("ControlFreq: propagation worker failed: %s", error)
-            self._set_prop_summary("RF Readiness: propagation guidance is temporarily unavailable.")
+            previous = getattr(self, '_propagation_last_summary', '')
+            retained = context == getattr(self, '_propagation_display_context', None) and previous
+            self._set_prop_summary(
+                previous + " (previous estimate; refresh unavailable)" if retained
+                else "RF Readiness: propagation guidance is temporarily unavailable."
+            )
+            if context is not None:
+                target_label = self._resolve_prop_target_points()[0]
+                hint = f"Target {target_label} | origin {context[0]}"
+                if self.prop_hint.text() != hint:
+                    self.prop_hint.setText(hint)
         else:
-            result = dict(payload) if isinstance(payload, dict) else {}
             nat_scores = dict(result.get("nat_scores") or {})
             reg_scores = dict(result.get("reg_scores") or {})
             modeled_nat = dict(result.get("modeled_nat") or {})
@@ -10509,50 +10965,81 @@ class ControlFreqTab(QWidget, OutlookRules):
                     ["Regional", *(self._format_band_list(list(regional.get(window) or ())) or "--" for window in ("morning", "day", "night"))],
                 ]
 
-            self._set_sectioned_prop_rows(
-                "Schedule-based Forecast",
+            table_changed = self._set_sectioned_prop_rows(
+                "Scheduled candidate bands",
                 _rows("National", nat_scores, reg_scores),
-                "Modeled Forecast",
+                "All candidate bands",
                 _rows("National", modeled_nat, modeled_reg),
             )
             target_label = str(result.get("target_label") or "Region --")
             user_grid = str(result.get("user_grid") or "")
             schedule_note = "" if bool(result.get("has_schedule_bands")) else " | no scheduled bands"
-            self.prop_hint.setText(f"Tip: {target_label} | origin {user_grid}{schedule_note}")
+            hint = f"Tip: {target_label} | origin {user_grid}{schedule_note}"
+            if self.prop_hint.text() != hint:
+                self.prop_hint.setText(hint)
             now_local = result.get("now_local")
             if not isinstance(now_local, dt.datetime):
                 now_local = dt.datetime.now(dt.timezone.utc)
-            self._set_prop_summary(
-                self._format_prop_readiness_summary(
+            summary = self._format_prop_readiness_summary(
                     target_label=target_label,
                     schedule_scores=reg_scores,
                     modeled_scores=modeled_reg,
                     now_local=now_local,
                 )
-            )
+            summary_changed = self._set_prop_summary(summary)
+            self._propagation_last_summary = summary
+            self._propagation_display_context = context
             active_window = self._prop_window_for_time(now_local)
             active_scores = list(reg_scores.get(active_window) or modeled_reg.get(active_window) or ())
-            self._render_prop_band_ladder(
+            ladder_changed = self._render_prop_band_ladder(
                 active_scores,
                 target_label=target_label,
-                evidence_label=(
-                    "modeled + observed outcomes" if bool(result.get("blend_enabled")) else "modeled"
-                ),
+                evidence_label='Model estimate',
+                evidence_by_band=dict((result.get('evidence') or {}).get(active_window) or {}),
             )
-            self._sync_propagation_box_height()
+            if table_changed or ladder_changed or summary_changed:
+                self._sync_propagation_box_height()
         if self._propagation_followup:
             self._propagation_followup = False
             QTimer.singleShot(0, self._refresh_propagation_snapshot)
 
-    def _set_prop_summary(self, text: str) -> None:
+    def _current_propagation_context(self):
+        grid = str(self.settings.get('operator_grid6', '') or self.settings.get('operator_grid', '') or '').strip().upper()
+        if not maidenhead_to_latlon(grid):
+            return None
+        _, points, target_type, target_id = self._resolve_prop_target_points()
+        try:
+            tz = get_timezone(self.settings.get('timezone', 'UTC') or 'UTC')
+        except Exception:
+            tz = dt.timezone.utc
+        return self._propagation_context(grid, target_type, target_id, points, tz)
+
+    def _propagation_context(self, grid, target_type, target_id, points, tz):
+        scope = self._outlook_context()
+        return (grid, target_type, target_id, tuple(points), str(tz),
+                tuple(scope.get('target') or ()), scope.get('group'), scope.get('config_root'))
+
+    def _clear_prop_estimates(self) -> bool:
+        changed = bool(self.prop_table.rowCount())
+        if changed:
+            self._set_table_rows(self.prop_table, [])
+        ladder_changed = self._render_prop_band_ladder((), target_label='', evidence_label='')
+        return changed or ladder_changed
+
+    def _set_prop_summary(self, text: str) -> bool:
         label = getattr(self, "prop_summary_label", None)
         if label is None:
-            return
-        label.setText(str(text or "").strip() or "RF Readiness: unavailable")
-        label.setToolTip(label.text())
+            return False
+        value = str(text or "").strip() or "RF Readiness: unavailable"
+        changed = label.text() != value
+        if changed:
+            label.setText(value)
+        if label.toolTip() != value:
+            label.setToolTip(value)
         if hasattr(self, "dashboard"):
-            self.dashboard.prop_link.setToolTip(label.text())
-            self.dashboard.prop_link.setText("RF · details")
+            if self.dashboard.prop_link.toolTip() != value:
+                self.dashboard.prop_link.setToolTip(value)
+        return changed
 
     def _render_prop_band_ladder(
         self,
@@ -10560,13 +11047,36 @@ class ControlFreqTab(QWidget, OutlookRules):
         *,
         target_label: str,
         evidence_label: str,
-    ) -> None:
+        evidence_by_band: Optional[Dict[str, dict]] = None,
+    ) -> bool:
         layout = getattr(self, "prop_band_ladder_layout", None)
         if layout is None:
-            return
+            return False
+        theme = self._theme()
+        scores = tuple(scores)[:3]
+        supports = tuple(
+            guidance_evidence_text((evidence_by_band or {}).get(str(band).upper()))
+            if evidence_by_band is not None else evidence_label for band, _ in scores
+        )
+        # Match visible precision, not changing issue times or fractional scores.
+        key = (target_label, tuple((str(band), self._score_to_qual(score),
+                                   '<1' if 0 < score < 1 else int(round(score)))
+                                  for band, score in scores), supports,
+               repr(theme), self.prop_band_ladder_container.font().toString())
         if hasattr(self, "dashboard"):
-            preview = " / ".join(f"{band} {int(round(score))}" for band, score in tuple(scores)[:2])
-            self.dashboard.prop_link.setText("RF · " + (preview or "unavailable"))
+            preview = " / ".join(f"{band} {'<1' if 0 < score < 1 else int(round(score))}" for band, score in scores[:2])
+            preview = "RF · " + (preview or "unavailable")
+            if self.dashboard.prop_link.text() != preview:
+                self.dashboard.prop_link.setText(preview)
+        if key == getattr(self, '_prop_ladder_presentation', None):
+            return False
+        self._prop_ladder_presentation = key
+        # Removed widgets live until Qt processes DeferredDelete; hide them
+        # immediately so they cannot overlap their replacements in the meantime.
+        for index in range(layout.count()):
+            widget = layout.itemAt(index).widget()
+            if widget is not None:
+                widget.hide()
         self._clear_widget_layout(layout)
         self.prop_band_ladder_container.setMinimumHeight(0)
         if not scores:
@@ -10574,8 +11084,7 @@ class ControlFreqTab(QWidget, OutlookRules):
             empty.setWordWrap(True)
             layout.addWidget(empty)
             layout.addStretch(1)
-            return
-        theme = self._theme()
+            return True
         for rank, (band, score) in enumerate(tuple(scores)[:3]):
             card = QFrame(self.prop_band_ladder_container)
             card.setObjectName("controlfreqBandLadderCard")
@@ -10587,16 +11096,16 @@ class ControlFreqTab(QWidget, OutlookRules):
             card_layout = QVBoxLayout(card)
             card_layout.setContentsMargins(8, 5, 8, 5)
             card_layout.setSpacing(3)
-            title = QLabel(f"<b>{str(band).upper()}</b> · {'Best now' if rank == 0 else 'Alternative'}")
+            title = QLabel(f"<b>{str(band).upper()}</b> · {'Highest estimate' if rank == 0 else 'Alternative'}")
             title.setTextFormat(Qt.RichText)
             card_layout.addWidget(title)
             confidence = QProgressBar()
             confidence.setRange(0, 100)
             confidence.setValue(max(0, min(100, int(round(float(score or 0.0))))))
-            confidence.setFormat(f"{self._score_to_qual(float(score or 0.0))} · {int(round(float(score or 0.0)))}")
+            confidence.setFormat(f"{self._score_to_qual(float(score or 0.0))} · {'<1' if 0 < score < 1 else int(round(float(score or 0.0)))}")
             confidence.setAccessibleName(f"{band} RF readiness")
             confidence.setAccessibleDescription(
-                f"{evidence_label or 'modeled'} confidence toward {target_label or 'selected target'}"
+                f"Relative suitability score toward {target_label or 'selected target'}; not delivery probability"
             )
             confidence.setStyleSheet(
                 "QProgressBar { text-align: center; border: 1px solid "
@@ -10605,7 +11114,8 @@ class ControlFreqTab(QWidget, OutlookRules):
                 f"QProgressBar::chunk {{ background: {theme.get('accent', '#2E6F9E')}; border-radius: 3px; }}"
             )
             card_layout.addWidget(confidence)
-            evidence = QLabel(f"{evidence_label} · {target_label}")
+            support = supports[rank]
+            evidence = QLabel(f"{support} · {target_label}")
             evidence.setStyleSheet(f"color: {theme.get('text_muted', '#5B6570')};")
             evidence.setWordWrap(True)
             card_layout.addWidget(evidence)
@@ -10617,15 +11127,12 @@ class ControlFreqTab(QWidget, OutlookRules):
             layout.addWidget(card, 1)
         layout.addStretch(1)
         layout.activate()
-        card_heights = [
-            card.layout().sizeHint().height()
-            for card in self.prop_band_ladder_container.findChildren(
-                QFrame, "controlfreqBandLadderCard", Qt.FindDirectChildrenOnly
-            )
-            if card.layout() is not None
-        ]
+        card_heights = [layout.itemAt(i).widget().layout().sizeHint().height()
+                       for i in range(layout.count()) if layout.itemAt(i).widget() is not None
+                       and layout.itemAt(i).widget().layout() is not None]
         if card_heights:
             self.prop_band_ladder_container.setMinimumHeight(max(card_heights))
+        return True
 
     def _format_prop_readiness_summary(
         self,
@@ -10641,9 +11148,9 @@ class ControlFreqTab(QWidget, OutlookRules):
         later_band = self._first_band_label(schedule_scores.get(later_window) or modeled_scores.get(later_window) or [])
         target = str(target_label or "selected target").strip()
         if now_band and later_band and later_band != now_band:
-            return f"RF Readiness: use {now_band} now toward {target}; watch {later_band} {later_window}."
+            return f"RF Readiness: consider {now_band} now toward {target}; review {later_band} {later_window}."
         if now_band:
-            return f"RF Readiness: use {now_band} now toward {target}."
+            return f"RF Readiness: consider {now_band} now toward {target}."
         if later_band:
             return f"RF Readiness: no strong current band; watch {later_band} {later_window}."
         return f"RF Readiness: no clear band recommendation for {target}."
@@ -10659,7 +11166,7 @@ class ControlFreqTab(QWidget, OutlookRules):
             score = float(scores[0][1])
         except Exception:
             score = 0.0
-        return f"{band} ({int(round(score))})" if score > 0 else band
+        return f"{band} ({'<1' if score < 1 else int(round(score))})" if math.isfinite(score) and score > 0 else ""
 
     @staticmethod
     def _prop_window_for_time(value: dt.datetime) -> str:
@@ -10748,6 +11255,8 @@ class ControlFreqTab(QWidget, OutlookRules):
         target_type: str = "",
         target_id: str = "",
         blend_settings: Optional[Dict[str, Any]] = None,
+        evidence_utc: Optional[dt.datetime] = None,
+        evidence_out: Optional[Dict[str, dict]] = None,
     ) -> List[Tuple[str, float]]:
         return self._prop_service.top_bands_modeled(
             bands=bands,
@@ -10758,7 +11267,7 @@ class ControlFreqTab(QWidget, OutlookRules):
             target_type=target_type,
             target_id=target_id,
             blend_settings=blend_settings,
-            limit=2,
+            limit=2, evidence_utc=evidence_utc, evidence_out=evidence_out,
         )
 
     def _format_band_list(self, bands: List[Tuple[str, float]]) -> str:
@@ -10795,7 +11304,12 @@ class ControlFreqTab(QWidget, OutlookRules):
         rows_a: List[List[str]],
         label_b: str,
         rows_b: List[List[str]],
-    ) -> None:
+    ) -> bool:
+        key = (label_a, tuple(tuple(row) for row in rows_a), label_b,
+               tuple(tuple(row) for row in rows_b), self.prop_table.palette().cacheKey())
+        if key == getattr(self, '_prop_table_presentation', None) and self.prop_table.rowCount() == 2 + len(rows_a) + len(rows_b):
+            return False
+        self._prop_table_presentation = key
         self.prop_table.setRowCount(0)
         self._append_section_row(label_a)
         self._append_rows(rows_a)
@@ -10803,6 +11317,7 @@ class ControlFreqTab(QWidget, OutlookRules):
         self._append_rows(rows_b)
         self.prop_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self._fit_table_height_to_rows(self.prop_table, min_rows=0, max_rows=6, empty_rows=0)
+        return True
 
     def _sync_propagation_box_height(self) -> None:
         if hasattr(self, "dashboard"):
@@ -11122,8 +11637,8 @@ class ControlFreqTab(QWidget, OutlookRules):
         return dict(target=target, target_error=target_error,
                     config_root=str(Path(self.settings.db_path).parent), show_local=bool(self._show_local),
                     timezone=str(self.settings.get("timezone", "UTC") or "UTC"),
-                    group=self.group_combo.currentData() or "",
-                    search=(self.search_edit.text() or "").strip().upper(),
+                    group=self._committed_ops_group() or "",
+                    search="",  # Search FIO scopes operational focus and traffic.
                     card=self._dashboard_card_enabled("schedule"),
                     propagation=self._dashboard_card_enabled("propagation"))
 
@@ -11131,6 +11646,10 @@ class ControlFreqTab(QWidget, OutlookRules):
         if hasattr(self, "_outlook"):
             self._outlook.deactivate()
         self._active = False
+        if hasattr(self, "_ops_search_session"):
+            self._ops_search_session.set_active(False)
+            self._ops_search_poll.stop()
+            self._focus_autocomplete_timer.stop()
         super().hideEvent(event)
 
     def closeEvent(self, event):
@@ -11142,7 +11661,12 @@ class ControlFreqTab(QWidget, OutlookRules):
         ready = outlook.current()
         if not ready:
             if hasattr(self, "prop_hint") and not outlook.raw_current():
-                self.prop_hint.setText("Schedule inputs unavailable or being checked; previous forecast is retained.")
+                displayed = getattr(self, '_propagation_display_context', None)
+                retained = displayed is not None and displayed == self._current_propagation_context()
+                hint = ("Schedule inputs unavailable or being checked; previous forecast is retained."
+                        if retained else "Schedule inputs unavailable or being checked; waiting to build estimate.")
+                if self.prop_hint.text() != hint:
+                    self.prop_hint.setText(hint)
             self._next_schedule_outlook_preview = None
             if hasattr(self, "dashboard"):
                 prior = self._outlook.card_publication or self._outlook.publication

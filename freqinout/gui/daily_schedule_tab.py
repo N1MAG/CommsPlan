@@ -6,12 +6,15 @@ import platform
 import subprocess
 import json
 import time
+from html import escape
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, List, Dict, Optional, Set, Tuple
 
-from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QObject, QRunnable, QThreadPool
+from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QSignalBlocker, QTime, QPoint
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QBoxLayout,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -32,6 +35,8 @@ from PySide6.QtWidgets import (
     QMenu,
     QInputDialog,
     QScrollArea,
+    QDateTimeEdit,
+    QTimeEdit,
     QDialog,
     QDialogButtonBox,
     QSizePolicy,
@@ -41,13 +46,16 @@ from PySide6.QtGui import QAction, QColor
 from freqinout.core.settings_manager import SettingsManager
 from freqinout.core.daily_schedule_resolution import rows_have_ambiguous_overlap
 from freqinout.core.operating_group_frequency import (
+    US_60M_FREQUENCY_GUIDANCE,
     ensure_operating_group_frequency_keys,
     format_frequency_mhz,
+    is_us_60m_frequency_hz,
     normalize_frequency_hz,
     reattach_schedule_frequency_keys,
     resolve_operating_group_frequency,
 )
 from freqinout.core.plan_context_service import PlanContextService
+from freqinout.core.schedule_projection import canonical_source_key, source_handoff_context_matches
 from freqinout.core.schedule_source_inputs import normalize_active_daily_rows, read_plan_schedule_table
 from freqinout.core.schedule_source_sets import (
     LIVE_SOURCE_SET_ID,
@@ -98,6 +106,7 @@ from freqinout.gui.theme import (
     font_derived_widget_height,
     control_height_for_font,
     fit_combo_box_to_contents,
+    ThemedCheckBox,
 )
 from freqinout.gui.qsy_helper import (
     load_operating_groups as qsy_load_operating_groups,
@@ -204,30 +213,44 @@ def _daily_source_save_commit(config_dir, rows, review):
         settings.close()
 
 
-class _DailyDestinationSignals(QObject):
-    finished = Signal(object)
-
-    def __init__(self):
-        super().__init__(QApplication.instance())
+def _load_daily_source_request(request, loader):
+    return {**request, **loader(request)}
 
 
-class _DailyDestinationTask(QRunnable):
-    def __init__(self, request: Dict[str, Any], loader):
-        super().__init__()
-        self.request = request
-        self.loader = loader
-        self.signals = _DailyDestinationSignals()
-        self.signals.finished.connect(self.signals.deleteLater)
+class _DailyTimeEdit(QTimeEdit):
+    """Keep an unspecified time visually distinct from a real midnight."""
+    def __init__(self, parent=None):
+        self._daily_unspecified = False
+        super().__init__(parent)
 
-    def run(self):
-        try:
-            result = self.loader(self.request)
-        except Exception as exc:
-            result = {"ok": False, "error": str(exc)}
-        try:
-            self.signals.finished.emit({**self.request, **result})
-        except RuntimeError:
-            pass  # QApplication exited while the worker was finishing.
+    def set_unspecified(self, value):
+        self._daily_unspecified = bool(value)
+        self.lineEdit().setText(self.textFromDateTime(self.dateTime()))
+
+    def textFromDateTime(self, value):
+        if self._daily_unspecified:
+            return ''
+        return super().textFromDateTime(value)
+
+    def focusInEvent(self, event):
+        was_unspecified = self._daily_unspecified
+        if was_unspecified:
+            self.set_unspecified(False)
+        super().focusInEvent(event)
+        if was_unspecified:
+            self.set_unspecified(True)
+
+    def keyPressEvent(self, event):
+        if self._daily_unspecified and event.text().isdigit():
+            self.set_unspecified(False)
+            self.setCurrentSection(QDateTimeEdit.HourSection)
+        super().keyPressEvent(event)
+
+    def stepBy(self, steps):
+        if self._daily_unspecified:
+            self.set_unspecified(False)
+            self.setCurrentSection(QDateTimeEdit.HourSection)
+        super().stepBy(steps)
 
 
 class _DeferredSOPManager:
@@ -241,6 +264,47 @@ class _DeferredSOPManager:
             self._manager = SOPManager(Path(self._settings.db_path).parent / "freqinout_nets.db",
                                        settings=SettingsManager(initialized_source=self._settings))
         return getattr(self._manager, name)
+
+
+class _CachedDailySOPReader:
+    """UI read projection; explicit SOP mutations retain their existing owner."""
+    def __init__(self, settings):
+        self._commands = _DeferredSOPManager(settings)
+        self._pure = SOPManager.__new__(SOPManager)
+        self._data = dict(profiles=[], full_profiles={}, conflicts=[], conditions={}, policies=[], upcoming=[])
+
+    def publish(self, snapshot):
+        from freqinout.core.daily_workspace_sop_snapshot import decode_snapshot_json
+        self._data = {name: decode_snapshot_json(getattr(snapshot, name + '_json'))
+                      for name in self._data}
+
+    def list_profiles_with_category(self):
+        return deepcopy(self._data['profiles'])
+
+    def get_profile(self, profile_id):
+        return deepcopy(self._data['full_profiles'].get(str(profile_id)))
+
+    def collect_active_hf_conflicts(self, **_kwargs):
+        return deepcopy(self._data['conflicts'])
+
+    def _condition_level_map(self):
+        return dict(self._data['conditions'])
+
+    def list_net_sop_conflict_policies(self, **_kwargs):
+        return deepcopy(self._data['policies'])
+
+    def build_upcoming_actions(self, **_kwargs):
+        return deepcopy(self._data['upcoming'])
+
+    def _expand_schedule_rows_windows(self, *args, **kwargs):
+        return self._pure._expand_schedule_rows_windows(*args, **kwargs)
+
+    _policy_conflict_key = staticmethod(SOPManager._policy_conflict_key)
+    _ranges_overlap = staticmethod(SOPManager._ranges_overlap)
+    _action_condition_match = staticmethod(SOPManager._action_condition_match)
+
+    def __getattr__(self, name):
+        return getattr(self._commands, name)
 
 
 def _read_daily_plan_source(request: Dict[str, Any]) -> Dict[str, Any]:
@@ -289,6 +353,9 @@ def _read_daily_plan_source(request: Dict[str, Any]) -> Dict[str, Any]:
                     if isinstance(row, dict)]
         else:
             rows = normalize_active_daily_rows(*active)
+            settings = request.get('settings') or {}
+            stored = settings.get('hf_schedule') or settings.get('daily_schedule') or []
+            rows = reattach_schedule_frequency_keys(rows, stored if isinstance(stored, list) else [])
             for row in rows:
                 if row["source_row_id"] > 0:
                     row.setdefault("source_key", f"HF:{row['source_row_id']}")
@@ -432,17 +499,41 @@ class DailyScheduleTab(QWidget):
     RES_COL_CONFLICT = 11
 
     def __init__(self, parent=None, *, plan_context_service: Optional[PlanContextService] = None,
-                 defer_initial_load: bool = False, settings_manager: Optional[SettingsManager] = None):
+                 defer_initial_load: bool = False, settings_manager: Optional[SettingsManager] = None,
+                 background_initial_load: bool = False):
         super().__init__(parent)
-        self._defer_initial_load = bool(defer_initial_load)
+        self._background_initial_load = bool(background_initial_load)
+        self._background_readers = bool(background_initial_load or defer_initial_load)
+        self._defer_initial_load = bool(defer_initial_load or background_initial_load)
         self._initial_load_complete = False
         self._destination_request = None
         self._destination_generation = 0
         self._destination_task = None
+        self._destination_worker = SourceSaveWorker(self, isolated=True)
+        self._pending_destination_read = None
         self._destination_focus_targets: Dict[str, Dict[str, Any]] = {}
         self._plan_destination_loaded = False
         self.settings = settings_manager if settings_manager is not None else SettingsManager()
         self._source_save_worker = SourceSaveWorker(self)
+        self._source_context_worker = SourceSaveWorker(self, isolated=True)
+        self._source_context_generation = 0
+        self._pending_source_context = None
+        self._source_catalog_cache = None
+        self._source_usage_cache = {}
+        self._source_context_revision = 0
+        self._source_context_suspended = False
+        self._source_context_closed = False
+        self._pending_settings_context = False
+        self._source_context_identity = None
+        self._selection_preference_worker = SourceSaveWorker(self, isolated=True)
+        self._pending_selection_preference = None
+        self._persisted_source_selection = selected_source_set_id(self.settings, SELECTED_HF_DAILY_SOURCE_SET_KEY)
+        self._save_after_selection_preference = False
+        self._sop_context_worker = SourceSaveWorker(self, isolated=True)
+        self._sop_context_generation = 0
+        self._pending_sop_context = None
+        self._sop_context_revision = 0
+        self._sop_context_error = ''
         self._pending_source_save = None
         self.plan_context_service = plan_context_service or PlanContextService()
         self._status_service = SoftwareStatusService(self.settings)
@@ -469,7 +560,7 @@ class DailyScheduleTab(QWidget):
         self._sop_panel_timer: Optional[QTimer] = None
         self._suppress_autostart: bool = True  # avoid auto-start during initial load
         self._qsy_options: Dict[str, Dict] = {}
-        self._sop_manager = _DeferredSOPManager(self.settings) if self._defer_initial_load else SOPManager()
+        self._sop_manager = _CachedDailySOPReader(self.settings) if self._background_readers else SOPManager()
         self._last_sop_panel_refresh_ts: float = 0.0
         self._schedule_resource_rows: List[Dict[str, Any]] = []
         self._resource_view_rows: List[Dict[str, Any]] = []
@@ -510,6 +601,51 @@ class DailyScheduleTab(QWidget):
         self._setup_clock_timer()
         self._setup_sop_panel_timer()
         self._suppress_autostart = False
+        if self._background_initial_load:
+            QTimer.singleShot(0, self._start_background_initial_load)
+
+    def _start_background_initial_load(self):
+        if (self._source_context_closed or self._source_context_suspended or self._initial_load_complete
+                or self._destination_request is not None):
+            return
+        source_id = selected_source_set_id(self.settings, SELECTED_HF_DAILY_SOURCE_SET_KEY)
+        if self.request_plan_source_load('hf-daily-initial', source_id):
+            self._destination_request['workspace_initial'] = True
+
+    def _request_sop_context(self):
+        if not self._background_readers or self._source_context_closed or self._source_context_suspended:
+            return
+        self._sop_context_generation += 1
+        self._pending_sop_context = (self._sop_context_generation, str(self._nets_db_path()),
+            str(getattr(self.settings, 'db_path', None) or settings_db_path()), deepcopy(self.settings.all()))
+        self._start_sop_context()
+
+    def _start_sop_context(self):
+        if (self._source_context_closed or self._source_context_suspended or
+                self._sop_context_worker.busy or self._pending_sop_context is None):
+            return
+        from freqinout.core.daily_workspace_sop_snapshot import read_daily_workspace_sop_snapshot
+        generation, nets_path, path, settings = self._pending_sop_context
+        self._pending_sop_context = None
+        self._sop_context_worker.submit(read_daily_workspace_sop_snapshot, (nets_path, path, settings),
+            lambda result, error: self._on_sop_context(generation, path, result, error))
+
+    def _on_sop_context(self, generation, path, result, error):
+        if self._source_context_closed:
+            return
+        if (generation == self._sop_context_generation and not self._source_context_suspended
+                and path == str(getattr(self.settings, 'db_path', None) or settings_db_path())):
+            if error is not None:
+                self._sop_context_error = str(error)
+                self._refresh_sop_profiles_panel(force=True)
+            else:
+                self._sop_context_error = ''
+                self._sop_manager.publish(result)
+                self._sop_context_revision += 1
+                if not getattr(self, '_source_save_ui_busy', False):
+                    self._refresh_sop_profiles_panel(force=True)
+                    self._refresh_sop_overlay_rows_in_table()
+        self._start_sop_context()
 
     def _open_context_help(self, context_key: str) -> None:
         host = resolve_help_host(self)
@@ -526,6 +662,8 @@ class DailyScheduleTab(QWidget):
             return str(val) if val is not None else ""
 
     def _refresh_schedule_target_catalogs(self) -> None:
+        if self._background_readers:
+            return  # Context publication owns the detached target catalog.
         try:
             store = MultiRadioStore(settings_db_path())
             self.device_profiles = [dict(row) for row in store.list_device_profiles()]
@@ -696,7 +834,8 @@ class DailyScheduleTab(QWidget):
             "Use this context to confirm which radio and assigned Frequency Plan schedule changes apply to."
         )
         self.plan_context_label.setVisible(False)
-        self.plan_context_label.refresh_context(refresh=True)
+        if not self._background_readers:
+            self.plan_context_label.refresh_context(refresh=True)
         self.source_usage_label = QLabel("")
         self.source_usage_label.setObjectName("dailyScheduleSourceUsage")
         self.source_usage_label.setWordWrap(True)
@@ -958,19 +1097,26 @@ class DailyScheduleTab(QWidget):
         self.resources_table.setColumnWidth(self.RES_COL_UPDATED, 90)
         layout.addWidget(self.resources_table, 1)
 
+        self._install_daily_workspace(layout, header, active_header, resources_header)
+
         # Signals
         self.add_row_btn.clicked.connect(self._add_row)
+        self.add_row_btn.clicked.connect(self._daily_select_added_row)
         self.del_row_btn.clicked.connect(self._delete_selected_rows)
         self.view_edit_btn.toggled.connect(self._apply_compact_schedule_view)
         self.move_to_resources_btn.clicked.connect(self._move_selected_schedule_rows_to_resources)
         self.schedule_source_combo.currentIndexChanged.connect(self._on_freqplanner_source_selected)
+        self.schedule_source_combo.editTextChanged.connect(self._daily_update_source_state)
+        self.schedule_source_combo.lineEdit().textEdited.connect(self._on_source_name_edited)
         self.new_source_btn.clicked.connect(self._on_new_freqplanner_source_clicked)
         self.rename_source_btn.clicked.connect(self._on_rename_freqplanner_source_clicked)
         self.save_btn.clicked.connect(self._on_assign_with_rf_guard_clicked)
         self.save_source_btn.clicked.connect(self._on_save_freqplanner_source_clicked)
         self.delete_source_btn.clicked.connect(self._on_delete_freqplanner_source_clicked)
         self.table.itemSelectionChanged.connect(self._update_delete_button_state)
+        self.table.currentCellChanged.connect(self._sync_daily_window_inspector)
         self.table.itemChanged.connect(self._on_table_item_changed)
+        self.table.itemChanged.connect(self._daily_inspector_item_changed)
         self.show_sop_overlay_chk.toggled.connect(self._on_toggle_sop_overlay_visibility)
         self.resources_set_combo.currentIndexChanged.connect(self._populate_schedule_resources_table)
         self.resources_group_filter.textChanged.connect(self._populate_schedule_resources_table)
@@ -980,7 +1126,7 @@ class DailyScheduleTab(QWidget):
         self.add_filtered_resource_action.triggered.connect(self._add_filtered_resources_to_schedule)
         self.resources_delete_btn.clicked.connect(self._delete_selected_resources)
         self.resources_resolve_btn.clicked.connect(self._resolve_resource_conflicts)
-        self.resources_refresh_btn.clicked.connect(lambda: self._refresh_schedule_resources(force=True))
+        self.resources_refresh_btn.clicked.connect(self._refresh_workspace_context)
         self.import_hf_schedule_action.triggered.connect(self._import_schedule)
         self.export_hf_schedule_action.triggered.connect(self._export_schedule)
 
@@ -1009,6 +1155,565 @@ class DailyScheduleTab(QWidget):
         self._update_daily_responsive_layout()
         self._update_source_action_state()
 
+    def _install_daily_workspace(self, layout, header, active_header, resources_header) -> None:
+        """Arrange the existing source and row owners around a selected window."""
+        self._daily_inspector_updating = False
+        self._clear_grid_layout(self._daily_action_layout)
+        for row in self._daily_toolbar_pool:
+            while row.count():
+                row.takeAt(0)
+        layout.removeItem(self._daily_action_layout)
+        layout.removeItem(active_header)
+        layout.removeWidget(self.table)
+        layout.removeItem(resources_header)
+        layout.removeWidget(self.resources_empty_label)
+        layout.removeItem(self._daily_resource_filter_layout)
+        layout.removeWidget(self.resources_table)
+
+        self.daily_more_btn = QToolButton(self)
+        self.daily_more_btn.setText("More schedule options…")
+        self.daily_more_btn.setAccessibleName("More HF Daily schedule options")
+        self.daily_more_btn.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(self.daily_more_btn)
+        self.daily_more_btn.setMenu(menu)
+        self._daily_more_actions = []
+        for title, control in (
+            ("New schedule…", self.new_source_btn), ("Rename schedule…", self.rename_source_btn),
+            ("Delete schedule…", self.delete_source_btn), ("Full table editor / summary", self.view_edit_btn),
+            ("Resolve conflicts…", self.resources_resolve_btn), ("Switch Local / UTC time", self.time_toggle_btn),
+            ("Copy checked rows to library", self.move_to_resources_btn),
+            ("Show effective schedule (read-only)", self.show_sop_overlay_chk),
+        ):
+            action = menu.addAction(title)
+            action.triggered.connect(lambda _checked=False, target=control: target.click())
+            self._daily_more_actions.append((action, control))
+            control.hide()
+        self.import_export_menu.setTitle("Import / Export")
+        menu.addMenu(self.import_export_menu)
+        menu.addSeparator()
+        refresh_context = menu.addAction('Refresh context')
+        refresh_context.setToolTip('Reload saved sources and SOP status while preserving current edits.')
+        refresh_context.triggered.connect(self._refresh_workspace_context)
+        self.import_export_btn.hide()
+        menu.aboutToShow.connect(lambda: [a.setEnabled(c.isEnabled()) for a, c in self._daily_more_actions])
+        header.insertWidget(max(0, header.count() - 1), self.daily_more_btn)
+
+        source_row = QHBoxLayout()
+        source_row.addWidget(self.schedule_source_label)
+        self.schedule_source_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        self.schedule_source_combo.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        self.schedule_source_combo.installEventFilter(self)
+        self.schedule_source_combo.lineEdit().installEventFilter(self)
+        source_row.addWidget(self.schedule_source_combo)
+        self.daily_source_state = QLabel("Saved")
+        self.daily_source_state.setTextFormat(Qt.PlainText)
+        source_row.addWidget(self.daily_source_state)
+        source_row.addStretch(1)
+        layout.insertLayout(1, source_row)
+
+        self._daily_workspace = QWidget(self)
+        self._daily_workspace_layout = QBoxLayout(QBoxLayout.TopToBottom, self._daily_workspace)
+        self._daily_workspace_layout.setContentsMargins(0, 0, 0, 0)
+        self._daily_list_panel = QWidget(self._daily_workspace)
+        list_layout = QVBoxLayout(self._daily_list_panel)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        active_header.itemAt(0).widget().setText("Schedule rows")
+        active_header.addWidget(self.add_row_btn)
+        active_header.addWidget(self.del_row_btn)
+        self.daily_library_btn = QToolButton(self._daily_list_panel)
+        self.daily_library_btn.setText("Row library…")
+        self.daily_library_btn.setAccessibleName("Show or hide Daily row library")
+        self.daily_library_btn.setCheckable(True)
+        active_header.addWidget(self.daily_library_btn)
+        list_layout.addLayout(active_header)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.daily_summary_table = QTableWidget(0, 6, self._daily_list_panel)
+        self.daily_summary_table.setHorizontalHeaderLabels(["Select", "Day", "Group", "Band / frequency", "Time", "Mode"])
+        self.daily_summary_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.daily_summary_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.daily_summary_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.daily_summary_table.verticalHeader().hide()
+        self.daily_summary_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for column in (0, 1, 4, 5):
+            self.daily_summary_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        self.daily_summary_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Interactive)
+        self._daily_summary_anchors = []
+        self._daily_summary_projection = None
+        self._daily_summary_dirty = False
+        self._daily_summary_timer = QTimer(self)
+        self._daily_summary_timer.setSingleShot(True)
+        self._daily_summary_timer.timeout.connect(self._refresh_daily_summary)
+        self.daily_summary_table.currentCellChanged.connect(self._daily_summary_selected)
+        self.table.currentCellChanged.connect(self._daily_sync_summary_selection)
+        self.table.itemChanged.connect(self._queue_daily_summary)
+        self.table.model().rowsInserted.connect(self._queue_daily_summary)
+        self.table.model().rowsRemoved.connect(self._queue_daily_summary)
+        list_layout.addWidget(self.daily_summary_table)
+        list_layout.addWidget(self.table)
+        self._daily_workspace_layout.addWidget(self._daily_list_panel, 3)
+        self.daily_window_panel = self._build_daily_window_inspector()
+        self.table.installEventFilter(self)
+        self._daily_workspace_layout.addWidget(self.daily_window_panel, 2)
+        self._daily_workspace_layout.addStretch(1)
+        list_layout.addStretch(1)
+        layout.insertWidget(layout.indexOf(self.sop_runtime_box) + 1, self._daily_workspace, 1)
+        self.table.setMaximumHeight(self.maximumHeight())
+
+        self.daily_library_panel = QWidget(self)
+        library_layout = QVBoxLayout(self.daily_library_panel)
+        library_layout.setContentsMargins(0, 0, 0, 0)
+        library_layout.addLayout(resources_header)
+        library_layout.addWidget(self.resources_empty_label)
+        library_layout.addLayout(self._daily_resource_filter_layout)
+        library_layout.addWidget(self.resources_table, 1)
+        layout.addWidget(self.daily_library_panel)
+        self.daily_library_panel.hide()
+        self.daily_library_btn.toggled.connect(self.daily_library_panel.setVisible)
+
+        self.daily_save_reason = QLabel("Save changes before continuing to Plan Builder.")
+        self.daily_save_reason.setWordWrap(True)
+        footer = QWidget(self)
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(0, 0, 0, 0)
+        self.save_source_btn.setText("Save changes")
+        self.save_btn.setText("Continue in Plan Builder…")
+        footer_layout.addWidget(self.save_source_btn)
+        footer_layout.addWidget(self.save_btn)
+        footer_layout.addWidget(self.daily_save_reason, 1)
+        self.layout().addWidget(footer)
+        self._daily_workspace_installed = True
+        self._arrange_daily_workspace(True)
+        self._apply_compact_schedule_view()
+        self._queue_daily_summary()
+        self._sync_daily_window_inspector()
+        self._set_dirty(self._dirty)
+
+    def _build_daily_window_inspector(self):
+        panel = QWidget(self)
+        panel.setObjectName("dailySelectedWindow")
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(0, 0, 0, 0)
+        self.daily_window_title = QLabel("Selected window")
+        self.daily_window_title.setTextFormat(Qt.PlainText)
+        box.addWidget(self.daily_window_title)
+        group_row = QHBoxLayout()
+        group_row.addWidget(QLabel("Group"))
+        self.daily_window_group = QComboBox(panel)
+        self.daily_window_group.setAccessibleName("Selected window group")
+        group_row.addWidget(self.daily_window_group, 1)
+        box.addLayout(group_row)
+        grid = QGridLayout()
+        self.daily_window_day = QComboBox(panel)
+        self.daily_window_band = QComboBox(panel)
+        self.daily_window_frequency = QComboBox(panel)
+        self.daily_window_mode = QComboBox(panel)
+        self.daily_window_start = _DailyTimeEdit(panel)
+        self.daily_window_end = _DailyTimeEdit(panel)
+        for control, name in ((self.daily_window_day, "Day"), (self.daily_window_band, "Band"),
+                              (self.daily_window_frequency, "Frequency"), (self.daily_window_mode, "Mode"),
+                              (self.daily_window_start, "Start time"), (self.daily_window_end, "End time")):
+            control.setAccessibleName("Selected window " + name)
+        self.daily_window_start.setDisplayFormat("HH:mm")
+        self.daily_window_end.setDisplayFormat("HH:mm")
+        for row, fields in enumerate((("Day", self.daily_window_day, "Band", self.daily_window_band),
+                                      ("Frequency", self.daily_window_frequency, "Mode", self.daily_window_mode),
+                                      ("Start", self.daily_window_start, "End", self.daily_window_end))):
+            for column, part in enumerate(fields):
+                grid.addWidget(QLabel(part) if isinstance(part, str) else part, row, column)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        self.daily_window_frequency.setMinimumWidth(
+            self.daily_window_frequency.fontMetrics().horizontalAdvance("Choose frequency…")
+            + self.daily_window_frequency.fontMetrics().height() * 3)
+        for control in (self.daily_window_start, self.daily_window_end):
+            control.lineEdit().setPlaceholderText("Not set")
+            control.setMinimumWidth(control.fontMetrics().horizontalAdvance("Not set")
+                                    + control.fontMetrics().height() * 3)
+        box.addLayout(grid)
+        self.daily_window_hint = QLabel("Select a schedule row to edit its window.")
+        self.daily_window_hint.setTextFormat(Qt.PlainText)
+        self.daily_window_hint.setWordWrap(True)
+        box.addWidget(self.daily_window_hint)
+        box.addStretch(1)
+        for field, column in ((self.daily_window_group, self.COL_GROUP), (self.daily_window_day, self.COL_DAY),
+                              (self.daily_window_band, self.COL_BAND), (self.daily_window_mode, self.COL_MODE),
+                              (self.daily_window_frequency, self.COL_FREQ)):
+            field.currentIndexChanged.connect(lambda index, c=column: self._daily_inspector_choice(c, index))
+        self.daily_window_start.editingFinished.connect(lambda: self._daily_inspector_time(self.COL_START, self.daily_window_start))
+        self.daily_window_end.editingFinished.connect(lambda: self._daily_inspector_time(self.COL_END, self.daily_window_end))
+        self.daily_window_start.timeChanged.connect(lambda _time: self._daily_inspector_mark_time(self.COL_START))
+        self.daily_window_end.timeChanged.connect(lambda _time: self._daily_inspector_mark_time(self.COL_END))
+        self.daily_window_start.lineEdit().textEdited.connect(lambda _text: self._daily_inspector_mark_time(self.COL_START))
+        self.daily_window_end.lineEdit().textEdited.connect(lambda _text: self._daily_inspector_mark_time(self.COL_END))
+        self._daily_inspector_time_edits = {}
+        return panel
+
+    def _sync_daily_window_inspector(self, *_args) -> None:
+        panel = getattr(self, "daily_window_panel", None)
+        if panel is None or self._daily_inspector_updating:
+            return
+        row = self.table.currentRow()
+        valid = 0 <= row < self.table.rowCount()
+        editable = valid and self.table.isEnabled() and not self._is_sop_overlay_row(row)
+        self._daily_inspector_updating = True
+        try:
+            basis = "Local" if self._show_local else "UTC"
+            self.daily_window_title.setText(f"Window {row + 1} · {basis}" if valid else "Selected window")
+            panel.setEnabled(self.table.isEnabled())
+            # A context/theme refresh may arrive while a time is being typed.
+            # Keep that draft only for the exact surviving table item, never a
+            # positional row that may now represent a different window.
+            self._daily_inspector_time_edits = {
+                column: item for column, item in self._daily_inspector_time_edits.items()
+                if valid and self.table.item(row, column) is item
+            }
+            for field, column in ((self.daily_window_group, self.COL_GROUP), (self.daily_window_day, self.COL_DAY),
+                                  (self.daily_window_band, self.COL_BAND), (self.daily_window_mode, self.COL_MODE),
+                                  (self.daily_window_frequency, self.COL_FREQ)):
+                with QSignalBlocker(field):
+                    field.clear()
+                    source = self.table.cellWidget(row, column) if valid else None
+                    field.setEnabled(False)
+                    if isinstance(source, QComboBox):
+                        field.setEnabled(editable and source.isEnabled())
+                        for index in range(source.count()):
+                            field.addItem(source.itemText(index), source.itemData(index, Qt.UserRole))
+                            field.setItemData(index, source.itemData(index, Qt.UserRole + 1), Qt.UserRole + 1)
+                        field.setCurrentIndex(source.currentIndex())
+                        field.setToolTip(source.toolTip())
+                    elif valid:
+                        value = self._get_text_value(row, column)
+                        if value:
+                            field.addItem(value)
+                        elif column == self.COL_FREQ:
+                            field.addItem("Choose frequency…", "")
+                        field.setEnabled(False)
+            missing = []
+            if editable and not self._frequency_value(row):
+                missing.append("frequency")
+            for column, control, name in ((self.COL_START, self.daily_window_start, "start"),
+                                          (self.COL_END, self.daily_window_end, "end")):
+                control.setEnabled(editable)
+                if column in self._daily_inspector_time_edits:
+                    continue
+                text = self._get_text_value(row, column) if valid else ""
+                value = QTime.fromString(self._normalize_hhmm(text), "HH:mm")
+                with QSignalBlocker(control):
+                    control.set_unspecified(not value.isValid())
+                    if value.isValid():
+                        control.setTime(value)
+                    else:
+                        control.setTime(QTime(0, 0))
+                        control.lineEdit().clear()
+                        if editable:
+                            missing.append(name)
+            self.daily_window_hint.setText(
+                "Select a schedule row to edit its window." if not valid else
+                "This SOP overlay is read-only." if not editable else
+                ("Required: choose " + ", ".join(missing) + ". " if missing else "") +
+                f"Times shown in {basis}. Target and auto-tune are in advanced row fields."
+            )
+        finally:
+            self._daily_inspector_updating = False
+
+    def _daily_inspector_choice(self, column: int, index: int) -> None:
+        if self._daily_inspector_updating or index < 0:
+            return
+        row = self.table.currentRow()
+        if row < 0 or self._is_sop_overlay_row(row):
+            return
+        source = self.table.cellWidget(row, column)
+        if not isinstance(source, QComboBox) or index >= source.count():
+            return
+        previous = self._suppress_autostart
+        self._suppress_autostart = True
+        try:
+            source.setCurrentIndex(index)
+        finally:
+            self._suppress_autostart = previous
+        self._daily_bind_row_events(row)
+        self._sync_daily_window_inspector()
+
+    def _daily_inspector_mark_time(self, column: int) -> None:
+        if not self._daily_inspector_updating:
+            row = self.table.currentRow()
+            item = self.table.item(row, column) if row >= 0 else None
+            if item is not None and not self._is_sop_overlay_row(row):
+                self._daily_inspector_time_edits[column] = item
+                self._set_dirty(True, remember_clean=False)
+
+    def _daily_inspector_time(self, column: int, control: QTimeEdit) -> None:
+        item = self._daily_inspector_time_edits.pop(column, None)
+        row = self.table.currentRow()
+        if item is None or row < 0 or self.table.item(row, column) is not item or self._is_sop_overlay_row(row):
+            return
+        self._set_text_value(row, column, control.time().toString("HH:mm"))
+        self._sync_daily_window_inspector()
+
+    def _daily_bind_row_events(self, row: int) -> None:
+        for column in range(self.table.columnCount()):
+            widget = self.table.cellWidget(row, column)
+            if widget is not None:
+                widget.installEventFilter(self)
+                if isinstance(widget, QComboBox) and column != self.COL_MODE and not widget.property("dailyInspectorBound"):
+                    widget.setProperty("dailyInspectorBound", True)
+                    widget.activated.connect(self._daily_inspector_table_activated)
+                if isinstance(widget, QComboBox) and not widget.property("dailySummaryBound"):
+                    widget.setProperty("dailySummaryBound", True)
+                    widget.currentIndexChanged.connect(self._queue_daily_summary)
+
+    def _daily_inspector_table_activated(self, *_args) -> None:
+        self._daily_bind_row_events(self.table.currentRow())
+        self._sync_daily_window_inspector()
+
+    def _queue_daily_summary(self, *_args) -> None:
+        timer = getattr(self, '_daily_summary_timer', None)
+        if timer is None or self._source_context_closed:
+            return
+        self._daily_summary_dirty = True
+        if not self._source_context_suspended and not timer.isActive():
+            timer.start(0)
+
+    def _daily_summary_selected(self, row, *_args) -> None:
+        if not 0 <= row < len(self._daily_summary_anchors):
+            return
+        canonical_row = self._daily_row_for_cell_widget(self._daily_summary_anchors[row], self.COL_SELECT)
+        if canonical_row < 0:
+            self._queue_daily_summary()
+            return
+        self.table.setCurrentCell(canonical_row, self.COL_START)
+
+    def _daily_summary_check(self, anchor, checked) -> None:
+        row = self._daily_row_for_cell_widget(anchor, self.COL_SELECT)
+        if row < 0:
+            self._queue_daily_summary()
+            return
+        checkbox = anchor.findChild(QCheckBox)
+        if checkbox is not None and checkbox.isEnabled():
+            checkbox.setChecked(checked)
+
+    def _daily_sync_summary_selection(self, *_args) -> None:
+        summary = getattr(self, 'daily_summary_table', None)
+        if summary is None:
+            return
+        row = self.table.currentRow()
+        anchor = self.table.cellWidget(row, self.COL_SELECT) if row >= 0 else None
+        desired = self._daily_summary_anchors.index(anchor) if anchor in self._daily_summary_anchors else -1
+        if summary.currentRow() == desired and (desired < 0 or bool(summary.selectedIndexes())):
+            return
+        with QSignalBlocker(summary):
+            if desired >= 0:
+                summary.selectRow(desired)
+            else:
+                summary.clearSelection()
+                summary.setCurrentCell(-1, -1)
+
+    def _refresh_daily_summary(self) -> None:
+        if self._source_context_closed or self._source_context_suspended:
+            return
+        summary = self.daily_summary_table
+        scroll = summary.verticalScrollBar().value()
+        records = []
+        for row in range(self.table.rowCount()):
+            anchor = self.table.cellWidget(row, self.COL_SELECT)
+            if not isinstance(anchor, QWidget):
+                continue
+            canonical = anchor.findChild(QCheckBox)
+            band = self._get_combo_value(row, self.COL_BAND)
+            freq = self._frequency_value(row) or 'Choose frequency…'
+            start = self._get_text_value(row, self.COL_START)
+            end = self._get_text_value(row, self.COL_END)
+            basis = 'Local' if self._show_local else 'UTC'
+            values = (self._get_combo_value(row, self.COL_DAY), self._get_combo_value(row, self.COL_GROUP),
+                      f'{band} · {freq}' if band else freq,
+                      f'{start}–{end} {basis}' if start and end else 'Choose start and end',
+                      self._get_combo_value(row, self.COL_MODE))
+            records.append((anchor, canonical, values))
+        projection = tuple((id(anchor), values, bool(canonical and canonical.isEnabled()))
+                           for anchor, canonical, values in records)
+        self._daily_summary_dirty = False
+        if projection == self._daily_summary_projection:
+            for index, (_anchor, canonical, _values) in enumerate(records):
+                wrapper = summary.cellWidget(index, 0)
+                checkbox = wrapper.findChild(QCheckBox) if wrapper is not None else None
+                if checkbox is not None:
+                    with QSignalBlocker(checkbox):
+                        checkbox.setChecked(canonical.isChecked() if canonical is not None else False)
+            self._daily_sync_summary_selection()
+            return
+        anchors = []
+        with QSignalBlocker(summary):
+            summary.setRowCount(0)
+            for anchor, canonical, values in records:
+                anchors.append(anchor)
+                index = summary.rowCount()
+                summary.insertRow(index)
+                wrapper = QWidget(summary)
+                layout = QHBoxLayout(wrapper)
+                layout.setContentsMargins(0, 0, 0, 0)
+                checkbox = ThemedCheckBox(wrapper)
+                checkbox.setAccessibleName(f"Select window {index + 1}")
+                checkbox.setEnabled(canonical is not None and canonical.isEnabled())
+                checkbox.setChecked(canonical.isChecked() if canonical is not None else False)
+                checkbox.toggled.connect(lambda checked, owner=anchor: self._daily_summary_check(owner, checked))
+                layout.addWidget(checkbox, 0, Qt.AlignCenter)
+                summary.setCellWidget(index, 0, wrapper)
+                for column, value in enumerate(values, 1):
+                    item = QTableWidgetItem(value)
+                    item.setToolTip('<qt>' + escape(value) + '</qt>')
+                    summary.setItem(index, column, item)
+            self._daily_summary_anchors = anchors
+            self._daily_summary_projection = projection
+        self._daily_sync_summary_selection()
+        summary.verticalScrollBar().setValue(scroll)
+        self._apply_schedule_table_height_hints()
+
+    def _daily_inspector_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.row() == self.table.currentRow() and item.column() in (self.COL_START, self.COL_END):
+            self._sync_daily_window_inspector()
+
+    def _daily_select_added_row(self) -> None:
+        if self.table.rowCount():
+            self.table.setCurrentCell(self.table.rowCount() - 1, self.COL_START)
+
+    def _daily_row_selection_key(self, row: int):
+        """Describe a row without persisting an artificial UI identity."""
+        if row < 0 or row >= self.table.rowCount():
+            return None
+        entry = self._active_row_to_utc(row, include_sop_overlay=True)
+        if entry is None:
+            entry, _sort_key = self._snapshot_active_entry_for_sort(row)
+        else:
+            entry = dict(entry)
+            entry["frequency"] = self._normalize_freq_text(entry.get("frequency", ""))
+        overlay = self._is_sop_overlay_row(row)
+        wrapper = self.table.cellWidget(row, self.COL_SELECT)
+        owner = ()
+        if overlay and isinstance(wrapper, QWidget):
+            owner = (str(wrapper.property("sop_overlay_source_key") or ""),
+                     int(wrapper.property("sop_overlay_profile_id") or 0),
+                     int(wrapper.property("sop_overlay_layer_id") or 0))
+        return overlay, owner, json.dumps(entry, sort_keys=True, default=str)
+
+    def _daily_capture_row_selection(self):
+        current = self.table.currentRow() if self.table.selectedIndexes() else -1
+        keys = [self._daily_row_selection_key(row) for row in range(self.table.rowCount())]
+        counts = {}
+        for key in keys:
+            counts[key] = counts.get(key, 0) + 1
+        unique = {key for key, count in counts.items() if key is not None and count == 1}
+        selected = keys[current] if 0 <= current < len(keys) and keys[current] in unique else None
+        checked = {key for row, key in enumerate(keys)
+                   if key in unique and self._get_checkbox_value(row, self.COL_SELECT)}
+        return selected, checked
+
+    def _daily_restore_row_selection(self, snapshot) -> None:
+        if not snapshot:
+            return
+        selected, checked = snapshot
+        keys = [self._daily_row_selection_key(row) for row in range(self.table.rowCount())]
+        counts = {}
+        for key in keys:
+            counts[key] = counts.get(key, 0) + 1
+        for row, key in enumerate(keys):
+            if key in checked and counts.get(key) == 1:
+                wrapper = self.table.cellWidget(row, self.COL_SELECT)
+                checkbox = wrapper.findChild(QCheckBox) if isinstance(wrapper, QWidget) else None
+                if checkbox is not None and checkbox.isEnabled():
+                    checkbox.setChecked(True)
+        if selected is not None and counts.get(selected) == 1:
+            self.table.setCurrentCell(keys.index(selected), self.COL_START)
+        else:
+            self.table.clearSelection()
+            self.table.setCurrentCell(-1, -1)
+        self._update_delete_button_state()
+        self._sync_daily_window_inspector()
+
+    def _daily_update_source_state(self, *_args) -> None:
+        if not hasattr(self, "daily_save_reason"):
+            return
+        index = self.schedule_source_combo.currentIndex()
+        text = self.schedule_source_combo.currentText().strip()
+        selected = self.schedule_source_combo.itemText(index).strip() if index >= 0 else ""
+        name_pending = index < 0 or text != selected
+        pending = self._dirty or name_pending or bool(getattr(self, '_source_name_dirty', False))
+        state = ('Loading schedule…' if self._destination_request is not None else
+                 'Saving changes…' if self._pending_source_save is not None else
+                 'Unsaved changes' if pending else 'Saved')
+        self.daily_source_state.setText(state)
+        self.save_btn.setEnabled(not pending and self.table.isEnabled() and not self._source_save_worker.busy)
+        self.daily_save_reason.setText(
+            "Save changes before continuing to Plan Builder." if pending else
+            "Continue in Plan Builder to review the plan and radio assignment."
+        )
+    def _fit_daily_source_choice(self) -> None:
+        combo = getattr(self, 'schedule_source_combo', None)
+        if combo is None or combo.lineEdit() is None:
+            return
+        edit = combo.lineEdit()
+        if edit.hasFocus():
+            return
+        metrics = combo.fontMetrics()
+        text_width = max(metrics.horizontalAdvance(combo.currentText()),
+                         metrics.horizontalAdvance('Name or select a daily schedule'))
+        padding = metrics.height() * 3
+        available = max(metrics.horizontalAdvance('M' * 10), self.width()
+                        - self.schedule_source_label.sizeHint().width()
+                        - self.daily_source_state.sizeHint().width() - padding * 2)
+        width = min(text_width + padding, metrics.horizontalAdvance('M' * 40), available)
+        combo.setMinimumWidth(width)
+        combo.setMaximumWidth(width)
+        edit.setCursorPosition(0)
+
+    def eventFilter(self, watched, event):
+        source_combo = getattr(self, 'schedule_source_combo', None)
+        if (source_combo is not None and watched in (source_combo, source_combo.lineEdit())
+                and event.type() == QEvent.FocusOut):
+            self._queue_daily_geometry_refresh()
+        if watched is getattr(self, "table", None) and event.type() == QEvent.EnabledChange:
+            self._sync_daily_window_inspector()
+            self._daily_update_source_state()
+        if event.type() in (QEvent.MouseButtonPress, QEvent.FocusIn) and isinstance(watched, QWidget):
+            if watched.parentWidget() is self.table.viewport():
+                index = self.table.indexAt(watched.mapTo(self.table.viewport(), QPoint(1, 1)))
+                if index.isValid() and index.row() != self.table.currentRow():
+                    self.table.setCurrentCell(index.row(), self.COL_START)
+        return super().eventFilter(watched, event)
+
+    def _arrange_daily_workspace(self, compact: bool) -> None:
+        self._daily_workspace_layout.setDirection(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
+        self._daily_workspace_layout.setStretch(0, 0 if compact else 3)
+        self._daily_workspace_layout.setStretch(1, 0 if compact else 2)
+        self._daily_workspace_layout.setStretch(2, 1 if compact else 0)
+        if compact:
+            self.daily_window_panel.setMaximumWidth(self.maximumWidth())
+        else:
+            self.daily_window_panel.setMaximumWidth(max(
+                self.daily_window_panel.sizeHint().width(),
+                self.daily_window_panel.minimumSizeHint().width(),
+                self.daily_window_panel.fontMetrics().horizontalAdvance("Regional coordination group with a long descriptive name"),
+            ))
+        self.schedule_source_combo.setMinimumWidth(0)
+        self.schedule_source_combo.setMaximumWidth(self.schedule_source_combo.fontMetrics().horizontalAdvance("M" * 40))
+        self._fit_daily_source_choice()
+        self._clear_grid_layout(self._daily_resource_filter_layout)
+        for row in self._daily_filter_pool:
+            while row.count():
+                row.takeAt(0)
+        self._daily_filter_rows.clear()
+        first = self._daily_filter_pool[0]
+        for widget in (self.resources_set_label, self.resources_set_combo, self.resources_filter_label, self.resources_group_filter):
+            first.addWidget(widget, 1 if widget is self.resources_group_filter else 0)
+        self._daily_resource_filter_layout.addLayout(first, 0, 0)
+        self._daily_filter_rows.append(first)
+        target = self._daily_filter_pool[1] if compact else first
+        for widget in (self.add_to_schedule_btn, self.resources_refresh_btn):
+            target.addWidget(widget)
+        if compact:
+            self._daily_resource_filter_layout.addLayout(target, 1, 0)
+            self._daily_filter_rows.append(target)
+        self._apply_daily_compact_table_sizing(compact=compact)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._queue_daily_geometry_refresh()
@@ -1026,12 +1731,24 @@ class DailyScheduleTab(QWidget):
 
     def _refresh_daily_geometry(self) -> None:
         self._daily_geometry_pending = False
+        metrics = self.daily_window_frequency.fontMetrics()
+        self.daily_window_frequency.setMinimumWidth(
+            metrics.horizontalAdvance('Choose frequency…') + metrics.height() * 3)
+        for field in (self.daily_window_start, self.daily_window_end):
+            field.setMinimumHeight(font_derived_widget_height(field))
+            field.setMinimumWidth(field.fontMetrics().horizontalAdvance('Not set')
+                                  + field.fontMetrics().height() * 3)
         self._responsive_layout_mode = ""
         self._update_daily_responsive_layout()
         self._apply_schedule_table_height_hints()
 
     def _daily_responsive_mode_for_width(self, width: int) -> str:
         try:
+            if getattr(self, "_daily_workspace_installed", False):
+                natural = self.daily_window_panel.sizeHint().width()
+                natural += self.table.fontMetrics().horizontalAdvance("M" * 64)
+                natural += self._daily_workspace_layout.spacing()
+                return "compact" if int(width) < natural else "wide"
             controls = [
                 self.time_toggle_btn, self.schedule_source_label,
                 self.save_source_btn, self.new_source_btn,
@@ -1097,6 +1814,9 @@ class DailyScheduleTab(QWidget):
             layout.addWidget(widget, row, col, row_span, col_span)
 
     def _arrange_daily_action_rows(self, *, compact: bool) -> None:
+        if getattr(self, "_daily_workspace_installed", False):
+            self._arrange_daily_workspace(compact)
+            return
         for grid in (self._daily_action_layout, self._daily_resource_filter_layout):
             self._clear_grid_layout(grid)
 
@@ -1211,11 +1931,11 @@ class DailyScheduleTab(QWidget):
                         # popup still fits long labels, while the closed
                         # editor must follow the cell through responsive
                         # resizes instead of imposing a long-label minimum.
-                        if col == self.COL_GROUP:
+                        if col in (self.COL_GROUP, self.COL_FREQ) and getattr(self, '_daily_workspace_installed', False):
                             editor.setProperty("fio_no_auto_fit", False)
                             fit_combo_box_to_contents(editor)
                             editor.setMinimumWidth(0)
-                            editor.setMinimumContentsLength(12)
+                            editor.setMinimumContentsLength(12 if col == self.COL_GROUP else 10)
                             editor.setProperty("fio_no_auto_fit", True)
                         else:
                             fit_combo_box_to_contents(editor)
@@ -1228,10 +1948,17 @@ class DailyScheduleTab(QWidget):
             )
             self.table.doItemsLayout()
             row_count = max(1, int(self.table.rowCount()))
-            visible_rows = max(4, min(row_count, 10))
-            self.table.setMaximumHeight(
-                item_view_height_for_rows(self.table, visible_rows=visible_rows)
-            )
+            visible_rows = max(4, min(row_count, 8))
+            table_height = item_view_height_for_rows(self.table, visible_rows=visible_rows)
+            self.table.setMinimumHeight(table_height)
+            self.table.setMaximumHeight(table_height)
+            if hasattr(self, 'daily_summary_table'):
+                metrics = self.daily_summary_table.fontMetrics()
+                self.daily_summary_table.setColumnWidth(3,
+                    metrics.horizontalAdvance('20M · Choose frequency…') + metrics.height() * 2)
+                summary_height = item_view_height_for_rows(self.daily_summary_table, visible_rows=visible_rows)
+                self.daily_summary_table.setMinimumHeight(summary_height)
+                self.daily_summary_table.setMaximumHeight(summary_height)
             self.resources_table.setMinimumHeight(
                 item_view_height_for_rows(
                     self.resources_table,
@@ -1242,17 +1969,86 @@ class DailyScheduleTab(QWidget):
             pass
 
     def _refresh_freqplanner_source_combo(self) -> None:
+        self._render_freqplanner_source_combo()
+        self._request_source_context()
+
+    def _cached_source_catalog(self):
+        if self._source_catalog_cache is not None:
+            return [dict(row) for row in self._source_catalog_cache]
+        return [dict(row) for row in (self.settings.get(HF_DAILY_SOURCE_SETS_KEY, []) or []) if isinstance(row, dict)]
+
+    def _request_source_context(self):
+        if self._source_context_closed or self._source_context_suspended:
+            return
+        self._source_context_generation += 1
+        self._pending_source_context = (self._source_context_generation,
+            str(getattr(self.settings, 'db_path', None) or settings_db_path()), deepcopy(self.settings.all()), self._pending_settings_context)
+        self._start_source_context()
+
+    def _start_source_context(self):
+        if (self._source_context_closed or self._source_context_suspended
+                or self._source_context_worker.busy or self._pending_source_context is None):
+            return
+        from freqinout.core.daily_workspace_context import read_daily_workspace_context
+        generation, path, settings, refresh_settings = self._pending_source_context
+        self._pending_source_context = None
+        args = (path, settings, True) if refresh_settings else (path, settings)
+        self._source_context_worker.submit(read_daily_workspace_context, args,
+            lambda result, error: self._on_source_context(generation, result, error, path))
+
+    def _refresh_workspace_context(self):
+        if self._background_initial_load and not self._initial_load_complete:
+            self._start_background_initial_load()
+        self._request_source_context()
+        self._request_sop_context()
+
+    def _on_source_context(self, generation, result, error, path=None):
+        if self._source_context_closed:
+            return
+        same_profile = path is None or path == str(getattr(self.settings, 'db_path', None) or settings_db_path())
+        if not self._source_context_suspended and generation == self._source_context_generation and same_profile:
+            if error is not None:
+                self.source_usage_label.setText('Source context unavailable. Use Refresh to retry; your draft is preserved.')
+            else:
+                self._source_catalog_cache = json.loads(result.catalog_json)
+                self._source_context_identity = result.profile_identity
+                self._source_usage_cache = dict(result.usage)
+                self.device_profiles = json.loads(result.devices_json)
+                self.operating_profiles = json.loads(result.operating_profiles_json)
+                if result.settings_json is not None:
+                    self.settings._data = json.loads(result.settings_json)
+                    self._pending_settings_context = False
+                    self.operating_groups = self._load_operating_groups()
+                    self._operating_groups_sig = self._snapshot_operating_groups(self.operating_groups)
+                    self._request_sop_context()
+                    previous_tracking = self._suspend_dirty_tracking
+                    self._suspend_dirty_tracking = True
+                    try:
+                        self._refresh_group_band_cells()
+                    finally:
+                        self._suspend_dirty_tracking = previous_tracking
+                self._source_context_revision += 1
+                if not getattr(self, '_source_save_ui_busy', False) and self._destination_request is None:
+                    self._render_freqplanner_source_combo(preserve=True)
+                    self._refresh_schedule_target_widgets()
+                self._refresh_schedule_resources(force=True)
+                self._start_selection_preference()
+        self._start_source_context()
+
+    def _render_freqplanner_source_combo(self, *, preserve=False) -> None:
         if not hasattr(self, "schedule_source_combo"):
             return
-        selected = selected_source_set_id(self.settings, SELECTED_HF_DAILY_SOURCE_SET_KEY)
+        selected = (self._selected_freqplanner_source_id() if preserve else
+                    selected_source_set_id(self.settings, SELECTED_HF_DAILY_SOURCE_SET_KEY))
+        prior_index = self.schedule_source_combo.currentIndex()
+        prior_text = self.schedule_source_combo.currentText()
+        name_pending = (getattr(self, '_source_name_dirty', False) or prior_index < 0
+                        or prior_text != self.schedule_source_combo.itemText(prior_index))
+        pending_name = prior_text if preserve and name_pending else None
         self.schedule_source_combo.blockSignals(True)
         self.schedule_source_combo.clear()
         self.schedule_source_combo.addItem("Active Daily Schedule", LIVE_SOURCE_SET_ID)
-        rows = source_sets_for_category(self.settings, HF_DAILY_SOURCE_SETS_KEY, HF_DAILY_SOURCE_CATEGORY)
-        if len({str(row.get('name') or '').strip().casefold() for row in rows}) < len(rows):
-            store = self.plan_context_service.store
-            rows = describe_duplicate_schedule_choices(rows, HF_DAILY_SOURCE_CATEGORY,
-                store.list_frequency_plans(), store.list_effective_assigned_plans(), store.list_device_profiles())
+        rows = self._cached_source_catalog()
         for row in rows:
             set_id = str(row.get("id") or "").strip()
             if set_id:
@@ -1267,29 +2063,29 @@ class DailyScheduleTab(QWidget):
             available = self.schedule_source_combo.screen().availableGeometry().width() - padding
             self.schedule_source_combo.view().setMinimumWidth(min(desired, available))
         idx = self.schedule_source_combo.findData(selected)
+        if idx < 0 and preserve and selected != LIVE_SOURCE_SET_ID:
+            self.schedule_source_combo.addItem('Current schedule · refresh required', selected)
+            idx = self.schedule_source_combo.count() - 1
         self.schedule_source_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        if pending_name is not None:
+            self.schedule_source_combo.setEditText(pending_name)
         self._editing_freqplanner_source_id = str(self.schedule_source_combo.currentData() or LIVE_SOURCE_SET_ID)
         self.schedule_source_combo.blockSignals(False)
+        if preserve and pending_name is None and not self._dirty:
+            self._saved_source_editor_name = self.schedule_source_combo.currentText()
+            self._fit_daily_source_choice()
         self._update_source_action_state()
         self._update_source_usage_label()
+        self._fit_daily_source_choice()
 
     def _update_source_usage_label(self) -> None:
         if not hasattr(self, "source_usage_label"):
             return
         set_id = self._selected_freqplanner_source_id()
         name = str(self.schedule_source_combo.currentText() or "Active Daily Schedule").strip()
-        try:
-            usage = plan_source_usage_summary(
-                self.plan_context_service.store,
-                category=HF_DAILY_SOURCE_CATEGORY,
-                set_id=set_id,
-                live_label="hf_daily",
-            )
-            usage_text = str(usage.get("text") or "").strip()
-        except Exception as exc:
-            log.debug("HF Daily: source usage summary skipped: %s", exc)
-            usage_text = "Usage: --"
-        self.source_usage_label.setText(f"<b>Editing:</b> {name or 'Daily schedule'} | {usage_text}")
+        usage_text = self._source_usage_cache.get(set_id, 'Loading source usage…')
+        self.source_usage_label.setTextFormat(Qt.PlainText)
+        self.source_usage_label.setText(f"Editing: {name or 'Daily schedule'} | {usage_text}")
         self.source_usage_label.setToolTip(
             "Named schedules stay linked to plans by default. Updating this source refreshes dependent plans after RF Guard review."
         )
@@ -1300,13 +2096,49 @@ class DailyScheduleTab(QWidget):
         set_id = str(self.schedule_source_combo.currentData() or "").strip()
         return set_id or str(getattr(self, "_editing_freqplanner_source_id", "") or LIVE_SOURCE_SET_ID)
 
+    def _remember_source_selection(self, selected):
+        self.settings._data[SELECTED_HF_DAILY_SOURCE_SET_KEY] = selected
+        self._pending_selection_preference = selected
+        self._start_selection_preference()
+
+    def _start_selection_preference(self):
+        if (self._source_context_closed or self._selection_preference_worker.busy
+                or self._pending_selection_preference is None or self._source_context_identity is None):
+            return
+        from freqinout.core.daily_workspace_context import remember_daily_source_selection
+        selected = self._pending_selection_preference
+        self._pending_selection_preference = None
+        self._selection_preference_worker.submit(remember_daily_source_selection,
+            (str(getattr(self.settings, 'db_path', None) or settings_db_path()), self._source_context_identity,
+             selected, self._persisted_source_selection), self._on_selection_preference)
+
+    def _on_selection_preference(self, result, error):
+        if self._source_context_closed:
+            return
+        if error is not None:
+            self._pending_selection_preference = None
+            if self._save_after_selection_preference:
+                self._save_after_selection_preference = False
+                self._set_source_save_busy(False)
+            self.source_usage_label.setText(f'Source opened; could not remember selection: {error}')
+            return
+        self._persisted_source_selection = result
+        self._start_selection_preference()
+        if self._save_after_selection_preference and not self._selection_preference_worker.busy:
+            self._save_after_selection_preference = False
+            self._set_source_save_busy(False)
+            self._on_save_freqplanner_source_clicked()
+
     def _update_source_action_state(self) -> None:
         set_id = self._selected_freqplanner_source_id()
         is_saved = bool(set_id and set_id != LIVE_SOURCE_SET_ID)
+        is_saved = is_saved and not getattr(self, '_source_save_ui_busy', False)
         if hasattr(self, "delete_source_btn"):
             self.delete_source_btn.setEnabled(is_saved)
         if hasattr(self, "rename_source_btn"):
             self.rename_source_btn.setEnabled(is_saved)
+        if hasattr(self, "_daily_update_source_state"):
+            self._daily_update_source_state()
 
     def _on_new_freqplanner_source_clicked(self) -> None:
         if not hasattr(self, "schedule_source_combo"):
@@ -1330,11 +2162,7 @@ class DailyScheduleTab(QWidget):
         self.schedule_source_combo.setCurrentIndex(-1)
         self.schedule_source_combo.setEditText(draft_name)
         self.schedule_source_combo.blockSignals(False)
-        self.settings.set(SELECTED_HF_DAILY_SOURCE_SET_KEY, LIVE_SOURCE_SET_ID)
-        try:
-            self.settings.save()
-        except Exception:
-            pass
+        self._remember_source_selection(LIVE_SOURCE_SET_ID)
         self._update_source_action_state()
         self._update_source_usage_label()
         line_edit = self.schedule_source_combo.lineEdit()
@@ -1342,31 +2170,54 @@ class DailyScheduleTab(QWidget):
             line_edit.setPlaceholderText("New HF Daily schedule name")
             line_edit.setFocus(Qt.OtherFocusReason)
         self._load_source_rows_into_table([])
-        self._refresh_freq_planner()
 
     def _on_freqplanner_source_selected(self, *_args: Any) -> None:
         if not hasattr(self, "schedule_source_combo"):
             return
         set_id = str(self.schedule_source_combo.currentData() or LIVE_SOURCE_SET_ID)
         previous_id = str(getattr(self, "_editing_freqplanner_source_id", "") or LIVE_SOURCE_SET_ID)
+        if self.schedule_source_combo.currentData() is None:
+            self._daily_update_source_state()  # An edited name is not a source load.
+            return
+        if getattr(self, '_source_save_ui_busy', False):
+            self._restore_source_choice(previous_id)
+            return
+        if set_id != LIVE_SOURCE_SET_ID and self._selected_freqplanner_source_row() is None:
+            self._restore_source_choice(previous_id)
+            self.source_usage_label.setText('This named schedule is unavailable. Refresh to retry; your current draft is preserved.')
+            return
         if set_id != previous_id and not self._confirm_discard_unsaved_source_load():
-            self.schedule_source_combo.blockSignals(True)
-            idx = self.schedule_source_combo.findData(previous_id)
-            self.schedule_source_combo.setCurrentIndex(idx if idx >= 0 else 0)
-            self.schedule_source_combo.blockSignals(False)
+            self._restore_source_choice(previous_id)
             self._update_source_action_state()
             self._update_source_usage_label()
             return
+        if set_id == previous_id:
+            self._daily_update_source_state()
+            return
+        if self._background_readers and set_id == LIVE_SOURCE_SET_ID:
+            if self.request_plan_source_load('hf-daily-selected', set_id, confirm_discard=False):
+                self._destination_request.update(workspace_editor=True, previous_source_id=previous_id)
+            else:
+                self._restore_source_choice(previous_id)
+            return
         self._editing_freqplanner_source_id = set_id
-        self.settings.set(SELECTED_HF_DAILY_SOURCE_SET_KEY, set_id)
         self._update_source_action_state()
         self._update_source_usage_label()
-        try:
-            self.settings.save()
-        except Exception:
-            pass
         self._load_selected_freqplanner_source_now()
-        self._refresh_freq_planner()
+        self._remember_source_selection(set_id)
+
+    def _restore_source_choice(self, source_id):
+        blocked = self.schedule_source_combo.blockSignals(True)
+        try:
+            index = self.schedule_source_combo.findData(source_id)
+            if index < 0:
+                self.schedule_source_combo.addItem('Current schedule', source_id)
+                index = self.schedule_source_combo.count() - 1
+            self.schedule_source_combo.setCurrentIndex(index)
+            if getattr(self, '_source_name_dirty', False):
+                self.schedule_source_combo.setEditText(getattr(self, '_source_draft_name', ''))
+        finally:
+            self.schedule_source_combo.blockSignals(blocked)
 
     def _selected_freqplanner_source_row(self) -> Optional[Dict[str, Any]]:
         if not hasattr(self, "schedule_source_combo"):
@@ -1374,12 +2225,7 @@ class DailyScheduleTab(QWidget):
         set_id = str(self.schedule_source_combo.currentData() or "").strip()
         if not set_id:
             set_id = str(getattr(self, "_editing_freqplanner_source_id", "") or LIVE_SOURCE_SET_ID)
-        return source_set_row_by_id_for_category(
-            self.settings,
-            HF_DAILY_SOURCE_SETS_KEY,
-            HF_DAILY_SOURCE_CATEGORY,
-            set_id,
-        )
+        return next((dict(row) for row in self._cached_source_catalog() if str(row.get('id') or '') == set_id), None)
 
     def _current_freqplanner_source_name(self) -> str:
         if not hasattr(self, "schedule_source_combo"):
@@ -1458,7 +2304,7 @@ class DailyScheduleTab(QWidget):
         self._apply_schedule_table_height_hints()
 
     def _confirm_discard_unsaved_source_load(self) -> bool:
-        if not bool(getattr(self, "_dirty", False)):
+        if not (bool(getattr(self, "_dirty", False)) or bool(getattr(self, '_source_name_dirty', False))):
             return True
         response = QMessageBox.question(
             self,
@@ -1472,19 +2318,32 @@ class DailyScheduleTab(QWidget):
     def _load_selected_freqplanner_source_now(self) -> None:
         row = self._selected_freqplanner_source_row()
         if row is None:
-            self._load_schedule()
+            if self._selected_freqplanner_source_id() == LIVE_SOURCE_SET_ID:
+                if self._background_readers:
+                    if self.request_plan_source_load('hf-daily-selected', LIVE_SOURCE_SET_ID):
+                        self._destination_request['workspace_editor'] = True
+                else:
+                    self._load_schedule()
+            else:
+                self.source_usage_label.setText('This named schedule is unavailable. Refresh to retry; the current draft is preserved.')
             return
         self._load_source_rows_into_table([dict(item) for item in row.get("rows", []) if isinstance(item, dict)])
 
     def request_plan_source_load(
         self, request_id: str, source_id: str, target: Optional[Dict[str, Any]] = None,
+        *, confirm_discard: bool = True,
     ) -> bool:
         """Load an exact Plan Builder source asynchronously without persisting selection."""
         request_id = str(request_id or "").strip()
         source_id = str(source_id or "").strip()
         if not request_id or not source_id:
             return False
-        if not self._confirm_discard_unsaved_source_load():
+        if self._source_save_worker.busy or self._pending_source_save is not None:
+            self.plan_destination_load_finished.emit({'request_id': request_id, 'source_id': source_id,
+                'ok': False, 'loaded': False, 'target_found': False,
+                'error': 'Wait for the current schedule save before loading another source.'})
+            return False
+        if confirm_discard and not self._confirm_discard_unsaved_source_load():
             self.plan_destination_load_finished.emit({
                 "request_id": request_id, "source_id": source_id, "ok": False,
                 "loaded": False, "cancelled": True, "target_found": False,
@@ -1495,7 +2354,7 @@ class DailyScheduleTab(QWidget):
         self._destination_generation += 1
         generation = self._destination_generation
         try:
-            settings_data = self.settings.all()
+            settings_data = deepcopy(self.settings.all())
         except Exception:
             settings_data = {}
         db_path = self._db_path()
@@ -1505,15 +2364,28 @@ class DailyScheduleTab(QWidget):
             "db_path": str(db_path), "settings": settings_data,
             "primary_db_path": str(getattr(self.settings, "_config_path", None) or settings_db_path()),
         }
-        task = _DailyDestinationTask(request, _read_daily_plan_source)
-        task.signals.finished.connect(self._complete_plan_source_load)
         self._destination_request = request
-        self._destination_task = task
-        self.table.setEnabled(False)
-        if hasattr(self, "schedule_source_combo"):
-            self.schedule_source_combo.setEnabled(False)
-        QThreadPool.globalInstance().start(task)
+        self._pending_destination_read = (request, _read_daily_plan_source)
+        self._set_source_save_busy(True)
+        self.save_source_btn.setText('Loading schedule…')
+        self._start_destination_read()
         return True
+
+    def _start_destination_read(self):
+        if self._source_context_closed or self._destination_worker.busy or self._pending_destination_read is None:
+            return
+        request, loader = self._pending_destination_read
+        self._pending_destination_read = None
+        self._destination_worker.submit(_load_daily_source_request, (deepcopy(request), loader),
+            lambda result, error: self._on_destination_read(request, result, error))
+
+    def _on_destination_read(self, request, result, error):
+        if self._source_context_closed:
+            return
+        if error is not None:
+            result = {**request, 'ok': False, 'error': str(error)}
+        self._complete_plan_source_load(result)
+        self._start_destination_read()
 
     def cancel_plan_destination_load(self, request_id: Optional[str] = None) -> bool:
         pending = self._destination_request
@@ -1524,9 +2396,10 @@ class DailyScheduleTab(QWidget):
         self._destination_generation += 1
         self._destination_request = None
         self._destination_task = None
-        self.table.setEnabled(True)
-        if hasattr(self, "schedule_source_combo"):
-            self.schedule_source_combo.setEnabled(True)
+        self._pending_destination_read = None
+        if pending.get('previous_source_id'):
+            self._restore_source_choice(pending['previous_source_id'])
+        self._set_source_save_busy(False)
         return True
 
     def _complete_plan_source_load(self, result: Dict[str, Any]) -> None:
@@ -1537,10 +2410,13 @@ class DailyScheduleTab(QWidget):
             return
         self._destination_request = None
         self._destination_task = None
-        self.table.setEnabled(True)
-        if hasattr(self, "schedule_source_combo"):
-            self.schedule_source_combo.setEnabled(True)
+        self._set_source_save_busy(False)
         if not result.get("ok"):
+            if pending.get('previous_source_id'):
+                self._restore_source_choice(pending['previous_source_id'])
+            self.source_usage_label.setTextFormat(Qt.PlainText)
+            self.source_usage_label.setText(str(result.get('error') or 'Could not load this schedule.') +
+                ' Current edits remain available. Use Refresh to retry.')
             self.plan_destination_load_finished.emit({
                 "request_id": result.get("request_id"), "source_id": result.get("source_id"),
                 "ok": False, "loaded": False, "target_found": False,
@@ -1552,9 +2428,11 @@ class DailyScheduleTab(QWidget):
         rows = [dict(row) for row in result.get("rows", []) if isinstance(row, dict)]
         self._load_source_rows_into_table(rows)
         self._initial_load_complete = True
-        self._plan_destination_loaded = True
+        self._plan_destination_loaded = not (pending.get('workspace_initial', False) or pending.get('workspace_editor', False))
         source_id = str(result.get("source_id") or "")
         self._editing_freqplanner_source_id = source_id
+        if pending.get('workspace_editor'):
+            self._remember_source_selection(source_id)
         if hasattr(self, "schedule_source_combo"):
             self.schedule_source_combo.blockSignals(True)
             self.schedule_source_combo.clear()
@@ -1581,7 +2459,12 @@ class DailyScheduleTab(QWidget):
             self._update_source_action_state()
             source_label = str(self.schedule_source_combo.currentText() or "Active Daily Schedule")
             if hasattr(self, "source_usage_label"):
-                self.source_usage_label.setText(f"<b>Editing:</b> {source_label} | Usage: --")
+                self.source_usage_label.setTextFormat(Qt.PlainText)
+                self.source_usage_label.setText(f"Editing: {source_label} | Loading source usage…")
+            self._saved_source_editor_name = self.schedule_source_combo.currentText()
+        self._source_catalog_cache = [dict(row) for row in result.get('catalog', []) if isinstance(row, dict)]
+        self._request_source_context()
+        self._request_sop_context()
         request_id = str(result.get("request_id") or "")
         self._destination_focus_targets[request_id] = {
             "target": dict(result.get("target") or {}),
@@ -1604,6 +2487,8 @@ class DailyScheduleTab(QWidget):
             return None
         matches = []
         for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
             try:
                 id_match = row_id in (None, "") or int(row.get("source_row_id") or 0) == int(row_id)
             except (TypeError, ValueError):
@@ -1612,7 +2497,10 @@ class DailyScheduleTab(QWidget):
                 resource_match = resource_id in (None, "") or int(row.get("resource_id") or 0) == int(resource_id)
             except (TypeError, ValueError):
                 resource_match = False
-            key_match = not source_key or str(row.get("source_key") or "").strip() == source_key
+            try:
+                key_match = not source_key or (canonical_source_key(row, "HF") == source_key and source_handoff_context_matches(row, target, "HF"))
+            except (TypeError, ValueError):
+                key_match = False
             if id_match and resource_match and key_match:
                 matches.append(index)
         return matches[0] if len(matches) == 1 else None
@@ -1629,7 +2517,7 @@ class DailyScheduleTab(QWidget):
         return True
 
     def _sync_selected_freqplanner_source_table(self) -> None:
-        if bool(getattr(self, "_dirty", False)):
+        if bool(getattr(self, "_dirty", False)) or bool(getattr(self, '_source_name_dirty', False)):
             return
         row = self._selected_freqplanner_source_row()
         if row is None:
@@ -1697,6 +2585,11 @@ class DailyScheduleTab(QWidget):
 
     def _commit_active_table_editor(self) -> None:
         """Ask Qt to commit an in-progress table edit without pumping events."""
+        for column, name in ((self.COL_START, 'daily_window_start'), (self.COL_END, 'daily_window_end')):
+            control = getattr(self, name, None)
+            if control is not None and column in getattr(self, '_daily_inspector_time_edits', {}):
+                control.interpretText()
+                self._daily_inspector_time(column, control)
         fw = QApplication.focusWidget()
         if fw is None or not self.table.isAncestorOf(fw):
             return
@@ -1789,6 +2682,12 @@ class DailyScheduleTab(QWidget):
     def _on_save_freqplanner_source_clicked(self) -> None:
         if self._source_save_worker.busy:
             return
+        if self._selection_preference_worker.busy:
+            self._save_after_selection_preference = True
+            self._set_source_save_busy(True)
+            self.save_source_btn.setText('Preparing save…')
+            return
+        self._pending_selection_preference = None  # Explicit Save owns the selected source key.
         try:
             rows = self._source_rows_for_freqplanner_snapshot()
         except ValueError as exc:
@@ -1817,6 +2716,7 @@ class DailyScheduleTab(QWidget):
             self._finish_source_save_cancelled()
 
     def _set_source_save_busy(self, busy: bool) -> None:
+        self._source_save_ui_busy = bool(busy)
         save_button = getattr(self, "save_source_btn", None)
         if busy:
             self._save_busy_control_states = []
@@ -1830,6 +2730,9 @@ class DailyScheduleTab(QWidget):
             "save_source_btn", "save_btn", "new_source_btn", "rename_source_btn", "delete_source_btn",
             "add_row_btn", "del_row_btn", "move_to_resources_btn", "resources_resolve_btn", "time_toggle_btn",
             "_plan_assignment_return_btn",
+            "add_to_schedule_btn", "resources_refresh_btn", "resources_delete_btn",
+            "add_selected_resource_action", "add_filtered_resource_action", "add_to_schedule_default_action",
+            "import_export_btn", "daily_more_btn", "show_sop_overlay_chk",
         )
         for name in names:
             button = getattr(self, name, None)
@@ -1934,6 +2837,9 @@ class DailyScheduleTab(QWidget):
         rows = pending["rows"]
         self._finish_source_save_ui()
         saved_id = str(saved.get("id") or "")
+        if saved_id:
+            self._persisted_source_selection = saved_id
+            self.settings._data[SELECTED_HF_DAILY_SOURCE_SET_KEY] = saved_id
         if hasattr(self, "schedule_source_combo") and saved_id:
             idx = self.schedule_source_combo.findData(saved_id)
             if idx < 0:
@@ -1945,7 +2851,8 @@ class DailyScheduleTab(QWidget):
             self._editing_freqplanner_source_id = saved_id
             self._update_source_action_state()
             if hasattr(self, "source_usage_label"):
-                self.source_usage_label.setText(f"<b>Editing:</b> {self.schedule_source_combo.currentText()} | Usage: --")
+                self.source_usage_label.setTextFormat(Qt.PlainText)
+                self.source_usage_label.setText(f"Editing: {self.schedule_source_combo.currentText()} | Loading source usage…")
         self._load_source_rows_into_table(rows)
         self._pending_source_save = None
         self._complete_source_save_notification(saved, rows, updated, warning)
@@ -2190,6 +3097,14 @@ class DailyScheduleTab(QWidget):
             {self.RES_COL_GROUP, self.RES_COL_CONFLICT},
         )
         self._size_daily_group_column(compact=compact)
+        if compact and not show_all:
+            metrics = self.table.fontMetrics()
+            header = self.table.horizontalHeader()
+            header.setSectionResizeMode(self.COL_FREQ, QHeaderView.Interactive)
+            label = self.table.horizontalHeaderItem(self.COL_FREQ).text()
+            self.table.setColumnWidth(self.COL_FREQ,
+                max(metrics.horizontalAdvance(label), metrics.horizontalAdvance('000.000000'))
+                + metrics.horizontalAdvance('MMM'))
         self._apply_schedule_table_height_hints()
 
     def _load_operating_groups(self) -> List[Dict]:
@@ -2206,7 +3121,8 @@ class DailyScheduleTab(QWidget):
 
     def _setup_sop_panel_timer(self) -> None:
         self._sop_panel_timer = QTimer(self)
-        self._sop_panel_timer.timeout.connect(lambda: self._refresh_sop_profiles_panel(force=False))
+        self._sop_panel_timer.timeout.connect(self._request_sop_context if self._background_readers else
+            lambda: self._refresh_sop_profiles_panel(force=False))
         self._sop_panel_timer.timeout.connect(lambda: self._refresh_schedule_resources(force=False))
         self._sop_panel_timer.timeout.connect(self._refresh_sop_overlay_rows_in_table)
 
@@ -2569,6 +3485,7 @@ class DailyScheduleTab(QWidget):
                     "mode": str(row.get("mode") or ""),
                     "band": str(row.get("band") or ""),
                     "frequency": str(row.get("frequency") or ""),
+                    "operating_group_frequency_key": str(row.get('operating_group_frequency_key') or ''),
                     "start_utc": str(row.get("start_utc") or ""),
                     "end_utc": str(row.get("end_utc") or ""),
                     "auto_tune": bool(row.get("auto_tune", False)),
@@ -3129,6 +4046,12 @@ class DailyScheduleTab(QWidget):
         return rows
 
     def _refresh_sop_profiles_panel(self, *, force: bool = False, theme: Optional[Dict[str, str]] = None) -> None:
+        if self._sop_context_error:
+            self.sop_profile_summary_label.setTextFormat(Qt.PlainText)
+            self.sop_profile_summary_label.setText('SOP status needs refresh. Last loaded results may be outdated. '
+                + self._sop_context_error + ' Use More → Refresh context.')
+            self.sop_runtime_box.setVisible(True)
+            return
         if theme is None:
             theme = resolve_theme(self.settings)
         now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
@@ -3195,6 +4118,9 @@ class DailyScheduleTab(QWidget):
         self.sop_runtime_box.setMaximumHeight(max(0, self.fontMetrics().lineSpacing() * 6 + 36))
 
     def _on_toggle_sop_profile_active(self, profile_id: int, active: bool) -> None:
+        if self._sop_context_error:
+            QMessageBox.information(self, 'Refresh SOP status', 'Use More → Refresh context before changing this SOP.')
+            return
         try:
             profile_id = int(profile_id or 0)
             if profile_id <= 0:
@@ -3363,7 +4289,7 @@ class DailyScheduleTab(QWidget):
 
     def _load_saved_schedule_resource_rows(self) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
-        schedules = source_sets_for_category(self.settings, HF_DAILY_SOURCE_SETS_KEY, HF_DAILY_SOURCE_CATEGORY)
+        schedules = self._cached_source_catalog()
         for schedule in schedules:
             schedule_id = str(schedule.get("id") or "").strip()
             schedule_name = str(schedule.get("name") or schedule_id or "Saved Schedule").strip()
@@ -3688,10 +4614,7 @@ class DailyScheduleTab(QWidget):
         )
 
     def _refresh_schedule_resources(self, *, force: bool = False) -> None:
-        token = (
-            self._safe_mtime(self._db_path()),
-            self._safe_mtime(self._nets_db_path()),
-        )
+        token = (self._source_context_revision,)
         if force or self._schedule_resource_token != token:
             self._schedule_resource_rows = self._load_schedule_resource_rows()
             self._schedule_resource_token = token
@@ -3775,6 +4698,13 @@ class DailyScheduleTab(QWidget):
         if self._schedule_resource_view_token == view_token:
             self._update_resource_action_state()
             return
+        checked = {str(box.property('source_key') or '') for box in self.resources_table.findChildren(QCheckBox) if box.isChecked()}
+        selected = {str(self.resources_table.item(index.row(), self.RES_COL_SET).data(Qt.UserRole) or '')
+                    for index in self.resources_table.selectionModel().selectedRows()
+                    if self.resources_table.item(index.row(), self.RES_COL_SET) is not None}
+        prior_rows = {self._resource_source_key(row): (self._schedule_resource_key(row), str(row.get('updated_utc') or ''))
+                      for row in self._resource_view_rows}
+        old_scroll = self.resources_table.verticalScrollBar().value()
         rows: List[Dict[str, Any]] = []
         for row in self._schedule_resource_rows:
             resource_set = str(row.get("resource_set") or "Custom").strip() or "Custom"
@@ -3816,12 +4746,17 @@ class DailyScheduleTab(QWidget):
             r = self.resources_table.rowCount()
             self.resources_table.insertRow(r)
             source_key = self._resource_source_key(row)
+            same_row = prior_rows.get(source_key) == (self._schedule_resource_key(row), str(row.get('updated_utc') or ''))
+            if not same_row:
+                checked.discard(source_key)
+                selected.discard(source_key)
             select_wrap = QWidget()
             select_layout = QHBoxLayout(select_wrap)
             select_layout.setContentsMargins(0, 0, 0, 0)
             select_layout.setAlignment(Qt.AlignCenter)
             select_chk = QCheckBox()
             select_chk.setProperty("source_key", source_key)
+            select_chk.setChecked(source_key in checked)
             select_chk.stateChanged.connect(lambda _=None: self._update_resource_action_state())
             select_layout.addWidget(select_chk)
             self.resources_table.setCellWidget(r, self.RES_COL_SELECT, select_wrap)
@@ -3857,6 +4792,13 @@ class DailyScheduleTab(QWidget):
                     item.setToolTip(raw_updated if raw_updated else "No saved timestamp available.")
                 self.resources_table.setItem(r, c, item)
         self.resources_table.setSortingEnabled(True)
+        from PySide6.QtCore import QItemSelectionModel
+        for row in range(self.resources_table.rowCount()):
+            item = self.resources_table.item(row, self.RES_COL_SET)
+            if item is not None and str(item.data(Qt.UserRole) or '') in selected:
+                self.resources_table.selectionModel().select(self.resources_table.model().index(row, self.RES_COL_SET),
+                    QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        self.resources_table.verticalScrollBar().setValue(old_scroll)
         self._schedule_resource_view_token = view_token
         self._update_schedule_resources_empty_state()
         self._update_resource_action_state()
@@ -3930,7 +4872,7 @@ class DailyScheduleTab(QWidget):
             )
         )
         can_resolve = has_active_conflicts or has_resource_conflicts
-        self.resources_resolve_btn.setVisible(can_resolve)
+        self.resources_resolve_btn.setVisible(can_resolve and not getattr(self, '_daily_workspace_installed', False))
         self.resources_resolve_btn.setEnabled(can_resolve)
         self.resources_resolve_btn.setStyleSheet(button_style("eligible_warning" if can_resolve else "muted", theme))
         self.resources_resolve_btn.setToolTip(
@@ -3944,6 +4886,11 @@ class DailyScheduleTab(QWidget):
             "Delete selected HF library rows. SOP rows are managed in SOP Builder."
         )
         self.resources_refresh_btn.setStyleSheet(button_style("muted", theme))
+        if getattr(self, '_source_save_ui_busy', False):
+            for control in (self.add_to_schedule_btn, self.add_selected_resource_action,
+                            self.add_filtered_resource_action, self.add_to_schedule_default_action,
+                            self.resources_resolve_btn, self.resources_delete_btn, self.resources_refresh_btn):
+                control.setEnabled(False)
 
     def _selected_resource_rows(self) -> List[Dict[str, Any]]:
         checked_keys: set[str] = set()
@@ -4426,6 +5373,8 @@ class DailyScheduleTab(QWidget):
         QMessageBox.information(self, "SOP Layer", detail)
 
     def _apply_resources(self, resources: List[Dict[str, Any]], *, origin: str) -> None:
+        if getattr(self, '_source_save_ui_busy', False):
+            return
         self._add_resources_to_schedule(resources, origin=origin)
 
     def _add_resources_default(self) -> None:
@@ -5530,6 +6479,10 @@ class DailyScheduleTab(QWidget):
             return
         if show_all is None:
             show_all = bool(getattr(self, "view_edit_btn", None) and self.view_edit_btn.isChecked())
+        if hasattr(self, 'daily_summary_table'):
+            self.table.setVisible(bool(show_all))
+            self.daily_summary_table.setVisible(not show_all)
+            self._queue_daily_summary()
         for col in range(self.table.columnCount()):
             self.table.setColumnHidden(col, not show_all and col not in self.COMPACT_VISIBLE_COLUMNS)
         self._apply_daily_compact_table_sizing(
@@ -6195,7 +7148,7 @@ class DailyScheduleTab(QWidget):
             )
         )
         return (
-            self._safe_mtime(self._db_path()),
+            self._sop_context_revision if self._background_readers else self._safe_mtime(self._db_path()),
             self._rows_signature(self._collect_rows_for_signature()),
             self._operating_groups_sig,
             profile_sig,
@@ -6371,6 +7324,7 @@ class DailyScheduleTab(QWidget):
 
         plural = "s" if len(rows) != 1 else ""
         self.sop_overlay_summary_label.setText(
+            ('Last loaded results · refresh required. ' if self._sop_context_error else '') +
             f"Showing {len(rows)} projected HF/SOP runtime segment{plural} for the next 7 days. Read-only."
         )
         sort_header = self.sop_overlay_table.horizontalHeader()
@@ -6875,7 +7829,9 @@ class DailyScheduleTab(QWidget):
             d["end_utc"] = end_loc
         return d
 
-    def _rebuild_from_raw(self):
+    def _rebuild_from_raw(self, *, selection_snapshot=None):
+        if selection_snapshot is None:
+            selection_snapshot = self._daily_capture_row_selection()
         self._suspend_dirty_tracking = True
         try:
             self.table.setRowCount(0)
@@ -6896,8 +7852,10 @@ class DailyScheduleTab(QWidget):
         self._highlight_time_conflicts()
         self._update_resource_action_state()
         self._refresh_sop_overlay_rows_in_table()
+        self._daily_restore_row_selection(selection_snapshot)
 
     def _toggle_time_view(self):
+        selection_snapshot = self._daily_capture_row_selection()
         was_dirty = bool(self._dirty)
         if was_dirty:
             rows_utc = self._collect_current_hf_rows_utc()
@@ -6906,7 +7864,7 @@ class DailyScheduleTab(QWidget):
                 return
             self._raw_schedule = rows_utc
         self._show_local = not self._show_local
-        self._rebuild_from_raw()
+        self._rebuild_from_raw(selection_snapshot=selection_snapshot)
         self._set_dirty(was_dirty)
         self._update_suspend_state()
         self._populate_schedule_resources_table()
@@ -6951,18 +7909,13 @@ class DailyScheduleTab(QWidget):
     # --------- Suspend (shared across tabs) --------- #
 
     def _get_suspend_until(self) -> Optional[datetime.datetime]:
-        try:
-            if hasattr(self.settings, "reload"):
-                self.settings.reload()
-        except Exception:
-            pass
-        return get_suspend_until(self.settings)
+        return get_suspend_until(self.settings, allow_reload=False)
 
     def _set_suspend_until(self, dt: Optional[datetime.datetime]) -> None:
         set_suspend_until(self.settings, dt)
 
     def _suspend_active(self) -> bool:
-        return suspend_active(self.settings)
+        return bool(suspend_snapshot(self.settings, allow_reload=False).get('active'))
 
     def _scheduler_enabled(self) -> bool:
         return scheduler_enabled(self.settings)
@@ -7037,12 +7990,10 @@ class DailyScheduleTab(QWidget):
             return
 
         if not isinstance(snapshot, dict):
-            snapshot = suspend_snapshot(self.settings)
+            snapshot = suspend_snapshot(self.settings, allow_reload=False)
         if snapshot.get("active"):
             self._set_suspend_button(True, remaining_sec=snapshot.get("remaining_sec"))
         else:
-            if snapshot.get("until"):
-                resume_schedule_hold(self.window(), self.settings)
             self._set_suspend_button(False)
         self._update_qsy_button_enabled()
 
@@ -7062,6 +8013,11 @@ class DailyScheduleTab(QWidget):
         """
         Refresh operating groups/QSY options when settings are saved.
         """
+        if self._background_readers:
+            self._pending_settings_context = True
+            self._request_source_context()
+            self._request_sop_context()
+            return
         try:
             self.plan_context_label.invalidate_context()
             self.plan_context_label.refresh_context(refresh=True)
@@ -7094,6 +8050,9 @@ class DailyScheduleTab(QWidget):
         self._refresh_schedule_resources(force=True)
 
     def on_sop_data_changed(self) -> None:
+        if self._background_readers:
+            self._request_sop_context()
+            return
         if not self.isVisible():
             self._schedule_resource_token = None
             self._last_sop_panel_refresh_ts = 0.0
@@ -7104,6 +8063,16 @@ class DailyScheduleTab(QWidget):
         self._refresh_schedule_resources(force=True)
 
     def on_tab_activated(self) -> None:
+        if self._source_context_suspended or self._source_context_closed:
+            return
+        self._request_source_context()
+        if self._background_readers:
+            if self._background_initial_load and not self._initial_load_complete:
+                self._start_background_initial_load()
+            self._request_sop_context()
+            self._update_header_title()
+            self._update_suspend_state()
+            return
         if self._destination_request is not None:
             return
         if self._plan_destination_loaded:
@@ -7144,17 +8113,48 @@ class DailyScheduleTab(QWidget):
 
     def set_tab_active(self, active: bool) -> None:
         self._active = bool(active)
+        self._source_context_suspended = not self._active
         if self._active:
+            if self._daily_summary_dirty:
+                self._queue_daily_summary()
             if self._clock_timer and not self._clock_timer.isActive():
                 self._clock_timer.start(1000)
             if self._sop_panel_timer and not self._sop_panel_timer.isActive():
                 self._sop_panel_timer.start(30_000)
             QTimer.singleShot(0, self.on_tab_activated)
             return
+        self._source_context_generation += 1
+        self._daily_summary_timer.stop()
+        self._pending_source_context = None
+        pending = self._destination_request
+        if pending is not None and (pending.get('workspace_initial') or pending.get('workspace_editor')):
+            self.cancel_plan_destination_load()
+        self._sop_context_generation += 1
+        self._pending_sop_context = None
         if self._clock_timer and self._clock_timer.isActive():
             self._clock_timer.stop()
         if self._sop_panel_timer and self._sop_panel_timer.isActive():
             self._sop_panel_timer.stop()
+
+    def closeEvent(self, event):
+        self.cancel_plan_destination_load()
+        self._source_context_closed = True
+        self._daily_summary_timer.stop()
+        self._source_context_generation += 1
+        self._pending_source_context = None
+        self._source_context_worker.close()
+        self._pending_destination_read = None
+        self._destination_worker.close()
+        self._pending_selection_preference = None
+        self._selection_preference_worker.close()
+        self._sop_context_generation += 1
+        self._pending_sop_context = None
+        self._sop_context_worker.close()
+        if self._clock_timer:
+            self._clock_timer.stop()
+        if self._sop_panel_timer:
+            self._sop_panel_timer.stop()
+        super().closeEvent(event)
 
     def _on_suspend_clicked(self):
         if self._suspend_active():
@@ -7191,7 +8191,10 @@ class DailyScheduleTab(QWidget):
         if hasattr(self, "rename_source_btn"):
             self.rename_source_btn.setStyleSheet(button_style("muted", theme))
         if hasattr(self, "save_source_btn"):
-            self.save_source_btn.setStyleSheet(button_style("info", theme))
+            self.save_source_btn.setStyleSheet(button_style("primary", theme))
+        if hasattr(self, "daily_more_btn"):
+            self.daily_more_btn.setStyleSheet(button_style("secondary", theme))
+            self.daily_library_btn.setStyleSheet(button_style("secondary", theme))
         if hasattr(self, "delete_source_btn"):
             self.delete_source_btn.setStyleSheet(button_style("danger", theme))
         if hasattr(self, "view_edit_btn"):
@@ -7259,6 +8262,7 @@ class DailyScheduleTab(QWidget):
                     "mode": str(row.get("mode") or ""),
                     "band": str(row.get("band") or ""),
                     "frequency": str(row.get("frequency") or ""),
+                    "operating_group_frequency_key": str(row.get("operating_group_frequency_key") or ""),
                     "start_utc": str(row.get("start_utc") or ""),
                     "end_utc": str(row.get("end_utc") or ""),
                     "auto_tune": bool(row.get("auto_tune", False)),
@@ -7277,9 +8281,20 @@ class DailyScheduleTab(QWidget):
             "Save or update this named HF Daily schedule, then select it in Plan Builder with Nets and SOP layers for RF Guard assignment."
         )
 
-    def _set_dirty(self, dirty: bool) -> None:
+    def _set_dirty(self, dirty: bool, *, remember_clean: bool = True) -> None:
         self._dirty = bool(dirty)
+        if not dirty and remember_clean:
+            self._saved_incomplete_rows_signature = self._incomplete_rows_signature()
+            combo = getattr(self, 'schedule_source_combo', None)
+            text = combo.currentText() if combo is not None else ''
+            new_name = combo is not None and combo.currentIndex() < 0
+            self._source_name_dirty = bool(new_name and text.strip())
+            self._saved_source_editor_name = '' if new_name else text
+            if new_name:
+                self._source_draft_name = text
         self._refresh_save_button_state()
+        if hasattr(self, "daily_save_reason"):
+            self._daily_update_source_state()
 
     def _mark_dirty(self, *_args) -> None:
         if self._suspend_dirty_tracking:
@@ -7287,9 +8302,36 @@ class DailyScheduleTab(QWidget):
         self._invalidate_active_schedule_views()
         try:
             current_sig = self._rows_signature(self._collect_rows_for_signature())
-            self._set_dirty(current_sig != self._saved_rows_signature)
+            incomplete = self._incomplete_rows_signature()
+            self._set_dirty(bool(self._daily_inspector_time_edits) or current_sig != self._saved_rows_signature or
+                incomplete != getattr(self, '_saved_incomplete_rows_signature', incomplete), remember_clean=False)
         except Exception:
             self._set_dirty(True)
+        self._queue_daily_summary()
+
+    def _on_source_name_edited(self, text) -> None:
+        self._source_draft_name = text
+        self._source_name_dirty = text != getattr(self, '_saved_source_editor_name', '')
+        self._daily_update_source_state()
+
+    def _incomplete_rows_signature(self) -> str:
+        """Retain invalid/partial rows in draft ownership without serializing them."""
+        rows = []
+        for row in range(self.table.rowCount()):
+            if self._is_sop_overlay_row(row) or self._active_row_to_utc(row, include_sop_overlay=True) is not None:
+                continue
+            values = []
+            for column in range(self.table.columnCount()):
+                if column == self.COL_SELECT:
+                    continue
+                control = self.table.cellWidget(row, column)
+                item = self.table.item(row, column)
+                if isinstance(control, QComboBox):
+                    values.append((column, control.currentText(), control.currentData()))
+                elif item is not None:
+                    values.append((column, item.text()))
+            rows.append(values)
+        return json.dumps(rows, sort_keys=True, default=str)
 
     def _queue_table_conflict_refresh(self) -> None:
         if self._suspend_dirty_tracking:
@@ -7363,6 +8405,7 @@ class DailyScheduleTab(QWidget):
         # Select checkbox
         sel_chk = QCheckBox()
         sel_chk.stateChanged.connect(self._update_delete_button_state)
+        sel_chk.stateChanged.connect(self._queue_daily_summary)
         sel_chk.setEnabled(not is_sop_overlay)
         sel_wrap = QWidget()
         sel_layout = QHBoxLayout(sel_wrap)
@@ -7554,24 +8597,35 @@ class DailyScheduleTab(QWidget):
         self.table.setCellWidget(row, self.COL_TARGET, target_value_combo)
 
         if is_sop_overlay:
+            self._daily_bind_row_events(row)
+            if self.table.currentRow() == row:
+                self._sync_daily_window_inspector()
             self._update_delete_button_state()
             return
 
         # wiring for group/band changes
-        def on_group_changed(text: str, self=self, row=row, band_combo=band_combo):
+        def on_group_changed(text: str, self=self, group_combo=group_combo, band_combo=band_combo):
+            current_row = self._daily_row_for_cell_widget(group_combo, self.COL_GROUP)
+            if current_row < 0:
+                return
             self._populate_band_combo(band_combo, text)
             # auto-select first band
             if band_combo.count() > 0:
                 band_combo.setCurrentIndex(0)
-            self._update_mode_freq(row, selection_changed=True)
+            self._update_mode_freq(current_row, selection_changed=True)
 
-        def on_band_changed(text: str, self=self, row=row):
-            self._update_mode_freq(row, selection_changed=True)
+        def on_band_changed(text: str, self=self, band_combo=band_combo):
+            current_row = self._daily_row_for_cell_widget(band_combo, self.COL_BAND)
+            if current_row >= 0:
+                self._update_mode_freq(current_row, selection_changed=True)
 
         group_combo.currentTextChanged.connect(on_group_changed)
         band_combo.currentTextChanged.connect(on_band_changed)
         # Ensure initial mode/freq selection is synced to operating group data
         self._update_mode_freq(row)
+        self._daily_bind_row_events(row)
+        if self.table.currentRow() == row:
+            self._sync_daily_window_inspector()
         self._update_delete_button_state()
 
     def _add_row(self):
@@ -7585,6 +8639,8 @@ class DailyScheduleTab(QWidget):
     def _delete_selected_rows(self):
         selected = set()
         removed_hf = 0
+        current_row = self.table.currentRow() if self.table.selectedIndexes() else -1
+        current_widget = self.table.cellWidget(current_row, self.COL_SELECT) if current_row >= 0 else None
         # Prefer checkbox selection
         for r in range(self.table.rowCount()):
             w = self.table.cellWidget(r, self.COL_SELECT)
@@ -7606,6 +8662,14 @@ class DailyScheduleTab(QWidget):
                 continue
             removed_hf += 1
             self.table.removeRow(r)
+        if current_widget is not None and current_row not in selected:
+            remaining_row = self._daily_row_for_cell_widget(current_widget, self.COL_SELECT)
+            if remaining_row >= 0:
+                self.table.setCurrentCell(remaining_row, self.COL_START)
+        elif current_row in selected:
+            self.table.clearSelection()
+            self.table.setCurrentCell(-1, -1)
+            self._sync_daily_window_inspector()
         self._update_delete_button_state()
         if removed_hf > 0:
             self._mark_dirty()
@@ -7694,22 +8758,34 @@ class DailyScheduleTab(QWidget):
     def _sort_active_schedule_by_time(self, *, refresh_post_sort: bool = True) -> None:
         if self.table.rowCount() <= 1:
             return
-        rows_for_sort: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
+        current_row = self.table.currentRow() if self.table.selectedIndexes() else -1
+        rows_for_sort = []
         for r in range(self.table.rowCount()):
             entry, key = self._snapshot_active_entry_for_sort(r)
-            rows_for_sort.append((key, entry))
+            rows_for_sort.append((key, entry, r, self._get_checkbox_value(r, self.COL_SELECT)))
         rows_for_sort.sort(key=lambda pair: pair[0])
 
         was_dirty = bool(self._dirty)
         self._suspend_dirty_tracking = True
         try:
             self.table.setRowCount(0)
-            for _key, entry in rows_for_sort:
+            for _key, entry, _old_row, checked in rows_for_sort:
                 self._append_entry_row(entry)
+                if checked:
+                    wrapper = self.table.cellWidget(self.table.rowCount() - 1, self.COL_SELECT)
+                    checkbox = wrapper.findChild(QCheckBox) if isinstance(wrapper, QWidget) else None
+                    if checkbox is not None and checkbox.isEnabled():
+                        checkbox.setChecked(True)
         finally:
             self._suspend_dirty_tracking = False
 
         self.table.clearSelection()
+        if current_row < 0:
+            self.table.setCurrentCell(-1, -1)
+        for new_row, (_key, _entry, old_row, _checked) in enumerate(rows_for_sort):
+            if old_row == current_row:
+                self.table.setCurrentCell(new_row, self.COL_START)
+                break
         self._update_delete_button_state()
         self._invalidate_active_schedule_views(invalidate_resource_table=False)
         if refresh_post_sort:
@@ -7843,7 +8919,7 @@ class DailyScheduleTab(QWidget):
             f'Choose a listed frequency for {group} on {band}. The saved frequency is no longer available.' if frequency_key and not result.resolved else
             f'Choose a frequency for {group} on {band}.' if candidates else
             f'No frequencies are configured for {group} on {band}. Choose another group/band or add a frequency in Configuration > HF Operating Groups.')
-        combo.currentIndexChanged.connect(lambda _idx, r=row: self._on_frequency_choice_changed(r))
+        combo.currentIndexChanged.connect(lambda _idx, control=combo: self._daily_frequency_widget_changed(control))
         combo.currentIndexChanged.connect(self._mark_dirty)
         self.table.setCellWidget(row, self.COL_FREQ, combo)
         select = self.table.cellWidget(row, self.COL_SELECT)
@@ -7857,6 +8933,23 @@ class DailyScheduleTab(QWidget):
         mode = self._get_combo_value(row, self.COL_MODE, "")
         if mode:
             self._auto_start_for_mode(mode)
+
+    def _daily_row_for_cell_widget(self, control: QWidget, column: int) -> int:
+        """Find the widget's current row after deletion or reordering."""
+        for row in range(self.table.rowCount()):
+            if self.table.cellWidget(row, column) is control:
+                return row
+        return -1
+
+    def _daily_frequency_widget_changed(self, control: QComboBox) -> None:
+        row = self._daily_row_for_cell_widget(control, self.COL_FREQ)
+        if row >= 0:
+            self._on_frequency_choice_changed(row)
+
+    def _daily_mode_widget_changed(self, control: QComboBox) -> None:
+        row = self._daily_row_for_cell_widget(control, self.COL_MODE)
+        if row >= 0:
+            self._update_mode_freq(row, selection_changed=True)
 
     def _set_mode_widget(
         self, row: int, group: str, band: str, preferred_mode: str = "", entries: Optional[List[Dict]] = None, *, selection_changed: bool = False
@@ -7877,7 +8970,7 @@ class DailyScheduleTab(QWidget):
         elif modes:
             combo.setCurrentIndex(0)
         combo.setEnabled(combo.count() > 1)
-        combo.currentTextChanged.connect(lambda _m, r=row: self._update_mode_freq(r, selection_changed=True))
+        combo.currentTextChanged.connect(lambda _m, control=combo: self._daily_mode_widget_changed(control))
         combo.currentTextChanged.connect(self._mark_dirty)
         self.table.setCellWidget(row, self.COL_MODE, combo)
         return combo
@@ -7895,6 +8988,9 @@ class DailyScheduleTab(QWidget):
         # trigger autostart if mode changes
         if mode_val and selection_changed:
             self._auto_start_for_mode(mode_val)
+        if hasattr(self, "daily_window_panel") and self.table.currentRow() == row:
+            self._daily_bind_row_events(row)
+            self._sync_daily_window_inspector()
 
     # ---------------- Auto-start radio software ---------------- #
 
@@ -7908,7 +9004,9 @@ class DailyScheduleTab(QWidget):
         - Tri: all radio programs
         - SSB: no auto-start
         """
-        if getattr(self, "_suppress_autostart", False):
+        # Source editing is passive. Runtime Launch Control and explicit
+        # station actions remain the owners of software launch behavior.
+        if getattr(self, "_daily_workspace_installed", False) or getattr(self, "_suppress_autostart", False):
             return
         if self._is_truthy(self.settings.get("launch_control_enabled", True)):
             return
@@ -8040,18 +9138,10 @@ class DailyScheduleTab(QWidget):
             )
             return False
 
-        # Special 60M handling
         if band == "60M":
-            allowed = [5.332, 5.348, 5.3585, 5.373, 5.405]
-            for a in allowed:
-                if abs(freq - a) < 0.0005:
-                    return True
-            QMessageBox.warning(
-                self,
-                "Invalid 60M Frequency",
-                "On 60M the only allowed channels are:\n"
-                " 5.332, 5.348, 5.358.500, 5.373, 5.405 MHz",
-            )
+            if is_us_60m_frequency_hz(normalize_frequency_hz(normalized)):
+                return True
+            QMessageBox.warning(self, "Invalid 60M Frequency", US_60M_FREQUENCY_GUIDANCE)
             return False
 
         # Range table

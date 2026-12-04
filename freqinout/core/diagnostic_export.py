@@ -22,21 +22,22 @@ class DiagnosticExportCancelled(RuntimeError):
 
 
 def export_diagnostics(output_path, *, settings_db_path, log_path=None, version='',
-                       log_level='', cancel_event=None, timeout_seconds=60):
+                       log_level='', cancel_event=None, timeout_seconds=None):
     """Never mutate/checkpoint sources; keep any prior archive until full success.
 
     Each database has its own pinned read transaction. The two databases and log
     are captured sequentially and do not form a station-wide atomic snapshot.
     """
     cancel = cancel_event if cancel_event is not None else threading.Event()
-    deadline = time.monotonic() + max(0.01, float(timeout_seconds))
+    started = time.monotonic()
+    step = 'preparing the export'
     def utc():
         return datetime.now(timezone.utc).isoformat()
     def check():
         if cancel.is_set():
             raise DiagnosticExportCancelled('Diagnostic export was cancelled.')
         if time.monotonic() >= deadline:
-            raise TimeoutError('Diagnostic export timed out. Retry when database activity is lower.')
+            raise TimeoutError(f'Diagnostic export timed out while {step}.')
     def interrupt():
         return int(cancel.is_set() or time.monotonic() >= deadline)
     def identity(path):
@@ -46,6 +47,20 @@ def export_diagnostics(output_path, *, settings_db_path, log_path=None, version=
     settings = Path(settings_db_path).expanduser().absolute()
     databases = (settings, settings.with_name('freqinout_nets.db'))
     log = Path(log_path).expanduser().absolute() if log_path else None
+    log_name = log.name if log and log.name in {"commsplan.log", "freqinout.log"} else "commsplan.log"
+    if timeout_seconds is None:
+        # Large profiles pay for snapshot, integrity check, ZIP and CRC reads.
+        sources = [*databases, *(Path(str(db) + '-wal') for db in databases)]
+        if log is not None:
+            sources.append(log)
+        total_bytes = 0
+        for source in sources:
+            try:
+                total_bytes += source.stat().st_size
+            except FileNotFoundError:
+                continue
+        timeout_seconds = min(300, max(60, total_bytes / (4 * 1024 * 1024)))
+    deadline = started + max(0.01, float(timeout_seconds))
     protected = tuple(path for database in databases for path in (database, *(Path(str(database)+suffix) for suffix in ('-wal','-shm','-journal'))))
     for source in (*protected, log):
         if source is None:
@@ -65,8 +80,9 @@ def export_diagnostics(output_path, *, settings_db_path, log_path=None, version=
             snapshots = []
             captured_identities = []
             for index, source in enumerate(databases):
-                check()
                 name = 'freqinout.db' if index == 0 else 'freqinout_nets.db'
+                step = f'copying {name}'
+                check()
                 entry = {'archive_name': name, 'source_name': source.name, 'capture_started_utc': utc()}
                 if not source.exists():
                     if index == 0:
@@ -89,6 +105,7 @@ def export_diagnostics(output_path, *, settings_db_path, log_path=None, version=
                             check()
                         reader.backup(destination, pages=256, progress=progress, sleep=.01)
                         check()
+                        step = f'checking {name}'
                         destination.set_progress_handler(interrupt, 1000)
                         rows = destination.execute('PRAGMA quick_check').fetchall()
                         check()
@@ -100,6 +117,7 @@ def export_diagnostics(output_path, *, settings_db_path, log_path=None, version=
                 manifest['files'].append(entry)
                 snapshots.append((target, name, entry))
                 captured_identities.append((source, before))
+            step = 'creating the ZIP'
             check()
             handle, staged_name = tempfile.mkstemp(prefix='.' + output.name + '-', suffix='.tmp', dir=output.parent)
             os.close(handle)
@@ -110,6 +128,8 @@ def export_diagnostics(output_path, *, settings_db_path, log_path=None, version=
                 captured = datetime.fromisoformat(entry.get('snapshot_utc') or entry['capture_started_utc']).astimezone()
                 member = zipfile.ZipInfo(name, date_time=captured.timetuple()[:6])
                 member.compress_type = zipfile.ZIP_DEFLATED
+                # archive.open(ZipInfo) uses the member's own compression level.
+                member._compresslevel = 1
                 with source.open('rb') as reader, archive.open(member, 'w', force_zip64=True) as writer:
                     # A growing log is bounded to its size when opened.
                     remaining = os.fstat(reader.fileno()).st_size
@@ -128,9 +148,9 @@ def export_diagnostics(output_path, *, settings_db_path, log_path=None, version=
             with zipfile.ZipFile(staged, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
                 for source, name, entry in snapshots:
                     add_file(archive, source, name, entry)
-                entry = {'archive_name': 'freqinout.log', 'source_name': log.name if log else '', 'capture_started_utc': utc()}
+                entry = {'archive_name': log_name, 'source_name': log.name if log else '', 'capture_started_utc': utc()}
                 if log is not None and log.exists():
-                    add_file(archive, log, 'freqinout.log', entry)
+                    add_file(archive, log, log_name, entry)
                     entry['status'] = 'included'
                 else:
                     entry['status'] = 'missing'
@@ -145,11 +165,13 @@ def export_diagnostics(output_path, *, settings_db_path, log_path=None, version=
                     + manifest['consistency'] + '\n'
                     + 'Missing files: ' + (', '.join(row['archive_name'] for row in manifest['files'] if row['status']=='missing') or 'none') + '\n')
             # CRC validation is bounded/cancellable, unlike an uninterruptible testzip().
+            step = 'verifying the ZIP'
             with zipfile.ZipFile(staged) as archive:
                 for name in archive.namelist():
                     with archive.open(name) as member:
                         while member.read(1024 * 1024):
                             check()
+            step = 'publishing the ZIP'
             for source, before in captured_identities:
                 if identity(source) != before:
                     raise RuntimeError('A source database was replaced before publication. Retry export.')

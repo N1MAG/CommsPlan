@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+import weakref
 
 from PySide6.QtCore import QObject, Qt, Signal
 
@@ -14,8 +15,22 @@ _executor = DaemonSerialExecutor(thread_name_prefix="fio-source-save")
 class SourceSaveWorker(QObject):
     _finished = Signal(object)
 
-    def __init__(self, parent):
+    def __init__(self, parent, *, isolated=False):
         super().__init__(parent)
+        self._owned_executor = (DaemonSerialExecutor(thread_name_prefix="fio-source-save-owned")
+                                if isolated else None)
+        if self._owned_executor is not None:
+            owned = self._owned_executor
+            owner = weakref.ref(self)
+
+            def close_owned(*_):
+                current = owner()
+                if current is not None:
+                    current.close()
+                else:
+                    owned.shutdown(wait=False, cancel_futures=True)
+
+            self.destroyed.connect(close_owned)
         self._future = None
         self._callback = None
         self._closed = False
@@ -30,7 +45,7 @@ class SourceSaveWorker(QObject):
         if self._closed or self.busy:
             return False
         self._callback = on_done
-        self._future = _executor.submit(function, *args)
+        self._future = (self._owned_executor or _executor).submit(function, *args)
         self._future.add_done_callback(self._complete)
         return True
 
@@ -56,3 +71,5 @@ class SourceSaveWorker(QObject):
         if self._future is not None:
             self._future.cancel()
             self._future = None
+        if self._owned_executor is not None:
+            self._owned_executor.shutdown(wait=False, cancel_futures=True)

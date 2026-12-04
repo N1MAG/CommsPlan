@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from freqinout.core.resource_catalog_models import CatalogValidationError
 from freqinout.core.resource_catalog_store import ResourceCatalogStore
+from freqinout.core.published_meeting_timing import meeting_review_window
 from freqinout.core.schedule_source_sets import (
     HF_NET_SOURCE_CATEGORY,
     HF_NET_SOURCE_SETS_KEY,
@@ -53,13 +55,43 @@ def _mhz(resource: object | None) -> str:
 def _end_time(start: str, duration_minutes: int | None) -> str:
     try:
         hour, minute = (int(part) for part in str(start).split(":", 1))
-        total = (hour * 60 + minute + int(duration_minutes or 0)) % (24 * 60)
-        return f"{total // 60:02d}:{total % 60:02d}"
+        if not 0 <= hour < 24 or not 0 <= minute < 60:
+            return ""
+        start_at = datetime(2000, 1, 1, hour, minute, tzinfo=timezone.utc)
+        return meeting_review_window(start_at, duration_minutes=duration_minutes).end.strftime("%H:%M")
     except (TypeError, ValueError):
         return ""
 
 
+def published_hf_supported(session: object, frequency: object | None) -> bool:
+    """Offer only source rules the existing commandable HF owner can keep."""
+    from freqinout.core.bundled_net_discovery import civil_weekdays, published_monthly_rule
+    from freqinout.core.hf_net_draft_validation import BAND_ORDER, MODES, _validate_frequency, hf_validation_mode
+    if session is None or frequency is None:
+        return False
+    hz = getattr(frequency, "receive_hz", None) or getattr(frequency, "center_hz", None) or 0
+    mode = str(getattr(session, "mode", None) or getattr(frequency, "mode", None) or "")
+    if (getattr(session, "service", "") != "AMATEUR" or not 0 < hz < 30_000_000
+            or getattr(frequency, "band", "") not in BAND_ORDER or (mode and mode not in MODES)):
+        return False
+    monthly = published_monthly_rule(session)
+    if monthly and str(getattr(session, "timezone", None) or "UTC").upper() != "UTC":
+        return False
+    if str(getattr(session, "recurrence", "")).startswith("Weekly:") and len(civil_weekdays(session)) > 1:
+        return False
+    if mode:
+        review = {"net_session_key": session.net_session_key, "mode": mode,
+                  "band": frequency.band, "frequency": _mhz(frequency),
+                  "accepted_snapshot_json": _snapshot(session, frequency)}
+        try:
+            _validate_frequency(review["frequency"], frequency.band, hf_validation_mode(review), "")
+        except ValueError:
+            return False
+    return True
+
+
 def _snapshot(session: object, frequency: object | None) -> dict[str, Any]:
+    from freqinout.core.bundled_net_discovery import published_application
     result = {
         "net_session_key": getattr(session, "net_session_key", ""),
         "frequency_resource_key": getattr(session, "frequency_resource_key", None),
@@ -70,6 +102,7 @@ def _snapshot(session: object, frequency: object | None) -> dict[str, Any]:
         "timezone": getattr(session, "timezone", None),
         "mode": getattr(session, "mode", None),
         "frequency": _mhz(frequency),
+        "published_application": published_application(getattr(frequency, "provenance", None)),
     }
     if frequency is not None:
         result["frequency_snapshot"] = {
@@ -111,11 +144,13 @@ def build_hf_subscription_drafts(
         group_links = store.net_entry_group_links(session.net_entry_key)
         group_name = next((name for _group_key, name in group_links if name), "")
         start = str(session.local_start_time or "")
+        from freqinout.core.bundled_net_discovery import published_monthly_rule
+        monthly = published_monthly_rule(session)
         row: dict[str, Any] = {
             "day_utc": str(session.day_utc or ""),
-            "recurrence": str(session.recurrence or "Weekly"),
+            "recurrence": "Periodic" if monthly else str(session.recurrence or "Weekly").split(":", 1)[0],
             "biweekly_offset_weeks": 0,
-            "month_weeks": "",
+            "month_weeks": ",".join(str(week) for week in monthly[1]) if monthly else "",
             "group_name": group_name,
             "band": str(getattr(frequency, "band", None) or ""),
             "mode": str(session.mode or getattr(frequency, "mode", None) or ""),
@@ -136,11 +171,21 @@ def build_hf_subscription_drafts(
             "accepted_snapshot_json": json.dumps(_snapshot(session, frequency), sort_keys=True),
         }
         row.update(dict(overrides.get(key, {})))
+        if str(session.timezone or "UTC").upper() != "UTC":
+            # A local wall clock is not a UTC start. A warning alone leaves an
+            # apparently complete, wrong schedule if only the weekday is edited.
+            for field in ("day_utc", "start_utc", "end_utc"):
+                if field not in overrides.get(key, {}):
+                    row[field] = ""
         warnings: list[str] = []
+        if session.duration_minutes is None and start and not overrides.get(key, {}).get("end_utc"):
+            warnings.append("End time uses an editable CommsPlan default of one hour; no publisher duration was supplied.")
         if session.retired or not session.active:
             warnings.append("Published session is retired; the saved schedule will retain its reviewed snapshot.")
         if str(session.timezone or "UTC").upper() != "UTC":
             warnings.append("Published time is not UTC; review the UTC day and time before saving.")
+            if monthly:
+                warnings.append("This meeting follows a week of the local month, which can change after UTC conversion. Local Net review is required before saving this calendar rule.")
         for field, label in (("day_utc", "UTC day"), ("start_utc", "UTC start"), ("end_utc", "UTC end"), ("frequency", "frequency")):
             if not str(row.get(field) or "").strip():
                 warnings.append(f"{label} is required before saving.")
@@ -185,6 +230,9 @@ def save_hf_subscriptions(
     blocking = [warning for draft in drafts for warning in draft.warnings if "required before saving" in warning]
     if blocking:
         raise ValueError(" ".join(blocking))
+    from freqinout.core.hf_net_draft_validation import validate_published_hf_calendar
+    for draft in drafts:
+        validate_published_hf_calendar(draft.schedule_row)
     existing_rows: list[dict[str, Any]] = []
     if existing_plan_id:
         for item in source_sets_for_category(settings, HF_NET_SOURCE_SETS_KEY, HF_NET_SOURCE_CATEGORY):
@@ -227,7 +275,7 @@ def subscription_update_status(store: ResourceCatalogStore, schedule_row: Mappin
     session_snapshot = {
         name: value
         for name, value in snapshot.items()
-        if name not in {"frequency", "frequency_snapshot"}
+        if name not in {"frequency", "frequency_snapshot", "published_application"}
     }
     comparison = store.compare_session_version(
         key,

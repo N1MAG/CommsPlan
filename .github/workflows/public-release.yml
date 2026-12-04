@@ -604,6 +604,14 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
+      - name: Select qualified macOS 15 Qt runtime
+        env:
+          COMMSPLAN_QT_RUNTIME_URL: ${{ vars.MACOS_QT_RUNTIME_URL }}
+        run: |
+          python -m venv "$RUNNER_TEMP/commsplan-build"
+          echo "$RUNNER_TEMP/commsplan-build/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/commsplan-build/bin/python" -m freqinout.core.macos_qt_runtime --wheelhouse "$RUNNER_TEMP/commsplan-qt-runtime" --install
+
       - name: Install pinned dependencies
         run: |
           python -m pip install --upgrade pip -c packaging/constraints/macos-${{ matrix.arch }}.txt
@@ -624,6 +632,7 @@ jobs:
         run: |
           python packaging/verify_release_inputs.py
           python -m PyInstaller --noconfirm --clean FreqInOut.spec
+          python packaging/verify_macos_bundle.py dist/CommsPlan.app --version "${{ needs.verify.outputs.version }}" --arch "${{ matrix.arch }}"
           codesign --verify --deep --strict --verbose=2 dist/CommsPlan.app
           dist/CommsPlan.app/Contents/MacOS/CommsPlan --smoke-test
 
@@ -751,6 +760,14 @@ jobs:
             test -n "${!name}" || { echo "$name is not configured" >&2; exit 1; }
           done
 
+      - name: Select qualified macOS 15 Qt runtime
+        env:
+          COMMSPLAN_QT_RUNTIME_URL: ${{ vars.MACOS_QT_RUNTIME_URL }}
+        run: |
+          python -m venv "$RUNNER_TEMP/commsplan-build"
+          echo "$RUNNER_TEMP/commsplan-build/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/commsplan-build/bin/python" -m freqinout.core.macos_qt_runtime --wheelhouse "$RUNNER_TEMP/commsplan-qt-runtime" --install
+
       - name: Install pinned dependencies
         run: |
           python -m pip install --upgrade pip -c packaging/constraints/macos-${{ matrix.arch }}.txt
@@ -793,6 +810,7 @@ jobs:
         run: |
           python packaging/verify_release_inputs.py --expected-tag "$GITHUB_REF"
           python -m PyInstaller --noconfirm --clean FreqInOut.spec
+          python packaging/verify_macos_bundle.py dist/CommsPlan.app --version "${{ needs.verify.outputs.version }}" --arch "${{ matrix.arch }}"
           codesign --verify --deep --strict --verbose=2 dist/CommsPlan.app
           spctl --assess --type execute --verbose=2 dist/CommsPlan.app
           dist/CommsPlan.app/Contents/MacOS/CommsPlan --smoke-test

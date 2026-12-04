@@ -15,6 +15,21 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--migration-preparation"]:
     from freqinout.core.brand_migration_native import main as native_preparation
     raise SystemExit(native_preparation(sys.argv[2:], require_report=True))
 
+if __name__ == "__main__" and sys.argv[1:2] == ["--varac-ptt-recovery"]:
+    from freqinout.core.tx_varac_ptt_recovery import main as ptt_recovery
+    raise SystemExit(ptt_recovery(sys.argv[2:]))
+
+if sys.platform == "darwin":
+    # Match frozen runtime isolation without changing the parent environment.
+    if not getattr(sys, "frozen", False):
+        for _qt_external_path in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH"):
+            os.environ.pop(_qt_external_path, None)
+    from freqinout.core.macos_qt_runtime import QtRuntimeError, validate_macos_runtime
+    try:
+        validate_macos_runtime()
+    except QtRuntimeError as error:
+        raise SystemExit(str(error)) from error
+
 from freqinout.core.qt_graphics import configure_qt_quick_backend
 
 # Shared by source and frozen entry points; must precede GUI imports and
@@ -40,7 +55,9 @@ from freqinout.core.settings_manager import SettingsManager
 from freqinout.core.product_identity import DISPLAY_NAME
 from freqinout.core.startup_lock import try_acquire_single_instance_lock
 from freqinout.core.hardware_lifecycle import shutdown_hardware_lifecycle_services
+from freqinout.gui.application_lifetime import retain_application_thread
 from freqinout.gui.dialog_notifications import install_auto_closing_information_dialogs
+from freqinout.gui.scrollable_form_wheel import install_scrollable_form_wheel_filter
 from freqinout.gui.startup_splash import StartupSplash
 from freqinout.gui.startup_surface_trace import install_windows_startup_surface_trace
 from freqinout.gui.theme import apply_app_theme, resolve_theme, resolve_ui_text_scale
@@ -207,10 +224,31 @@ def _run_existing_station_upgrade_gate(*, before_dialog=None) -> bool:
     return upgraded
 
 
-def _mark_packaged_smoke_test_ready(app: QApplication) -> None:
+def _mark_packaged_smoke_test_ready(app: QApplication, window=None) -> None:
     """Publish packaging readiness after the usable shell has initialized."""
 
-    marker = get_config_dir() / "packaged-smoke-test.ok"
+    root = get_config_dir()
+    if getattr(sys, "frozen", False) and sys.platform == "darwin":
+        from freqinout.core.macos_qt_runtime import check_map_components
+        import json
+        try:
+            map_result = check_map_components(app)
+            (root / "packaged-smoke-map.json").write_text(json.dumps(map_result), encoding="utf-8")
+        except Exception:
+            log.exception("Packaged Map component check failed")
+            app.exit(2)
+            return
+    if window is not None:
+        from freqinout.core.dependency_health import get_dependency_health_registry
+        if any(key.startswith("scheduler:varac-ptt-recovery-") and row.get("degraded")
+               for key, row in get_dependency_health_registry().snapshot().items()):
+            import json
+
+            tab = window.station_health_tab or window._create_station_health_tab()
+            rows = [[tab.table.item(row, col).text() for col in range(tab.table.columnCount())]
+                    for row in range(tab.table.rowCount())]
+            (root / "packaged-smoke-station-health.json").write_text(json.dumps(rows), encoding="utf-8")
+    marker = root / "packaged-smoke-test.ok"
     marker.write_text(f"{DISPLAY_NAME} {__version__} ready\n", encoding="utf-8")
     log.info("%s packaged smoke test passed: %s", DISPLAY_NAME, marker)
     for handler in log.handlers:
@@ -232,9 +270,21 @@ def main():
     startup_started = time.perf_counter()
     parser = argparse.ArgumentParser(description=f"{DISPLAY_NAME} HF controller")
     parser.add_argument("--update", action="store_true", help="Check for and apply updates, then exit.")
+    parser.add_argument("--no-startup-launch", action="store_true",
+                        help="Skip automatic app launches for this session; keep monitoring and saved configuration.")
     parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
+    stock_options = parser.add_mutually_exclusive_group()
+    stock_options.add_argument("--varac-stock-test", action="store_true",
+                               help="Enable stock FLRig VarAC ports for an RF-disabled test.")
+    stock_options.add_argument("--varac-stock-ptt", action="store_true",
+                               help="Enable stock FLRig VarAC PTT on opted-in radios for this Linux launch.")
     parser.add_argument("--migration-session", type=Path, help="Explicit guided source migration session; requires FREQINOUT_CONFIG_DIR.")
     args = parser.parse_args()
+    if args.varac_stock_test and (os.name != "posix" or args.update or args.smoke_test or args.migration_session):
+        parser.error("--varac-stock-test requires a normal POSIX desktop launch with RF disabled.")
+    if args.varac_stock_ptt and (not sys.platform.startswith("linux") or args.update
+                                 or args.smoke_test or args.migration_session):
+        parser.error("--varac-stock-ptt requires a normal Linux desktop launch.")
     if args.migration_session:
         if args.smoke_test or args.update or not os.environ.get("FREQINOUT_CONFIG_DIR"):
             parser.error("Migration verification requires an explicit FREQINOUT_CONFIG_DIR and a normal application launch.")
@@ -249,6 +299,8 @@ def main():
     log.info("Qt Quick graphics backend: %s", _qt_quick_backend or "platform default")
     stage_started = time.perf_counter()
     app = QApplication(sys.argv)
+    retain_application_thread(app)
+    install_scrollable_form_wheel_filter(app)
     _apply_application_identity(app)
     surface_trace = install_windows_startup_surface_trace(
         app,
@@ -356,12 +408,12 @@ def main():
             surface_trace.stop(stage="upgrade_not_completed")
         return
     if splash is not None:
-        splash.show("Preparing station workspace…")
+        splash.show("Preparing your station workspace…")
 
     win = None
     try:
         if splash is not None:
-            splash.update_status("Preparing station workspace…")
+            splash.update_status("Preparing your station workspace…")
         stage_started = time.perf_counter()
         from freqinout.gui.main_window import MainWindow
 
@@ -376,7 +428,12 @@ def main():
 
         if surface_trace is not None:
             surface_trace.set_stage("main_window_construct")
-        win = MainWindow(startup_status=_report_startup_status)
+        window_options = {"varac_stock_test": True} if args.varac_stock_test else {}
+        if args.varac_stock_ptt:
+            window_options["varac_stock_ptt"] = True
+        if args.no_startup_launch:
+            window_options["no_startup_launch"] = True
+        win = MainWindow(startup_status=_report_startup_status, **window_options)
         _emit_startup_stage("main_window_construct", stage_started, app_start=startup_started)
 
         if splash is not None:
@@ -384,6 +441,8 @@ def main():
         if surface_trace is not None:
             surface_trace.set_stage("main_window_show")
         stage_started = time.perf_counter()
+        if hasattr(win, "begin_event_loop_monitoring"):
+            win.begin_event_loop_monitoring()
         if hasattr(win, "release_startup_surface_shield"):
             win.release_startup_surface_shield()
         win.show()
@@ -410,7 +469,7 @@ def main():
         log.info("CommsPlan started.")
         if args.smoke_test:
             log.info("CommsPlan packaged smoke test started.")
-            QTimer.singleShot(1000, lambda: _mark_packaged_smoke_test_ready(app))
+            QTimer.singleShot(1000, lambda: _mark_packaged_smoke_test_ready(app, win))
     except Exception as e:
         log.exception("CommsPlan failed during startup: %s", e)
         if surface_trace is not None:
@@ -461,6 +520,7 @@ if __name__ == "__main__":
         path = _write_fatal_startup_log(exc)
         try:
             app = QApplication.instance() or QApplication(sys.argv)
+            retain_application_thread(app)
             QMessageBox.critical(
                 None,
                 f"{DISPLAY_NAME} Startup Error",

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from freqinout.core.condition_alerts import ConditionAlertMatch
 from freqinout.core.location_confidence import location_evidence_from_values, location_evidence_to_provenance
 from freqinout.core.message_intelligence import MessageIntelligence
+from freqinout.core.message_intelligence_items import (TrafficContext, classify_traffic_context, intelligence_eligible, prepare_intelligence_items)
+from freqinout.core.message_traffic_policy import source_context_from_metadata
 
 
 CONFIRMED_STATES = {"CONFIRMED", "FIRST_HAND", "SECOND_HAND"}
@@ -90,6 +93,31 @@ def observation_from_message_intelligence(
         "routing_candidate": info.routing_candidate,
         "routing_reasons": list(info.routing_reasons),
     }
+    if extra_provenance:
+        provenance.update(dict(extra_provenance))
+    metadata = dict(info.metadata or {})
+    source_context = source_context_from_metadata(metadata)
+    if not source_context and metadata.get('source_context') in ('real', 'exercise', 'test', 'unknown'):
+        source_context = metadata['source_context']
+    flag = exercise_flag or metadata.get('exercise_flag') is True or str(metadata.get('exercise_flag', '')).lower() in ('1', 'true', 'yes')
+    source_conflict = bool(flag and source_context in ('real', 'test'))
+    if flag:
+        source_context = 'exercise'
+    if source_context not in ('real', 'exercise', 'test', 'unknown'):
+        source_context = ''
+    source_text = metadata.get('intelligence_source_text')
+    if not isinstance(source_text, str):
+        source_text = info.body or ''
+    prepared = prepare_intelligence_items(ref, source_text, subject=info.subject,
+        source_context=source_context, exercise_id=str(metadata.get('exercise_id', '') or ''),
+        body_complete=metadata.get('body_complete', True) is not False)
+    if source_conflict:
+        conflict = TrafficContext('unknown', True, 'conflicting source context assertions')
+        prepared = replace(prepared, context=conflict, items=tuple(
+            replace(item, context=conflict, item_id=hashlib.sha256((item.item_id + ':source-conflict').encode()).hexdigest())
+            for item in prepared.items))
+    provenance['intelligence_items_v1'] = asdict(prepared)
+    provenance['traffic_context'] = asdict(prepared.context)
     location_evidence = location_evidence_from_values(
         grid=info.grid,
         state=info.state,
@@ -100,8 +128,6 @@ def observation_from_message_intelligence(
         explanation=_message_location_explanation(source),
     )
     provenance["location_confidence_record"] = location_evidence_to_provenance(location_evidence)
-    if extra_provenance:
-        provenance.update(dict(extra_provenance))
     return Observation(
         observation_id=_observation_id(source, ref),
         source_family=source,
@@ -116,8 +142,8 @@ def observation_from_message_intelligence(
             _clean_commstat_target(value) if source.lower() == "commstat" else _clean_target(value)
             for value in info.groups
         ),
-        observed_topics=_dedupe(info.topics),
-        operator_attention=bool(info.operator_attention),
+        observed_topics=() if prepared.is_bulletin else _dedupe(info.topics),
+        operator_attention=False if prepared.is_bulletin else bool(info.operator_attention),
         status=_clean(status),
         urgency=_clean(urgency),
         subject=_clean(info.subject),
@@ -128,7 +154,7 @@ def observation_from_message_intelligence(
         auth_state=_clean(auth_state),
         trusted_state=_clean(trusted_state),
         confirmed_state="",
-        exercise_flag=bool(exercise_flag),
+        exercise_flag=prepared.context.kind == "exercise" and not prepared.context.conflicted,
         route_eligible=False,
         publish_authorized=False,
         provenance=provenance,
@@ -138,7 +164,9 @@ def observation_from_message_intelligence(
 def observation_from_local_report(report: Mapping[str, Any]) -> Observation:
     source = _clean(report.get("source_kind") or "local_report")
     report_id = _clean(report.get("id"))
-    ref = _clean(report.get("raw_reference")) or f"local_operator_reports:{report_id or 'unknown'}"
+    is_ncs = _clean(report.get("source_app")) == "Local NCS"
+    ref = (f"local_operator_reports:{report_id or 'unknown'}" if is_ncs else
+           _clean(report.get("raw_reference")) or f"local_operator_reports:{report_id or 'unknown'}")
     topics = _json_tuple(report.get("topics_json")) or _tuple_values(report.get("topics"))
     provenance = {
         "source_table": "local_operator_reports",
@@ -146,7 +174,14 @@ def observation_from_local_report(report: Mapping[str, Any]) -> Observation:
         "report_id": report_id,
         "created_by": _clean(report.get("created_by")),
         "updated_by": _clean(report.get("updated_by")),
+        "raw_reference": _clean(report.get("raw_reference")),
+        "reporter_state": _clean(report.get("state")),
+        "affected_area": _clean(report.get("affected_area")),
+        "reported_condition": _clean(report.get("reported_condition")),
     }
+    context = classify_traffic_context(f"{report.get('subject') or ''}\n{report.get('body') or ''}",
+        source_context='exercise' if report.get('exercise_flag') else '', exercise_id=str(report.get('exercise_id') or ''))
+    provenance['traffic_context'] = asdict(context)
     return Observation(
         observation_id=_observation_id("local_report", ref),
         source_family="local_report",
@@ -154,7 +189,7 @@ def observation_from_local_report(report: Mapping[str, Any]) -> Observation:
         source_radio_id=_int_or_none(report.get("source_radio_id")),
         source_app=_clean(report.get("source_app")),
         received_utc=_clean(report.get("created_utc")),
-        event_utc=_clean(report.get("created_utc")),
+        event_utc="" if is_ncs else _clean(report.get("created_utc")),
         from_call=_clean_call(report.get("callsign")),
         to_target=_clean_target(report.get("source_channel") or report.get("net_session_id")),
         groups=(),
@@ -163,18 +198,18 @@ def observation_from_local_report(report: Mapping[str, Any]) -> Observation:
         status=_clean(report.get("status")),
         subject=_clean(report.get("subject")),
         summary=_local_report_summary(report),
-        state=_clean_state(report.get("state")),
-        grid=_clean_grid(report.get("grid")),
-        lat=_float_or_none(report.get("lat")),
-        lon=_float_or_none(report.get("lon")),
-        location_confidence=_clean(report.get("location_confidence")) or _location_confidence(
+        state=_clean_state(report.get("affected_state") if is_ncs else report.get("state")),
+        grid="" if is_ncs else _clean_grid(report.get("grid")),
+        lat=None if is_ncs else _float_or_none(report.get("lat")),
+        lon=None if is_ncs else _float_or_none(report.get("lon")),
+        location_confidence=("state" if _clean_state(report.get("affected_state")) else "unknown") if is_ncs else _clean(report.get("location_confidence")) or _location_confidence(
             lat=report.get("lat"),
             lon=report.get("lon"),
             grid=report.get("grid"),
             state=report.get("state"),
         ),
         confirmed_state=_clean(report.get("confirmed_state")).upper() or "UNCONFIRMED",
-        exercise_flag=bool(report.get("exercise_flag")),
+        exercise_flag=context.kind == "exercise" and not context.conflicted,
         route_eligible=False,
         publish_authorized=False,
         provenance=provenance,
@@ -259,6 +294,9 @@ def observation_from_rf_pin(pin: Mapping[str, Any]) -> Observation:
         "created_by": _clean(pin.get("created_by")),
         "expires_utc": _clean(pin.get("expires_utc")),
     }
+    context = classify_traffic_context(f"{label}\n{pin.get('summary') or ''}\n{pin.get('body') or ''}",
+        source_context='exercise' if pin.get('exercise_flag') else '', exercise_id=str(pin.get('exercise_id') or ''))
+    provenance['traffic_context'] = asdict(context)
     location_evidence = location_evidence_from_values(
         lat=pin.get("lat"),
         lon=pin.get("lon"),
@@ -300,7 +338,7 @@ def observation_from_rf_pin(pin: Mapping[str, Any]) -> Observation:
             state=pin.get("state"),
         ),
         confirmed_state=_clean(pin.get("confirmed_state")),
-        exercise_flag=bool(pin.get("exercise_flag")),
+        exercise_flag=context.kind == "exercise" and not context.conflicted,
         route_eligible=False,
         publish_authorized=False,
         provenance=provenance,
@@ -359,6 +397,25 @@ def _clean_condition_group(value: object) -> str:
     return text.rstrip(">")
 
 
+def _traffic_context(observation: Observation) -> TrafficContext:
+    raw = observation.provenance.get('traffic_context')
+    if isinstance(raw, Mapping):
+        kind = raw.get('kind', 'unknown')
+        if kind not in ('real', 'exercise', 'test', 'unknown'):
+            return TrafficContext('unknown', True, 'invalid stored context')
+        if observation.exercise_flag and kind in ('real', 'test'):
+            return TrafficContext('unknown', True, 'stored context conflicts with exercise flag')
+        if observation.exercise_flag and kind == 'unknown' and not raw.get('conflicted'):
+            kind = 'exercise'
+        return TrafficContext(kind, bool(raw.get('conflicted')), str(raw.get('reason', '')), str(raw.get('exercise_id', '')))
+    return TrafficContext('exercise' if observation.exercise_flag else 'unknown')
+
+
+def _map_context_allowed(observation: Observation, exercise_layer: bool) -> bool:
+    context = _traffic_context(observation)
+    return intelligence_eligible(context) or (exercise_layer and intelligence_eligible(context, exercise_mode=True))
+
+
 def explain_map_eligibility(
     observation: Observation,
     *,
@@ -369,8 +426,8 @@ def explain_map_eligibility(
     reasons: list[str] = []
     if not layer_enabled:
         reasons.append("layer disabled")
-    if observation.exercise_flag and not exercise_layer:
-        reasons.append("exercise/test report excluded from operational layer")
+    if not _map_context_allowed(observation, exercise_layer):
+        reasons.append("exercise/test report excluded from operational layer" if _traffic_context(observation).kind == "exercise" else "traffic context excluded from operational layer")
     if observation.source_family == "local_report":
         confirmed = observation.confirmed_state.upper() in CONFIRMED_STATES
         if not confirmed and not allow_unconfirmed_local:
@@ -393,7 +450,7 @@ def explain_map_eligibility(
     allowed = (
         bool(layer_enabled)
         and not received_pin_unreviewed
-        and not (observation.exercise_flag and not exercise_layer)
+        and _map_context_allowed(observation, exercise_layer)
         and (observation.source_family != "local_report" or observation.confirmed_state.upper() in CONFIRMED_STATES or allow_unconfirmed_local)
         and (observation.lat is not None and observation.lon is not None or bool(observation.grid))
     )
@@ -414,11 +471,11 @@ def explain_bbs_eligibility(
         reasons.append("no destination scope")
     if not dry_run_reviewed:
         reasons.append("dry-run preview not reviewed")
-    if observation.exercise_flag:
-        reasons.append("exercise/test requires exercise destination")
+    if not intelligence_eligible(_traffic_context(observation)):
+        reasons.append("exercise/test requires exercise destination" if _traffic_context(observation).kind == "exercise" else "traffic context excluded from normal distribution")
     if not observation.source_ref:
         reasons.append("missing source reference")
-    allowed = bool(rule_enabled and dry_run_reviewed and destination_scope and observation.source_ref and not observation.exercise_flag)
+    allowed = bool(rule_enabled and dry_run_reviewed and destination_scope and observation.source_ref and intelligence_eligible(_traffic_context(observation)))
     if allowed:
         reasons.append("explicit rule authorized")
     return ObservationEligibility(allowed=allowed, reasons=tuple(reasons))

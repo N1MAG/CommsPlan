@@ -429,9 +429,12 @@ class StationLaunchPlanner:
         ordered = list(deduped.values())
         instances = tuple(value[2] for value in ordered)
         self._validate_js8_launch_collisions(instances)
-        issues = validate_multi_instance_launch_records([instance.as_queue_item() for instance in instances])
-        if blocking_issue_message(issues):
-            raise ValueError(blocking_issue_message(issues))
+        issues = validate_multi_instance_launch_records(
+            [instance.as_queue_item() for instance in instances],
+            profiles_by_id={int(profile["id"]): profile for profile in ordered_profiles if profile.get("id")},
+        )
+        if message := blocking_issue_message(issues):
+            raise ValueError(message)
         return LaunchPlan(trigger=trigger, scope_radio_id=scope_radio_id, instances=instances)
 
     @staticmethod
@@ -566,7 +569,8 @@ class StationLaunchPlanner:
             selected_name = str(readiness.get('rig_name') or '')
             if settings_identity_mode == 'isolated' and selectors != [selected_name]:
                 raise ValueError('The reviewed named JS8Call profile and arguments disagree.')
-            rig_name = selected_name if settings_identity_mode == 'isolated' else selectors[0] if len(selectors) == 1 else ''
+            rig_name = (selected_name if settings_identity_mode == 'isolated' or readiness.get('process_executable')
+                        else selectors[0] if len(selectors) == 1 else '')
             return {'launch_arguments':arguments,'rig_name':rig_name,
                     'rig_name_source':'settings_default' if settings_identity_mode == 'default' else 'operator_recipe',
                     'application_data_root':str(profile.get('js8_message_storage_root') or profile.get('application_data_root') or ''),

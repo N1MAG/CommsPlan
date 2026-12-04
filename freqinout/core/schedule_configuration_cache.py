@@ -16,10 +16,12 @@ SETTINGS_TABLES = (
     'kv', 'device_profiles', 'operating_profiles',
     'operating_profile_assignments', 'assigned_plans', 'frequency_plans',
     'daily_schedule_tab', 'runtime_policies', 'js8_instances',
-    'fast_light_configs', 'varac_nodes', 'operator_schedule_authorizations', 'radio_software_identity_records', 'radio_launch_bundle_items',
+    'fast_light_configs', 'varac_nodes', 'varac_clusters', 'varac_cluster_members',
+    'operator_schedule_authorizations', 'radio_software_identity_records', 'radio_launch_bundle_items',
 )
 NETS_TABLES = ('net_schedule_tab', 'net_schedule', 'sop_profiles',
-               'sop_schedule_layer', 'sop_net_conflict_policy', 'net_resources')
+               'sop_schedule_layer', 'sop_net_conflict_policy', 'net_resources',
+               'local_net_schedules', 'frequency_resources')
 _COUNTER = '_fio_schedule_revision'
 CONFIGURATION_KEYS = (
     'hf_schedule', 'daily_schedule', 'net_schedule', 'operating_groups',
@@ -63,7 +65,9 @@ def install_revision_triggers(conn, tables):
                 # inputs. Keep every other column (including unknown
                 # future fields) and all nets fields fail-conservative.
                 fields = [column for column in columns
-                          if not (table in SETTINGS_TABLES and column in {'updated_utc', 'created_utc'})]
+                          if not (table in SETTINGS_TABLES and column in {'updated_utc', 'created_utc'})
+                          and not (table in {'local_net_schedules', 'frequency_resources'} and column in {'updated_utc', 'created_utc'})
+                          and not (table == 'local_net_schedules' and column == 'next_occurrence_utc')]
                 changed = ' OR '.join(f'OLD."{column}" IS NOT NEW."{column}"' for column in fields)
                 if changed:
                     condition = (' WHEN (' + condition[6:] + ') AND (' + changed + ')'
@@ -159,6 +163,9 @@ class ScheduleConfigurationCache:
         self.loads = 0
         self.hits = 0
         self.tracker = None
+        # Optional scheduler-owned pure lookahead, used only on this serial
+        # worker and fenced by source revision, generation and interval start.
+        self.next_interval = None
 
     def read(self, key: Callable[[], object], load: Callable[[], object], *, force=False, prepare=None):
         try:
@@ -166,6 +173,7 @@ class ScheduleConfigurationCache:
         except Exception:
             self.rows = None
             self.revision = None
+            self.next_interval = None
             raise
 
     def _read(self, key, load, *, force, prepare):
@@ -183,9 +191,11 @@ class ScheduleConfigurationCache:
             raise ConfigurationChanged('Schedule configuration changed during loading')
         self.rows = copy.deepcopy(rows)
         self.revision = revision
+        self.next_interval = None
         self.loads += 1
         return copy.deepcopy(self.rows)
 
     def close(self):
+        self.next_interval = None
         if self.tracker is not None:
             self.tracker.close()

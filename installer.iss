@@ -1,6 +1,6 @@
 ; installer.iss
 #define MyAppName "CommsPlan"
-#define MyAppVersion "2.0.11"
+#define MyAppVersion "2.1.0"
 #define MyAppExeName "CommsPlan.exe"
 
 [Setup]

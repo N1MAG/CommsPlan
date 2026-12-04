@@ -51,6 +51,11 @@ class LatestReadCache:
             self._future = self._executor.submit(self._reader)
         return self._value
 
+    @property
+    def pending(self):
+        """A read still needs GUI-side collection, including completed futures."""
+        return self._future is not None
+
     def invalidate(self):
         self._wanted = object()
         self._running = None

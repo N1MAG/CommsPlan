@@ -13,9 +13,10 @@ from freqinout.core.ncs_activity_presentation import (
     submission_outcome_label,
 )
 
-from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QModelIndex
+from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QModelIndex, QSignalBlocker
 from PySide6.QtGui import QStandardItem, QStandardItemModel
-from freqinout.gui.theme import active_app_theme, control_icon, button_style
+from freqinout.gui.theme import active_app_theme, control_icon, button_style, multiline_height_for_font
+from freqinout.gui.responsive_geometry import WrappingControlLayout
 
 from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QComboBox, QCompleter, QTableView, QFormLayout, QGridLayout, QHBoxLayout,
     QHeaderView, QMenu, QSizePolicy, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
@@ -695,24 +696,88 @@ class NcsWorkbenchPanel(QWidget):
             button.setChecked(False)
         self._arrange_workspaces()
 
+    def set_keep_station_overview(self, enabled=True):
+        """Opt the operating host into a persistent, cached station overview.
+
+        Reuse the existing report, note, library and draft owners. Opening an
+        auxiliary workspace never substitutes another station collection.
+        """
+        self._keep_station_overview = bool(enabled)
+        if enabled:
+            self.inspector.setMinimumHeight(multiline_height_for_font(self.inspector, visible_lines=12))
+        if not hasattr(self, 'report_details_toggle'):
+            # Native combo minimums can exceed a narrow split pane. Reuse the
+            # existing selectors in the shared wrapping layout, keeping values
+            # and connections intact rather than shrinking their text.
+            filters = QWidget()
+            filter_layout = WrappingControlLayout(filters, alignment=Qt.AlignLeft)
+            filter_layout.setContentsMargins(0, 0, 0, 0)
+            for control in (self.roster_search, self.roster_group_filter, self.roster_state_filter,
+                            self.roster_region_filter, self.view_selector):
+                self._roster_filter_layout.removeWidget(control)
+                filter_layout.addWidget(control)
+            self._roster_filter_layout.addWidget(filters)
+            self._operating_filter_host = filters
+            self.report_details_toggle = QPushButton('Selected report')
+            self.report_details_toggle.setCheckable(True)
+            self.report_details_toggle.setAccessibleName('Show selected station reports')
+            self.report_details_toggle.toggled.connect(self._toggle_report_details)
+            self.roster_table.currentCellChanged.connect(lambda *_: self._refresh_report_disclosure())
+            self._roster_layout.insertWidget(self._roster_spacer_index, self.report_details_toggle)
+            self._roster_spacer_index += 1
+        self._arrange_workspaces()
+
+    def _toggle_report_details(self, opened):
+        if opened:
+            station = self._selected_roster()
+            if station:
+                self._view_station(station)
+        else:
+            self._close_detail()
+
+    def _refresh_report_disclosure(self):
+        if not hasattr(self, 'report_details_toggle'):
+            return
+        station = self._selected_roster() or {}
+        call = str(station.get('from_call') or station.get('callsign') or '')
+        auxiliary = any(button.isChecked() for button in
+                        (self.send_toggle, self.manage_messages_toggle, self.sent_activity_toggle))
+        with QSignalBlocker(self.report_details_toggle):
+            self.report_details_toggle.setChecked(self._detail_open and not auxiliary)
+        caption = 'Back to reports' if auxiliary else 'Selected report'
+        self.report_details_toggle.setText(caption + (' · ' + call if call else ''))
+        self.report_details_toggle.setEnabled(bool(call))
+        self.report_details_toggle.setToolTip(
+            ('Return to received traffic; unfinished edits are retained. Review reports for ' if auxiliary
+             else 'Review reports for ') + call if call else 'Select a station to review its reports')
+        self.report_details_toggle.setVisible(bool(getattr(self, '_keep_station_overview', False)
+                                                   and getattr(self, '_compact_workspace', False)))
+
     def _arrange_workspaces(self):
         if not hasattr(self, 'transmit_workspace'):
             return
         compose = self.send_toggle.isChecked()
         library = self.manage_messages_toggle.isChecked()
-        self.roster_table.setMaximumHeight(self.fontMetrics().lineSpacing() * 8 if compose and getattr(self, '_compact_workspace', False) else 16777215)
-        self.transmit_workspace.setVisible(not library and not self.sent_activity_toggle.isChecked())
+        history = self.sent_activity_toggle.isChecked()
+        keep_overview = getattr(self, '_keep_station_overview', False)
+        auxiliary = compose or library or history
+        compact = getattr(self, '_compact_workspace', False)
+        show_overview = keep_overview or not (library or history)
+        self.roster_table.setMaximumHeight(self.fontMetrics().lineSpacing() * 8
+            if compact and (compose or keep_overview and auxiliary) else 16777215)
+        self.transmit_workspace.setVisible(show_overview)
         self.saved_library.setVisible(library)
         self.send_panel.setVisible(compose)
-        history = self.sent_activity_toggle.isChecked()
-        self.receive_workspace.setVisible(not library and not history)
-        self.traffic_detail.setVisible(self._detail_open and not compose)
+        self.receive_workspace.setVisible(show_overview)
+        self.traffic_detail.setVisible(self._detail_open and not compose and not library and not history)
         self.send_toggle.setText('Back to traffic' if compose else 'Compose')
-        self.group_action_widget.setVisible(not library and not history)
-        self.status_label.setVisible(not library and not history or self.status_label.text() not in {
+        self.group_action_widget.setVisible(show_overview)
+        self.status_label.setVisible(show_overview or self.status_label.text() not in {
             'Listening for net traffic', 'No net selected',
             'Retained net record · no listening or automatic transmission.'})
-        self.summary_widget.setVisible(not library and not history and bool(self._snapshot.get('run')))
+        self.summary_widget.setVisible(show_overview and bool(self._snapshot.get('run')
+            or keep_overview and (self._snapshot.get('roster') or self._snapshot.get('reports'))))
+        self._refresh_report_disclosure()
         self.sent_activity_panel.setVisible(history)
         if getattr(self, '_external_navigation', False):
             self.traffic_button.setVisible(library or history)
@@ -880,6 +945,7 @@ class NcsWorkbenchPanel(QWidget):
             self.report_list.setCurrentRow(-1)
         self._update_report_header()
         self._report_layout.setStretch(self._report_spacer_index, 0 if self._selected_report() else 1)
+        self._refresh_report_disclosure()
 
     def _empty_copy(self, kind):
         kind = 'traffic' if kind == 'reports' else kind
@@ -1577,14 +1643,17 @@ class NcsWorkbenchPanel(QWidget):
             self._refresh_action_icons()
             self._fit_report_list()
             self._fit_message_widgets()
+            if getattr(self, '_keep_station_overview', False):
+                self.inspector.setMinimumHeight(multiline_height_for_font(self.inspector, visible_lines=12))
 
     def set_workspace_width(self, width):
         self._workspace_width = width
         # The host viewport is authoritative. A horizontal splitter's aggregate
         # child minimum must not prevent the resize needed to stack its panes.
-        orientation = (Qt.Orientation.Horizontal if width >= self.fontMetrics().horizontalAdvance('M') * 66
+        read_columns = 108 if getattr(self, '_keep_station_overview', False) else 66
+        orientation = (Qt.Orientation.Horizontal if width >= self.fontMetrics().horizontalAdvance('M') * read_columns
                        else Qt.Orientation.Vertical)
-        compact = width < self.fontMetrics().horizontalAdvance('M') * 66
+        compact = width < self.fontMetrics().horizontalAdvance('M') * read_columns
         direction = QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight
         for row in (self._controls_layout, self._roster_filter_layout):
             if row.direction() != direction:

@@ -16,6 +16,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+from contextlib import contextmanager
 
 
 MIN_PYTHON = (3, 10)
@@ -27,6 +28,8 @@ REQUIRED_PROJECT_FILES = (
     "freqinout/__init__.py",
     "freqinout/main.py",
     "freqinout/version.py",
+    "freqinout/core/macos_qt_runtime.py",
+    "freqinout/data/macos_qt_runtime.json",
 )
 INSTALL_RECEIPT = ".freqinout-install-verified.json"
 BACKUP_RENAME_RETRY_DELAYS = (0.1, 0.25, 0.5, 1.0)
@@ -34,6 +37,33 @@ BACKUP_RENAME_RETRY_DELAYS = (0.1, 0.25, 0.5, 1.0)
 
 class InstallationError(RuntimeError):
     """A safe, operator-actionable installation failure."""
+
+
+@contextmanager
+def _source_install_lock(root: Path):
+    """Serialize environment replacement; OS locks release after interruption."""
+    descriptor = os.open(root / ".commsplan-install.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(descriptor).st_size == 0:
+                os.write(descriptor, b"\0")
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                raise InstallationError("Another setup is using this checkout. Wait for it to finish before trying again.") from error
+        else:
+            import fcntl
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise InstallationError("Another setup is using this checkout. Wait for it to finish before trying again.") from error
+        yield
+    finally:
+        # Closing releases the OS lock, including exceptional exits. Keep the
+        # file itself so another waiter cannot acquire a different inode.
+        os.close(descriptor)
 
 
 def _timestamp() -> str:
@@ -75,20 +105,28 @@ def _unique_sibling(path: Path, suffix: str) -> Path:
     return candidate
 
 
-def _ensure_virtual_environment(root: Path) -> tuple[Path, Path | None]:
+def _ensure_virtual_environment(root: Path, *, rebuild: bool = False) -> tuple[Path, Path | None]:
     venv = root / ".venv"
     python = _venv_python(venv)
     quarantined: Path | None = None
-    if venv.exists() and not _python_is_usable(python):
-        quarantined = _unique_sibling(venv, f"incomplete-{_timestamp()}")
-        print(f"Incomplete virtual environment found. Preserving it as: {quarantined.name}")
-        venv.rename(quarantined)
-    if not venv.exists():
-        print("Creating a clean virtual environment...")
-        _run([sys.executable, "-m", "venv", str(venv)])
-    python = _venv_python(venv)
-    if not _python_is_usable(python):
-        raise InstallationError(f"The virtual environment was created, but {python} is not usable.")
+    try:
+        if (venv.exists() or venv.is_symlink()) and (rebuild or not _python_is_usable(python)):
+            reason = "prior-qt" if rebuild else "incomplete"
+            quarantined = _unique_sibling(venv, f"{reason}-{_timestamp()}")
+            print(f"Preserving the prior virtual environment as: {quarantined.name}")
+            venv.rename(quarantined)
+        if not venv.exists():
+            print("Creating a clean virtual environment...")
+            _run([sys.executable, "-m", "venv", str(venv)])
+        python = _venv_python(venv)
+        if not _python_is_usable(python):
+            raise InstallationError(f"The virtual environment was created, but {python} is not usable.")
+    except BaseException:
+        if rebuild and quarantined is not None and (quarantined.exists() or quarantined.is_symlink()):
+            if venv.exists() or venv.is_symlink():
+                venv.rename(_unique_sibling(venv, f"failed-qt-{_timestamp()}"))
+            quarantined.rename(venv)
+        raise
     return python, quarantined
 
 
@@ -118,7 +156,7 @@ def _default_profile_root() -> Path:
     if configured:
         return Path(configured).expanduser().resolve()
     receipt = Path(__file__).resolve().parent / ".freqinout-install-verified.json"
-    if receipt.exists():
+    if receipt.exists() or receipt.is_symlink():
         try:
             root = json.loads(receipt.read_text()).get("profile_root")
             if not isinstance(root, str) or not Path(root).is_absolute():
@@ -388,6 +426,19 @@ def _verify_runtime(python: Path, root: Path) -> None:
             (root / launcher).chmod((root / launcher).stat().st_mode | 0o111)
 
 
+def _macos_runtime_is_current(python: Path, root: Path) -> bool:
+    if not _python_is_usable(python):
+        return False
+    try:
+        result = subprocess.run(
+            [str(python), "-m", "freqinout.core.macos_qt_runtime"], cwd=root,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _write_install_receipt(root: Path, python: Path, version: str, backup: Path | None) -> None:
     receipt = {
         "verified_at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -410,22 +461,61 @@ def install() -> None:
             f"{sys.version_info.major}.{sys.version_info.minor}."
         )
     root = Path(__file__).resolve().parent
+    if sys.platform == "darwin":
+        with _source_install_lock(root):
+            _install_from_root(root)
+    else:
+        _install_from_root(root)
+
+
+def _install_from_root(root: Path) -> None:
     version = _validate_project(root)
+    macos_wheels = []
+    if sys.platform == "darwin":
+        from freqinout.core.macos_qt_runtime import ensure_macos_host, prepare_wheelhouse
+        wheelhouse = Path(os.environ.get("COMMSPLAN_QT_WHEELHOUSE") or root / ".qt-runtime" / "macos15")
+        try:
+            ensure_macos_host()
+            macos_wheels = prepare_wheelhouse(wheelhouse, url=os.environ.get("COMMSPLAN_QT_RUNTIME_URL", ""))
+        except (RuntimeError, OSError, ValueError) as error:
+            raise InstallationError(str(error)) from error
     print(f"Preparing CommsPlan {version} from: {root}")
     backup = _create_verified_profile_backup(_default_profile_root())
-    python, quarantined = _ensure_virtual_environment(root)
-    _ensure_pip(python)
-    requirements = root / "requirements.txt"
-    print("Installing CommsPlan requirements...")
-    _run([str(python), "-m", "pip", "install", "-r", str(requirements)])
-    _verify_runtime(python, root)
-    _write_install_receipt(root, python, version, backup)
+    if sys.platform == "darwin":
+        rebuild = not _macos_runtime_is_current(_venv_python(root / ".venv"), root)
+        python, quarantined = _ensure_virtual_environment(root, rebuild=rebuild)
+    else:
+        python, quarantined = _ensure_virtual_environment(root)
+    new_environment = (root / ".venv").stat()
+    try:
+        _ensure_pip(python)
+        if macos_wheels:
+            print("Installing the verified macOS 15 Qt runtime...")
+            _run([str(python), "-m", "pip", "install", "--no-index", *(str(path) for path in macos_wheels)])
+        requirements = root / "requirements.txt"
+        print("Installing CommsPlan requirements...")
+        _run([str(python), "-m", "pip", "install", "-r", str(requirements)])
+        _verify_runtime(python, root)
+        _write_install_receipt(root, python, version, backup)
+    except BaseException:
+        if macos_wheels and quarantined is not None:
+            active = root / ".venv"
+            try:
+                current = active.stat()
+                if (current.st_dev, current.st_ino) == (new_environment.st_dev, new_environment.st_ino):
+                    retained = _unique_sibling(active, f"failed-qt-{_timestamp()}")
+                    active.rename(retained)
+                    quarantined.rename(active)
+                    print(f"Prior Python environment restored. The failed setup was retained at: {retained}")
+            except OSError:
+                print(f"The prior Python environment remains available at: {quarantined}")
+        raise
     if sys.platform.startswith("win"):
         run_hint = r".\start-commsplan.cmd"
     else:
         run_hint = "./start-commsplan.sh"
     if quarantined is not None:
-        print(f"The unusable prior environment was retained at: {quarantined}")
+        print(f"The prior environment was retained at: {quarantined}")
     print(f"Installation verified. Run: {run_hint}")
 
 

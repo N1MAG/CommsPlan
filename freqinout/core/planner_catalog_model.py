@@ -468,6 +468,40 @@ class PlannerCatalogModel:
     choice_indices: dict[str, dict]
     source_impacts: tuple = ()
     acknowledged_mutation: bool = False
+    local_entries: tuple = ()
+
+
+def _local_canvas_entries(catalog):
+    """Decode only the revision-fenced detached catalogue, on its worker."""
+    from freqinout.core.local_net_store import LocalNetStore, MAX_LOCAL_NET_SCHEDULES
+    from freqinout.core.resource_catalog_models import FrequencyResource
+    from freqinout.core.local_net_projection import _where
+    frequencies = {row.get('frequency_resource_key'): row
+                   for row in catalog.rows('frequency_resources', 'nets')}
+    entries = []
+    local_rows = catalog.rows('local_net_schedules', 'nets')
+    if len(local_rows) > MAX_LOCAL_NET_SCHEDULES:
+        entries.append(dict(warning=f'{len(local_rows) - MAX_LOCAL_NET_SCHEDULES} station local activities exceed the supported catalogue limit; review Local Nets.'))
+    for raw in local_rows[:MAX_LOCAL_NET_SCHEDULES]:
+        try:
+            schedule = LocalNetStore._decode_schedule(raw)
+            resource_row = frequencies.get(schedule.frequency_resource_key)
+            resource = FrequencyResource(**{key: value for key, value in resource_row.items()
+                         if key in FrequencyResource.__dataclass_fields__}) if resource_row else None
+            where = _where(resource) if resource else ('Mesh channel/details in instructions' if schedule.service == 'MESH' else 'Frequency not selected')
+            health = 'Station local activity; saved separately from the selected radio plan. Reminder only; no automatic tuning.'
+            if schedule.frequency_resource_key and not resource:
+                health += ' Frequency resource unavailable; review Local Nets.'
+            elif resource and (resource.retired or not resource.active):
+                health += ' Frequency resource retired or inactive; review Local Nets.'
+            elif resource and schedule.accepted_resource_version_hash and schedule.accepted_resource_version_hash != resource.version_hash:
+                health += ' Frequency resource changed; review Local Nets.'
+            if schedule.net_session_key:
+                health += ' Review linked-directory status in Local Nets.'
+            entries.append(dict(schedule=schedule, where=f'{schedule.service} · {where}', health=health))
+        except (TypeError, ValueError, KeyError):
+            entries.append(dict(schedule=None))
+    return tuple(entries)
 
 
 class PlannerModelCompiler:
@@ -645,6 +679,7 @@ class PlannerModelCompiler:
                     device_index={int(row["id"]): row for row in devices},
                     source_index={(key, str(row["id"])): row for key, rows in sources.items() for row in rows}, guard_reviews={},
                     choices=choices, choice_indices=choice_indices,
+                    local_entries=_local_canvas_entries(catalog),
                 )
                 self._store = store
                 self._identity = identity

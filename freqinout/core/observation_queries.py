@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Sequence
 
@@ -33,6 +33,8 @@ class ObservationQuery:
     grid: str = ""
     since_utc: str = ""
     limit: int = 200
+    traffic_mode: str = "normal"
+    until_utc: str = ""
 
 
 @dataclass(frozen=True)
@@ -91,8 +93,10 @@ def query_observations(
                     state=q.state,
                     grid=q.grid,
                     since_utc=q.since_utc,
+                    until_utc=q.until_utc,
                     limit=per_source_limit,
                     readonly=readonly,
+                    traffic_mode=q.traffic_mode,
                 )
             )
     else:
@@ -106,8 +110,10 @@ def query_observations(
             state=q.state,
             grid=q.grid,
             since_utc=q.since_utc,
+        until_utc=q.until_utc,
             limit=q.limit,
             readonly=readonly,
+            traffic_mode=q.traffic_mode,
         )
     group = _normalize_group(q.operating_group)
     search_text = str(q.search_text or "").strip()
@@ -118,7 +124,12 @@ def query_observations(
         and (not group or _observation_matches_group(observation, group))
         and _observation_matches_search(observation, search_text)
     ]
-    filtered.sort(key=_observation_sort_key, reverse=True)
+    if q.until_utc:
+        from freqinout.core.observation_time import parse_observation_utc
+        filtered.sort(key=lambda obs: (parse_observation_utc(obs.event_utc or obs.received_utc),
+                                       str(obs.observation_id or "")), reverse=True)
+    else:
+        filtered.sort(key=_observation_sort_key, reverse=True)
     return tuple(filtered[: max(1, int(q.limit or 200))])
 
 
@@ -161,7 +172,7 @@ def map_observation_rows(
                 exercise_layer=exercise_layer,
             ),
         )
-        for observation in query_observations(db_path, query, readonly=readonly)
+        for observation in query_observations(db_path, replace(query or ObservationQuery(), traffic_mode="all" if exercise_layer else "normal"), readonly=readonly)
     )
 
 
@@ -216,7 +227,9 @@ def operational_activity_snapshot(
         state=q.state,
         grid=q.grid,
         since_utc=q.since_utc,
+        until_utc=q.until_utc,
         limit=max(limit, q.limit or limit),
+        traffic_mode=q.traffic_mode,
     )
     group = _normalize_group(operating_group)
     observations = tuple(
@@ -284,7 +297,9 @@ def operational_awareness_snapshot(
         state=q.state,
         grid=q.grid,
         since_utc=q.since_utc,
+        until_utc=q.until_utc,
         limit=max(limit, q.limit or limit),
+        traffic_mode=q.traffic_mode,
     )
     group = _normalize_group(operating_group)
     scoped_observations = tuple(

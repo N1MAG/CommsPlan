@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, Future, TimeoutError
+from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,10 +16,12 @@ from freqinout.core.manual_forward_runtime import ForwardSettingsReader, ManualF
 from freqinout.core.mesh.models import MeshSendRequest, MeshSendResult
 from freqinout.core.mesh.settings import load_mesh_connection_configs
 from freqinout.core.mesh.store import list_mesh_health
-from freqinout.core.js8_send_service import _endpoint_tx_lock, preflight_js8_send, query_js8_selected_target, clear_js8_selected_target
-from freqinout.core.multi_radio_store import normalize_ptt_group, normalize_resource_group
-from freqinout.core.scheduler_command_safety import checked_ptt
-from freqinout.radio_interface.js8_api_client import JS8ApiClientRegistry, JS8ApiEndpoint
+from freqinout.core.js8_send_service import (
+    _endpoint_tx_lock, clear_js8_selected_target, managed_js8_attempt,
+    preflight_js8_send, query_js8_selected_target,
+)
+from freqinout.core.scheduler_command_safety import checked_ptt, station_command_resources
+from freqinout.radio_interface.js8_api_client import JS8ApiClientRegistry, JS8ApiCommandHeld, JS8ApiEndpoint
 
 
 class ManualForwardController(QObject):
@@ -179,33 +182,29 @@ class ManualForwardController(QObject):
         key = keys.get(radio_id)
         if key is None:
             return "failed", "Selected radio endpoint identity is unavailable."
-        resources = {"endpoint:" + key.canonical}
         manager = getattr(window, "station_runtime_manager", None)
         runtime = manager.get_runtime_for_device(radio_id) if manager is not None else None
-        ptt_group = normalize_ptt_group(getattr(runtime, "profile", {}).get("ptt_group"))
-        if ptt_group:
-            resources.add("ptt:" + ptt_group)
-        # Match the scheduler's shared-resource keys; unrelated radios stay free.
-        for policy in tuple(getattr(manager, "_rf_conflict_policies", ())):
-            ids = {int(policy.get("source_device_id") or 0), int(policy.get("target_device_id") or 0)}
-            if radio_id not in ids or not bool(int(policy.get("enabled", 1) or 0)):
-                continue
-            resources.add("rf:" + ":".join(str(i) for i in sorted(ids)))
-            trigger = dict(policy.get("trigger") or {})
-            for kind in ("antenna", "amplifier", "frontend", "band_overlap", "advanced_frequency"):
-                groups = trigger.get(kind + "_groups") or []
-                for group in groups.split(",") if isinstance(groups, str) else groups:
-                    normalized = normalize_resource_group(group)
-                    if normalized:
-                        resources.add(f"rf:{kind}:{normalized}")
-        resources = tuple(sorted(resources))
-        if not gate.acquire(resources):
-            return "failed", "The selected radio has another control operation in progress."
-        try:
+        resources = station_command_resources(
+            key, radio_id, getattr(runtime, "profile", {}),
+            tuple(getattr(manager, "_rf_conflict_policies", ())),
+        )
+        client = JS8ApiClientRegistry.get(
+            JS8ApiEndpoint(ident["host"], ident["port"]), timeout_s=0.8, auto_reconnect=True,
+        )
+        with ExitStack() as cleanup:
+            attempt = cleanup.enter_context(managed_js8_attempt(client))
+            if not attempt.check():
+                return "failed", "TX Coordination is holding this radio."
+            if attempt.reservation is not None:
+                if not attempt.route.coordinator.uses_gate(gate) or not set(resources) <= attempt.reservation.resources:
+                    return "failed", "TX Coordination binding does not match the selected radio."
+            else:
+                if not gate.acquire(resources):
+                    return "failed", "The selected radio has another control operation in progress."
+                cleanup.callback(gate.release, resources)
             reason = self.guard(destination)
             if reason:
                 return "failed", reason
-            client = JS8ApiClientRegistry.get(JS8ApiEndpoint(ident["host"], ident["port"]), timeout_s=0.8, auto_reconnect=True)
             # Lock is shared with existing JS8 send paths. Never clear external text/selection.
             lock = _endpoint_tx_lock(client)
             if not lock.acquire(timeout=1.0):
@@ -248,14 +247,22 @@ class ManualForwardController(QObject):
                     return "failed", reason
                 # Once submission starts, errors are ambiguous, not safe retry authority.
                 try:
-                    client.send("TX.SEND_MESSAGE", value=text)
+                    if attempt.route is not None:
+                        client.send("TX.SEND_MESSAGE", value=text, before_write=lambda: (
+                            gate.current(radio_id, stamp) and not self.stopped.is_set()
+                            and client.last_connected_ts == connected_at and attempt.check()
+                        ), tx_reservation=attempt.reservation)
+                    elif attempt.check():
+                        client.send("TX.SEND_MESSAGE", value=text)
+                    else:
+                        return "failed", "TX Coordination is holding this radio."
+                except JS8ApiCommandHeld:
+                    return "failed", "TX Coordination is holding this radio."
                 except Exception:
                     return "unknown", "JS8Call submission result is uncertain. Check JS8Call before any further action."
                 return "submitted", "Submitted to the selected JS8Call API; transmission and recipient receipt are unconfirmed."
             finally:
                 lock.release()
-        finally:
-            gate.release(resources)
 
     def _mesh_submit(self, request):
         future = Future()

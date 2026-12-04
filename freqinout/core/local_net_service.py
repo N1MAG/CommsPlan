@@ -31,7 +31,7 @@ def new_local_net_schedule_key() -> str:
 
 
 def _recurrence(value: object) -> str:
-    text = str(value or "Weekly").strip().lower().replace("-", "_").replace(" ", "_")
+    text = str(value or "Weekly").split(":", 1)[0].strip().lower().replace("-", "_").replace(" ", "_")
     return {"monthly": "periodic", "bi_weekly": "biweekly", "onetime": "one_time"}.get(text, text)
 
 
@@ -110,6 +110,13 @@ def schedule_from_directory_session(
     recurrence = _recurrence(session.recurrence)
     day = str(getattr(session, "day_utc", None) or "").strip().upper()
     weekdays = () if recurrence in {"daily", "one_time"} else ((DAY_INDEX[day],) if day in DAY_INDEX else ())
+    if str(session.recurrence or "").startswith("Weekly: "):
+        from freqinout.core.bundled_net_discovery import civil_weekdays
+        weekdays = civil_weekdays(session)
+    month_weeks = (1,) if recurrence == "periodic" else ()
+    if str(session.recurrence or "").startswith("Monthly:"):
+        from freqinout.core.bundled_net_discovery import published_monthly_rule
+        weekdays, month_weeks = published_monthly_rule(session)
     values: dict[str, Any] = {
         "local_net_schedule_key": schedule_key or new_local_net_schedule_key(),
         "name": str(getattr(entry, "name", None) or net_session_key),
@@ -119,7 +126,7 @@ def schedule_from_directory_session(
         "timezone_name": str(session.timezone or "UTC"),
         "duration_minutes": int(session.duration_minutes or 60),
         "weekdays": weekdays,
-        "month_weeks": (1,) if recurrence == "periodic" else (),
+        "month_weeks": month_weeks,
         "biweekly_anchor_date": session.effective_start_date if recurrence == "biweekly" else None,
         "one_time_local_date": session.effective_start_date if recurrence == "one_time" else None,
         "effective_start_date": session.effective_start_date,

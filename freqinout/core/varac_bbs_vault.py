@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from pathlib import PureWindowsPath
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -125,6 +125,7 @@ class VaultLocation:
     open_rule: str = "Public"
     retention_policy: str = "Use global BBS archive policy"
     retention_days: int = 0
+    named_access_policy_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,13 @@ class VaultPublishManifestEntry:
     mtime_ns: int
     sha256: str = ""
     source_path: str = ""
+    source_version: str = ""
+    live_identity: str = ""
+    prior_live_identity: str = ""
+    prior_source_name: str = ""
+    prior_sha256: str = ""
+    prior_source_path: str = ""
+    prior_source_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -565,13 +573,13 @@ def parse_vault_log_events(
         body = "\n".join([match.group("body")] + lines[1:]).strip()
         timestamp_utc = _parse_timestamp(match.group("stamp"))
         upper_body = body.upper()
-        connected = CONNECTED_RE.search(upper_body)
+        connected = CONNECTED_RE.match(upper_body)
         if connected:
             active_remote = _normalize_callsign(connected.group(1))
             continue
-        disconnect_match = DISCONNECT_RE.search(upper_body)
+        disconnect_match = re.match(r'^DISCONNECTED(?:\s+(?:FROM|BY|TO)\s+([A-Z0-9/]{3,15}))?\b', upper_body)
         if disconnect_match:
-            sender = active_remote or _extract_sender(body)
+            sender = _normalize_callsign(disconnect_match.group(1)) or active_remote
             events.append(
                 VaultLogEvent(
                     timestamp_utc=timestamp_utc,
@@ -582,7 +590,8 @@ def parse_vault_log_events(
                     log_path=log_path,
                 )
             )
-            active_remote = ""
+            if not sender or not active_remote or _callsign_matches(sender, active_remote):
+                active_remote = ""
             continue
 
         chat_match = CHAT_SENDER_RE.match(lines[0])
@@ -652,8 +661,6 @@ def parse_vault_log_events(
             elif stripped:
                 code_text = stripped
                 kind = "unlock"
-        elif not kind and DISCONNECT_RE.search(body):
-            kind = "disconnect"
         if not kind:
             continue
         events.append(
@@ -759,6 +766,7 @@ def load_vault_locations(value: object) -> List[VaultLocation]:
                 ).strip()
                 or "Use global BBS archive policy",
                 retention_days=retention_days,
+                named_access_policy_id=str(row.get("bbs_access_policy_id") or ""),
             )
         )
     return locations
@@ -788,6 +796,8 @@ def vault_locations_to_data(locations: Sequence[VaultLocation]) -> List[Dict[str
                 "retention_days": int(location.retention_days or 0),
             }
         )
+        if location.named_access_policy_id:
+            out[-1]["bbs_access_policy_id"] = location.named_access_policy_id
     return out
 
 
@@ -876,7 +886,7 @@ def compute_default_managed_root(live_bbs_dir: object) -> str:
     return str(live_path.parent / "FIO_BBS_Vault")
 
 
-def build_varac_bbs_vault_activity_signature(settings) -> Tuple[object, ...]:
+def build_varac_bbs_vault_activity_signature(settings, *, read_only=False) -> Tuple[object, ...]:
     """Return cheap, non-consuming evidence that a full vault run may be needed."""
 
     def stat_signature(path_value: object) -> Tuple[str, bool, int, int]:
@@ -899,7 +909,7 @@ def build_varac_bbs_vault_activity_signature(settings) -> Tuple[object, ...]:
     locations = load_vault_locations(settings.get("varac_bbs_vault_locations_v1", []))
     catalog_path = _explicit_catalog_db_path(settings)
     if catalog_path:
-        locations, station_meta = _station_catalog_vault_configuration(catalog_path, locations)
+        locations, station_meta = _station_catalog_vault_configuration(catalog_path, locations, read_only=read_only)
         managed_root = str(station_meta.get("station_managed_root") or managed_root)
     flamp_enabled = bool(settings.get("varac_bbs_vault_flamp_enabled", False))
     flamp_relay_dir = str(settings.get("varac_bbs_vault_flamp_relay_dir", "") or "").strip()
@@ -914,8 +924,9 @@ def build_varac_bbs_vault_activity_signature(settings) -> Tuple[object, ...]:
         "varac_bbs_vault_flamp_listing_max_age_days",
     )
     config_payload = {key: settings.get(key, None) for key in config_keys}
+    config_payload["station_meta"] = station_meta if catalog_path else {}
     config_payload["station_root"] = managed_root
-    config_payload["station_locations"] = [(row.id, row.source_dir, row.enabled) for row in locations]
+    config_payload["station_locations"] = [asdict(row) for row in locations]
     config_signature = json.dumps(config_payload, sort_keys=True, default=str)
     path_signatures: List[Tuple[str, bool, int, int]] = [
         stat_signature(live_bbs_dir),
@@ -1121,19 +1132,19 @@ def read_publish_manifest(path: object) -> List[VaultPublishManifestEntry]:
     if manifest_path is None or not manifest_path.exists():
         return []
     try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8") or "[]")
-    except Exception:
-        return []
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError("BBS serving manifest is unreadable; publication is paused") from exc
     if not isinstance(raw, list):
-        return []
+        raise ValueError("BBS serving manifest is invalid; publication is paused")
     entries: List[VaultPublishManifestEntry] = []
     for item in raw:
         if not isinstance(item, dict):
-            continue
+            raise ValueError("Invalid BBS serving manifest entry")
         live_name = str(item.get("live_name", "") or "").strip()
         source_name = str(item.get("source_name", "") or "").strip()
-        if not live_name or not source_name:
-            continue
+        if not _safe_live_name(live_name) or not source_name:
+            raise ValueError("Unsafe BBS serving manifest entry")
         try:
             size = int(item.get("size", 0) or 0)
         except Exception:
@@ -1150,8 +1161,17 @@ def read_publish_manifest(path: object) -> List[VaultPublishManifestEntry]:
                 mtime_ns=mtime_ns,
                 sha256=str(item.get("sha256", "") or "").strip(),
                 source_path=str(item.get("source_path", "") or "").strip(),
+                source_version=str(item.get("source_version", "") or "").strip(),
+                live_identity=str(item.get("live_identity", "") or "").strip(),
+                prior_live_identity=str(item.get("prior_live_identity", "") or "").strip(),
+                prior_source_name=str(item.get("prior_source_name", "") or "").strip(),
+                prior_sha256=str(item.get("prior_sha256", "") or "").strip(),
+                prior_source_path=str(item.get("prior_source_path", "") or "").strip(),
+                prior_source_version=str(item.get("prior_source_version", "") or "").strip(),
             )
         )
+    if len({entry.live_name.casefold() for entry in entries}) != len(entries):
+        raise ValueError("Ambiguous BBS serving manifest filenames")
     return entries
 
 
@@ -1176,6 +1196,9 @@ def scan_location_files(source_dir: object) -> Tuple[List[Path], int]:
     files: List[Path] = []
     ignored_dirs = 0
     for child in sorted(source_path.iterdir(), key=lambda item: item.name.lower()):
+        from freqinout.core.bbs_intake import _unsafe_file
+        if child.is_symlink() or _unsafe_file(child.name):
+            continue
         if child.is_dir():
             ignored_dirs += 1
             continue
@@ -1237,6 +1260,8 @@ def _with_filesystem_location_fallbacks(
     existing_aliases = {normalize_location_alias(location.alias, location.name) for location in merged}
     existing_aliases.add("ROOT")
     for child in sorted(locations_root.iterdir(), key=lambda item: item.name.lower()):
+        if child.name.startswith(".cp-bbs-location-") and child.name.endswith(".pending"):
+            continue  # private, unfinished location creation is never advertised
         if not child.is_dir() or child.name == DEFAULT_LOCATION_NAME:
             continue
         alias = normalize_location_alias("", child.name)
@@ -1277,17 +1302,17 @@ def build_publish_manifest(source_dir: object, *, virtual_files: Sequence[_Virtu
 
     def _unique_name(raw_name: str) -> str:
         safe_name = safe_varac_bbs_filename(raw_name, max_len=MAX_MANIFEST_FILENAME_LENGTH)
-        if safe_name not in used_names:
-            used_names.add(safe_name)
+        if safe_name.casefold() not in used_names:
+            used_names.add(safe_name.casefold())
             return safe_name
         stem = Path(safe_name).stem
         suffix = Path(safe_name).suffix
         counter = 2
         candidate = f"{stem}-{counter}{suffix}"
-        while candidate in used_names:
+        while candidate.casefold() in used_names:
             counter += 1
             candidate = f"{stem}-{counter}{suffix}"
-        used_names.add(candidate)
+        used_names.add(candidate.casefold())
         return candidate
 
     for child in files:
@@ -1382,63 +1407,99 @@ def _entries_equal(a: VaultPublishManifestEntry, b: VaultPublishManifestEntry, *
     return src_hash == dst_hash
 
 
+class BbsCatalogUnavailable(ValueError):
+    """An explicitly selected catalogue cannot safely authorize publication."""
+
+
 def _db_backed_manifest_entries(
     location: VaultLocation,
     *,
     manifest_db_path: object = "",
     virtual_files: Sequence[_VirtualFile] = (),
 ) -> Optional[List[VaultPublishManifestEntry]]:
+    if not location.enabled:
+        return []
     # A caller that has a catalog identity must pass it explicitly.  Empty
     # paths intentionally select the legacy filesystem manifest, rather than
     # silently borrowing the process-wide FIO database.
     if not str(manifest_db_path or "").strip():
         return None
     db_path = _resolve_path(manifest_db_path)
-    if db_path is None or not db_path.exists():
-        return None
+    if db_path is None or not db_path.is_file():
+        raise BbsCatalogUnavailable("BBS catalogue is unavailable; existing served files were left unchanged.")
     try:
         with connect_sqlite(db_path) as conn:
             ensure_bbs_library_schema(conn)
             if not location_has_bbs_catalog(conn, location.id):
-                return None
+                raise BbsCatalogUnavailable("BBS location is not in the saved catalogue; refresh its configuration.")
             configured_source = str(_effective_location_source_dir(location, "") or "").strip()
             catalog_source = bbs_location_catalog_source_dir(conn, location.id)
-            if configured_source and catalog_source and str(Path(catalog_source).expanduser()) != str(Path(configured_source).expanduser()):
-                return None
+            if configured_source and catalog_source and Path(catalog_source).expanduser().resolve() != Path(configured_source).expanduser().resolve():
+                raise BbsCatalogUnavailable("BBS location changed while loading; refresh before serving it.")
             rows = list_bbs_location_manifest_rows(conn, location.id)
+            approvals = {}
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bbs_automation_operations'").fetchone():
+                columns = {item[1] for item in conn.execute('PRAGMA table_info(bbs_automation_operations)')}
+                if 'delivery_mode' in columns:
+                    for artifact, version, digest in conn.execute(
+                        "SELECT artifact_id,source_version,content_hash FROM bbs_automation_operations WHERE target_location_id=? AND delivery_mode='link' ORDER BY updated_utc,fingerprint",
+                        (location.id,)):
+                        approvals.setdefault(artifact, set()).add((version,digest))
+    except BbsCatalogUnavailable:
+        raise
     except Exception as exc:
         log_bbs_library_sync_failure(exc)
-        return None
+        raise BbsCatalogUnavailable("BBS catalogue could not be read; existing served files were left unchanged.") from exc
 
     entries: List[VaultPublishManifestEntry] = []
     used_names: set[str] = set()
 
     def _unique_name(raw_name: str) -> str:
         safe_name = safe_varac_bbs_filename(raw_name, max_len=MAX_MANIFEST_FILENAME_LENGTH)
-        if safe_name not in used_names:
-            used_names.add(safe_name)
+        if safe_name.casefold() not in used_names:
+            used_names.add(safe_name.casefold())
             return safe_name
         stem = Path(safe_name).stem
         suffix = Path(safe_name).suffix
         counter = 2
         candidate = f"{stem}-{counter}{suffix}"
-        while candidate in used_names:
+        while candidate.casefold() in used_names:
             counter += 1
             candidate = f"{stem}-{counter}{suffix}"
-        used_names.add(candidate)
+        used_names.add(candidate.casefold())
         return candidate
 
     for row in rows:
+        from freqinout.core.bbs_intake import _unsafe_file
+        if _unsafe_file(Path(row.source_path).name):
+            continue
         source_path = _resolve_path(row.source_path)
         if source_path is None or not source_path.exists() or not source_path.is_file():
             continue
+        approved_version = str((row.metadata or {}).get('approved_source_version') or '')
+        approved_hash = str(row.content_hash or '')
+        if row.artifact_id in approvals:
+            from freqinout.core.bbs_intake import _version as link_version
+            current_version = link_version(source_path)
+            matching = [digest for version,digest in approvals[row.artifact_id] if version == current_version]
+            if not matching:
+                continue
+            approved_version, approved_hash = current_version, matching[0]
+        if approved_version:
+            from freqinout.core.bbs_intake import _version as link_version
+            try:
+                if link_version(source_path) != approved_version:
+                    continue
+            except (OSError,ValueError):
+                continue
         entries.append(
             VaultPublishManifestEntry(
+                source_version=approved_version,
                 source_name=f"@artifact/{row.artifact_id}",
                 live_name=_unique_name(row.live_name or row.display_name or source_path.name),
                 size=int(row.size or 0),
                 mtime_ns=int(row.mtime_ns or 0),
-                sha256=str(row.content_hash or ""),
+                sha256=approved_hash,
                 source_path=str(source_path),
             )
         )
@@ -1456,6 +1517,68 @@ def _db_backed_manifest_entries(
     return entries
 
 
+def _safe_live_name(name: str) -> bool:
+    return bool(name and name not in {'.', '..'} and '/' not in name and '\\' not in name
+                and not any(ord(char) < 32 for char in name))
+
+
+def _owned_live_file(path: Path, entry: VaultPublishManifestEntry) -> bool:
+    """Never infer ownership merely from a helper name or existing basename."""
+    from freqinout.core.bbs_intake import _version
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        current = _version(path)
+        if entry.live_identity and current == entry.live_identity:
+            return True
+        if entry.prior_live_identity and current == entry.prior_live_identity:
+            return True
+        # A prepared hardlink/rename changes ctime. Its inode plus prepared
+        # byte hash recover ownership after an interrupted manifest commit.
+        if entry.live_identity and json.loads(current)[:4] == json.loads(entry.live_identity)[:4]:
+            return bool(entry.sha256 and _hash_file(path) == entry.sha256)
+        return False  # Old basename/hash alone cannot prove file ownership.
+    except (OSError, ValueError):
+        return False
+
+
+def _persist_serving_manifest(path: Path, entries) -> None:
+    text = _publish_manifest_text(entries)
+    if path.exists() and path.read_text(encoding='utf-8') == text:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + f'.{uuid.uuid4().hex}.tmp')
+    try:
+        with temporary.open('w', encoding='utf-8') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _attributed_serving_entry(path, entry):
+    """A prepared replacement may still contain the prior artifact's bytes."""
+    if not entry.prior_live_identity or not path.is_file() or path.is_symlink():
+        return entry
+    from freqinout.core.bbs_intake import _version
+    version = _version(path)
+    digest = _hash_file(path)
+    if ((entry.live_identity and json.loads(version)[:4] == json.loads(entry.live_identity)[:4]
+            and entry.sha256 and digest == entry.sha256) or version == entry.live_identity):
+        return entry
+    if json.loads(version)[:4] == json.loads(entry.prior_live_identity)[:4]:
+        if not entry.prior_source_name or not entry.prior_sha256 or digest != entry.prior_sha256:
+            raise BbsCatalogUnavailable('An unfinished serving copy has no verified prior source. Review BBS files before replacing it.')
+        info = path.stat()
+        return replace(entry, source_name=entry.prior_source_name, sha256=entry.prior_sha256,
+            source_path=entry.prior_source_path, source_version=entry.prior_source_version,
+            live_identity=version, size=info.st_size, mtime_ns=info.st_mtime_ns,
+            prior_live_identity='', prior_source_name='', prior_sha256='', prior_source_path='', prior_source_version='')
+    return entry  # An unowned replacement remains protected by the publisher.
+
+
 def _publish_manifest_entries(
     entries: Sequence[VaultPublishManifestEntry],
     *,
@@ -1463,102 +1586,180 @@ def _publish_manifest_entries(
     live_bbs_dir: object,
     managed_root: object,
     virtual_files: Sequence[_VirtualFile] = (),
+    validate_catalog=None,
+    manifest_db_path: object = "",
 ) -> VaultPublishResult:
+    from freqinout.core.bbs_file_management import bbs_endpoint_lock
+    with bbs_endpoint_lock(_managed_root_paths(managed_root)['root'], _resolve_path(live_bbs_dir)):
+        return _publish_manifest_entries_locked(entries, source_dir=source_dir, live_bbs_dir=live_bbs_dir,
+            managed_root=managed_root, virtual_files=virtual_files, validate_catalog=validate_catalog,
+            manifest_db_path=manifest_db_path)
+
+
+def _publish_manifest_entries_locked(
+    entries: Sequence[VaultPublishManifestEntry],
+    *, source_dir, live_bbs_dir, managed_root, virtual_files=(), validate_catalog=None,
+    manifest_db_path="",
+) -> VaultPublishResult:
+    from freqinout.core.bbs_intake import _version
+    from freqinout.core.message_file_scanner import is_fio_bbs_helper_file_name
     live_dir = _resolve_path(live_bbs_dir)
     if live_dir is None:
         raise ValueError("Live BBS directory is required")
-    live_dir.mkdir(parents=True, exist_ok=True)
-    src_root = _resolve_path(source_dir)
     manifest_path = _manifest_path_for(managed_root, live_bbs_dir)
     previous_manifest = read_publish_manifest(manifest_path)
+    previous_manifest = [_attributed_serving_entry(live_dir / entry.live_name, entry) for entry in previous_manifest]
     previous_map = _entry_map(previous_manifest)
-    # VarAC owns these sidecars until the transfer ends, even if a prior
-    # manifest tracked one or its basename resembles a generated helper.
     entries = [entry for entry in entries if not _is_varac_transfer_file(entry.live_name)]
-    next_map = _entry_map(entries)
+    if any(not _safe_live_name(entry.live_name) for entry in entries):
+        raise ValueError("Unsafe BBS publication filename")
+    if len({entry.live_name.casefold() for entry in entries}) != len(entries):
+        raise ValueError("Duplicate BBS publication filename")
+    live_dir.mkdir(parents=True, exist_ok=True)
+    src_root = _resolve_path(source_dir)
     virtual_map = {f"@virtual/{entry.name}": entry for entry in virtual_files}
-
-    published = 0
-    for entry in entries:
-        dst = live_dir / entry.live_name
-        previous = previous_map.get(entry.live_name)
-        if previous is not None and dst.exists() and _entries_equal(entry, previous, src_root=src_root, dst_root=live_dir):
-            continue
-        tmp_name = f".fio-vault-{uuid.uuid4().hex}.tmp"
-        tmp_path = live_dir / tmp_name
-        if entry.source_name.startswith("@virtual/"):
-            virtual = virtual_map.get(entry.source_name)
-            if virtual is None:
+    materialized = []
+    staged = []
+    published = removed = 0
+    repair_names = None
+    try:
+        for entry in entries:
+            dst = live_dir / entry.live_name
+            previous = previous_map.get(entry.live_name)
+            if (previous and previous.source_name.startswith('@artifact/') and is_fio_bbs_helper_file_name(previous.live_name)
+                    and _owned_live_file(dst, previous)):
+                # Legacy physical helper copies require their separate reviewed
+                # action. Ordinary publication cannot repurpose this filename.
+                materialized.append(previous)
                 continue
-            tmp_path.write_text(str(virtual.content or ""), encoding="utf-8")
-        else:
-            source_path = _source_path_for_entry(entry, src_root)
-            if source_path is None:
-                raise ValueError("Location source directory is required")
-            shutil.copy2(source_path, tmp_path)
-        os.replace(tmp_path, dst)
-        published += 1
-
-    removed = 0
-    for live_name in previous_map:
-        if live_name in next_map or _is_varac_transfer_file(live_name):
-            continue
-        target = live_dir / live_name
-        if target.exists():
-            try:
-                target.unlink()
+            exists = dst.exists() or dst.is_symlink()
+            owned = bool(previous and _owned_live_file(dst, previous))
+            if exists and not owned:
+                continue  # An operator/native app owns this collision.
+            if owned and _entries_equal(entry, previous, src_root=src_root, dst_root=live_dir) and (not previous.prior_live_identity or _hash_file(dst) == entry.sha256):
+                materialized.append(replace(entry, live_identity=_version(dst), sha256=previous.sha256))
+                continue
+            # VarAC filenames are case-insensitive even on Linux. Only an
+            # actual repair scans for conflicting native spellings.
+            if repair_names is None:
+                repair_names = {}
+                for child in live_dir.iterdir():
+                    repair_names.setdefault(child.name.casefold(), set()).add(child.name)
+            if repair_names.get(dst.name.casefold(), set()) - {dst.name}:
+                continue
+            tmp_path = live_dir / f".fio-vault-{uuid.uuid4().hex}.tmp"
+            staged.append((tmp_path, dst, entry, previous, None, ''))
+            source = None
+            before = ''
+            if entry.source_name.startswith("@virtual/"):
+                virtual = virtual_map.get(entry.source_name)
+                if virtual is None:
+                    raise ValueError("BBS generated helper is unavailable")
+                tmp_path.write_text(str(virtual.content or ""), encoding="utf-8")
+            else:
+                source = _source_path_for_entry(entry, src_root)
+                if source is None:
+                    raise ValueError("Location source directory is required")
+                before = _version(source)
+                if entry.source_version and before != entry.source_version:
+                    raise ValueError("BBS source changed; refresh received files before serving")
+                shutil.copy2(source, tmp_path)
+            digest = _hash_file(tmp_path)
+            if entry.sha256 and digest != entry.sha256:
+                raise ValueError("BBS source bytes changed; refresh received files before serving")
+            if source is not None and _version(source) != before:
+                raise ValueError("BBS source changed while preparing its serving copy")
+            staged[-1] = (tmp_path, dst, replace(entry, sha256=digest), previous, source, before)
+        # Validate the complete prepared set before modifying any live file.
+        for tmp_path, dst, entry, previous, source, before in staged:
+            if source is not None and _version(source) != before:
+                raise ValueError("BBS source changed while preparing publication")
+        if validate_catalog is not None:
+            validate_catalog()
+        # Expected instructions remain visible even when a native collision
+        # prevents materialization. This is desired projection, never ownership.
+        _persist_serving_manifest(manifest_path.with_suffix('.expected.json'),
+                                  [entry for entry in entries if entry.source_name.startswith('@virtual/')])
+        from freqinout.core.bbs_helper_recovery import record_helper_projection
+        record_helper_projection(manifest_path, virtual_files)
+        # Keep the old artifact binding intact if archival fails. Writing the
+        # new intent first would make a retry misattribute the old live bytes.
+        if manifest_db_path:
+            from freqinout.core.bbs_file_management import archive_retired_bbs_copy
+            for tmp_path, dst, entry, previous, source, before in staged:
+                if (previous and previous.source_name != entry.source_name
+                        and _owned_live_file(dst, previous)):
+                    archive_retired_bbs_copy(manifest_db_path, entry=previous,
+                        live_root=live_dir, managed_root=managed_root)
+        # Record recoverable old/new ownership before the first live mutation.
+        intent = dict(previous_map)
+        intent.update(_entry_map(materialized))
+        for tmp_path, dst, entry, previous, source, before in staged:
+            intent[entry.live_name] = replace(entry, live_identity=_version(tmp_path),
+                prior_live_identity=previous.live_identity if previous else '',
+                prior_source_name=previous.source_name if previous else '',
+                prior_sha256=previous.sha256 if previous else '',
+                prior_source_path=previous.source_path if previous else '',
+                prior_source_version=previous.source_version if previous else '')
+        _persist_serving_manifest(manifest_path, list(intent.values()))
+        mutation_names = {}
+        if staged:
+            for child in live_dir.iterdir():
+                mutation_names.setdefault(child.name.casefold(), set()).add(child.name)
+        for tmp_path, dst, entry, previous, source, before in staged:
+            if (dst.exists() or dst.is_symlink()) and not (previous and _owned_live_file(dst, previous)):
+                continue
+            if mutation_names.get(dst.name.casefold(), set()) - {dst.name}:
+                continue
+            if not dst.exists():
+                try:
+                    os.link(tmp_path, dst)  # Atomic no-clobber for new names.
+                except FileExistsError:
+                    continue
+                tmp_path.unlink()
+            else:
+                os.replace(tmp_path, dst)
+            materialized.append(replace(entry, live_identity=_version(dst)))
+            published += 1
+        next_map = _entry_map(materialized)
+        for live_name, previous in previous_map.items():
+            if live_name in next_map or _is_varac_transfer_file(live_name):
+                continue
+            target = live_dir / live_name
+            if (previous.source_name.startswith('@artifact/') and is_fio_bbs_helper_file_name(live_name)
+                    and _owned_live_file(target, previous)):
+                materialized.append(previous)
+                next_map[live_name] = previous
+                continue
+            if _owned_live_file(target, previous):
+                from freqinout.core.bbs_file_management import archive_retired_bbs_copy
+                archived = archive_retired_bbs_copy(manifest_db_path, entry=previous,
+                    live_root=live_dir, managed_root=managed_root)
+                if not archived:
+                    target.unlink()
                 removed += 1
-            except OSError:
-                pass
-    for child in sorted(live_dir.iterdir(), key=lambda item: item.name.lower()):
-        if not child.is_file():
-            continue
-        if child.name in next_map or _is_varac_transfer_file(child.name):
-            continue
-        if _is_fio_bbs_generated_listing(child.name):
-            try:
-                child.unlink()
-                removed += 1
-            except OSError:
-                pass
+        # Only manifest-proven ownership permits retirement, including helpers.
+        _persist_serving_manifest(manifest_path, materialized)
+        _persist_serving_manifest(_manifest_path_for(managed_root), materialized)
+        unmanaged = tuple(child.name for child in sorted(live_dir.iterdir(), key=lambda item: item.name.lower())
+                          if child.is_file() and child.name not in next_map
+                          and not _is_varac_transfer_file(child.name) and not child.name.startswith('.fio-vault-'))
+        return VaultPublishResult(changed=bool(published or removed or materialized != previous_manifest),
+            published_count=published, removed_count=removed, unmanaged_live_files=unmanaged,
+            manifest_path=str(manifest_path), ignored_directories=0)
+    finally:
+        for tmp_path, *_ in staged:
+            tmp_path.unlink(missing_ok=True)
 
-    next_manifest_text = _publish_manifest_text(entries)
-    existing_manifest_text = ""
-    if manifest_path.exists():
-        try:
-            existing_manifest_text = manifest_path.read_text(encoding="utf-8")
-        except Exception:
-            existing_manifest_text = ""
-    if not manifest_path.exists() or existing_manifest_text != next_manifest_text:
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(next_manifest_text, encoding="utf-8")
-        # Keep the historical path as a diagnostics-only pointer to the most
-        # recently materialized instance. Runtime reconciliation always uses
-        # the radio-specific manifest above.
-        compatibility_manifest = _manifest_path_for(managed_root)
-        compatibility_manifest.write_text(next_manifest_text, encoding="utf-8")
-    else:
-        log.debug("VARAC_VAULT_MANIFEST|unchanged|entries=%s|write_skipped=true", len(entries))
 
-    unmanaged: List[str] = []
-    tracked = set(next_map.keys())
-    for child in sorted(live_dir.iterdir(), key=lambda item: item.name.lower()):
-        if not child.is_file():
-            continue
-        if child.name.startswith(".fio-vault-") or _is_varac_transfer_file(child.name):
-            continue
-        if child.name not in tracked:
-            unmanaged.append(child.name)
-
-    changed = bool(published or removed or list(entries) != list(previous_manifest))
-    return VaultPublishResult(
-        changed=changed,
-        published_count=published,
-        removed_count=removed,
-        unmanaged_live_files=tuple(unmanaged),
-        manifest_path=str(manifest_path),
-        ignored_directories=0,
-    )
+def _catalog_validator(location, db_path, entries, virtual_files=()):
+    if not str(db_path or '').strip():
+        return None
+    def validate():
+        current = _db_backed_manifest_entries(location, manifest_db_path=db_path, virtual_files=virtual_files)
+        if current != entries:
+            raise BbsCatalogUnavailable('BBS catalogue changed during preparation; refresh before serving.')
+    return validate
 
 
 def publish_location(
@@ -1580,6 +1781,8 @@ def publish_location(
         source_dir=source_dir,
         live_bbs_dir=live_bbs_dir,
         managed_root=managed_root,
+        validate_catalog=_catalog_validator(location, manifest_db_path, entries, ()),
+        manifest_db_path=manifest_db_path,
     )
     return VaultPublishResult(
         changed=result.changed,
@@ -1883,21 +2086,8 @@ def _root_virtual_files(
             )
         )
         order += 1
-    if not command_entries and include_enabled_fallback:
-        for location in locations:
-            if not location.enabled or location.id == default_location_id:
-                continue
-            if str(location.visibility_rule or "Public").strip() == "Hidden":
-                continue
-            command_entries.append(
-                _root_location_helper_entry(
-                    location,
-                    default_location_id=default_location_id,
-                    global_code_policy=global_code_policy,
-                    order=order,
-                )
-            )
-            order += 1
+    # Empty authorized results stay empty. Recovery must use the same saved
+    # visibility/listing rules as ordinary serving, never a broader fallback.
     if flamp_enabled:
         command_entries.append(_command_helper_entry(order, "FLAMP", "show Flamp block fill commands"))
     if not command_entries:
@@ -1916,6 +2106,8 @@ def _filesystem_location_virtual_files(managed_root: object) -> List[_VirtualFil
     seen_aliases = {"ROOT"}
     order = 20
     for child in sorted(locations_root.iterdir(), key=lambda item: item.name.lower()):
+        if child.name.startswith(".cp-bbs-location-") and child.name.endswith(".pending"):
+            continue  # private, unfinished location creation is never advertised
         if not child.is_dir():
             continue
         if child.name == DEFAULT_LOCATION_NAME:
@@ -2042,6 +2234,8 @@ def publish_root_view(
         source_dir=source_dir,
         live_bbs_dir=live_bbs_dir,
         managed_root=managed_root,
+        validate_catalog=_catalog_validator(default_location, manifest_db_path, manifest, virtual_files),
+        manifest_db_path=manifest_db_path,
         virtual_files=virtual_files,
     )
     return VaultPublishResult(
@@ -2074,6 +2268,8 @@ def publish_location_view(
         source_dir=source_dir,
         live_bbs_dir=live_bbs_dir,
         managed_root=managed_root,
+        validate_catalog=_catalog_validator(location, manifest_db_path, manifest, virtual_files),
+        manifest_db_path=manifest_db_path,
         virtual_files=virtual_files,
     )
     return VaultPublishResult(
@@ -3135,7 +3331,9 @@ def _load_db_events(varac_db_path: Path, *, last_datastream_id: int, alias_map: 
         if not remote_callsign and entry_type_id == 1 and entry_callsign:
             remote_callsign = entry_callsign
 
-        if DISCONNECT_RE.search(upper):
+        disconnect = re.fullmatch(r'DISCONNECTED(?:\s+(?:FROM|BY|TO)\s+([A-Z0-9/]{3,15}))?[.!]?', upper)
+        if (disconnect and entry_type_id != 1 and not entry_callsign
+                and (not disconnect.group(1) or _callsign_matches(disconnect.group(1), remote_callsign))):
             events.append(
                 VaultDbEvent(
                     row_id=row_id,
@@ -3908,12 +4106,16 @@ def _apply_open_request(
         return VaultActionResult(action, False, summary, next_state)
 
     open_rule = str(matched_location.open_rule or "Public").strip()
-    if open_rule != "Public" and not _location_sender_allowed(
+    if not _sender_globally_allowed(
+        sender,
+        global_allowed_callsigns=global_allowed_callsigns,
+        limit_access_enabled=limit_access_enabled,
+    ) or (open_rule != "Public" and not _location_sender_allowed(
         sender,
         location=matched_location,
         global_allowed_callsigns=global_allowed_callsigns,
         limit_access_enabled=limit_access_enabled,
-    ):
+    )):
         summary = f"Managed BBS Library rejected {sender}; callsign is not allowed for {matched_location.name}."
         return _access_prompt_result(
             state=state,
@@ -4170,6 +4372,16 @@ def _reconcile_current_location(
                 reset_reason = "location_unavailable"
             elif (
                 mode != "access-prompt"
+                and bool(runtime_state.current_session_callsign)
+                and not _sender_globally_allowed(
+                    runtime_state.current_session_callsign,
+                    global_allowed_callsigns=global_allowed_callsigns,
+                    limit_access_enabled=limit_access_enabled,
+                )
+            ):
+                reset_reason = "station_access_revoked"
+            elif (
+                mode != "access-prompt"
                 and current_location.id != default_location_id
                 and current_location.open_rule != "Public"
                 and not _location_sender_allowed(
@@ -4303,46 +4515,49 @@ def _summary_text(runtime_state: VaultRuntimeState) -> str:
 def _station_catalog_vault_configuration(
     db_path: object,
     fallback_locations: Sequence[VaultLocation],
+    *, read_only=False,
 ) -> tuple[List[VaultLocation], Dict[str, str]]:
     """Load station-owned location policy without scanning source folders."""
 
+    # A named fallback cannot authorize if its registry cannot be verified.
+    fallback = [replace(loc, enabled=False) if loc.named_access_policy_id else loc for loc in fallback_locations]
     resolved = _resolve_path(db_path)
-    if resolved is None:
-        return list(fallback_locations), {}
+    if not str(db_path or "").strip():
+        return fallback, {}
+    if resolved is None or not resolved.is_file():
+        raise BbsCatalogUnavailable("BBS catalogue is unavailable; publication is paused.")
     try:
-        with connect_sqlite(resolved) as conn:
-            ensure_bbs_library_schema(conn)
+        from freqinout.core.sqlite_utils import connect_sqlite_readonly
+        with (connect_sqlite_readonly(resolved) if read_only else connect_sqlite(resolved)) as conn:
+            if not read_only:
+                ensure_bbs_library_schema(conn)
+            if not conn.in_transaction:
+                conn.execute('BEGIN')
             records = list_bbs_locations(conn, include_disabled=True)
             meta_rows = conn.execute(
                 "SELECT key, value FROM bbs_library_meta WHERE key LIKE 'station_%' OR key='global_retention_days'"
             ).fetchall()
+            if not records:
+                owned = any(str(k) in ('station_managed_root', 'station_default_location_id') for k,v in meta_rows)
+                binding_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bbs_location_access_policies'").fetchone()
+                bound = binding_table and conn.execute('SELECT 1 FROM bbs_location_access_policies LIMIT 1').fetchone()
+                return ([replace(loc, enabled=False) for loc in fallback] if owned or bound else fallback), {str(k):str(v) for k,v in meta_rows}
+            location_data = []
+            for record in records:
+                payload = dict(record.metadata or {})
+                payload.update(id=record.location_id, name=record.name, source_dir=record.source_dir,
+                    enabled=record.enabled, open_rule=record.access_rule,
+                    visibility_rule=payload.get('visibility_rule','Public'),
+                    retention_policy={'manual':'Keep until manually removed',
+                        'expire_after_days':'Archive this location by age'}.get(record.retention_mode,'Use global BBS archive policy'),
+                    retention_days=record.retention_days)
+                location_data.append(payload)
+            from freqinout.core.bbs_named_access_policy import sanitize_named_locations
+            location_data = sanitize_named_locations(conn, location_data)
+            return load_vault_locations(location_data), {str(k):str(v) for k,v in meta_rows}
     except Exception as exc:
         log_bbs_library_sync_failure(exc)
-        return list(fallback_locations), {}
-    if not records:
-        return list(fallback_locations), {str(key or ""): str(value or "") for key, value in meta_rows}
-    location_data: List[Dict[str, object]] = []
-    for record in records:
-        payload = dict(record.metadata or {})
-        payload.update(
-            {
-                "id": record.location_id,
-                "name": record.name,
-                "source_dir": record.source_dir,
-                "enabled": record.enabled,
-                "open_rule": record.access_rule,
-                "visibility_rule": payload.get("visibility_rule", "Public"),
-                "retention_policy": {
-                    "manual": "Keep until manually removed",
-                    "expire_after_days": "Archive this location by age",
-                }.get(record.retention_mode, "Use global BBS archive policy"),
-                "retention_days": record.retention_days,
-            }
-        )
-        location_data.append(payload)
-    return load_vault_locations(location_data), {
-        str(key or ""): str(value or "") for key, value in meta_rows
-    }
+        raise BbsCatalogUnavailable("BBS catalogue could not be read; publication is paused.") from exc
 
 
 def _explicit_catalog_db_path(settings: object) -> object:
@@ -4360,7 +4575,20 @@ def _explicit_catalog_db_path(settings: object) -> object:
     return ""
 
 
-def run_varac_bbs_vault(settings) -> VaracBbsVaultRunResult:
+def run_varac_bbs_vault(settings, *, shared_cluster: bool = False) -> VaracBbsVaultRunResult:
+    from freqinout.core.bbs_helper_recovery import repair_current_helpers, record_recovery_guard, capture_guard_evidence
+    if not shared_cluster:
+        repaired = repair_current_helpers(settings)
+        if repaired is not None:
+            return repaired
+    before = capture_guard_evidence(settings) if not shared_cluster else None
+    result = _run_varac_bbs_vault(settings, shared_cluster=shared_cluster)
+    if result.enabled and not shared_cluster:
+        record_recovery_guard(settings, expected_evidence=before)
+    return result
+
+
+def _run_varac_bbs_vault(settings, *, shared_cluster: bool = False) -> VaracBbsVaultRunResult:
     enabled = bool(settings.get("varac_bbs_vault_enabled", False) if settings is not None else False)
     if not enabled:
         return VaracBbsVaultRunResult(False, 0, 0, False, DEFAULT_LOCATION_ID, "", "Managed BBS Library disabled")
@@ -4383,7 +4611,13 @@ def run_varac_bbs_vault(settings) -> VaracBbsVaultRunResult:
     # on the folder-backed contract.  They must never borrow the operator's
     # process-global station database by accident.
     manifest_db_path = _explicit_catalog_db_path(settings)
-    locations, station_meta = _station_catalog_vault_configuration(manifest_db_path, legacy_locations)
+    try:
+        locations, station_meta = _station_catalog_vault_configuration(manifest_db_path, legacy_locations)
+    except BbsCatalogUnavailable as exc:
+        state = load_vault_runtime_state(settings.get("varac_bbs_vault_runtime_state_v1", {}))
+        summary = str(exc)
+        _persist_runtime_state(settings, _update_state(state, last_action=summary, last_error=summary), summary)
+        return VaracBbsVaultRunResult(True, 0, 0, False, state.current_location_id, state.current_session_callsign, summary)
     station_root = str(station_meta.get("station_managed_root") or "").strip()
     if station_root:
         managed_root = station_root
@@ -4423,25 +4657,67 @@ def run_varac_bbs_vault(settings) -> VaracBbsVaultRunResult:
         return VaracBbsVaultRunResult(True, 0, 0, False, error_state.current_location_id, error_state.current_session_callsign, summary)
 
     try:
-        sync_bbs_locations_from_folders(
-            manifest_db_path,
-            [
-                {
-                    "id": location.id,
-                    "name": location.name,
-                    "source_dir": _effective_location_source_dir(location, managed_root),
-                    "enabled": location.enabled,
-                    "alias": location.alias,
-                    "visibility_rule": location.visibility_rule,
-                    "open_rule": location.open_rule,
-                    "retention_policy": location.retention_policy,
-                    "retention_days": location.retention_days,
-                }
-                for location in locations
-            ],
-        )
+        if str(manifest_db_path or "").strip():
+            sync_bbs_locations_from_folders(
+                manifest_db_path,
+                [
+                    {
+                        "id": location.id,
+                        "name": location.name,
+                        "source_dir": location.source_dir,
+                        "enabled": location.enabled,
+                        "alias": location.alias,
+                        "visibility_rule": location.visibility_rule,
+                        "open_rule": location.open_rule,
+                        "retention_policy": location.retention_policy,
+                        "retention_days": location.retention_days,
+                    }
+                    for location in locations
+                ],
+            )
     except Exception as exc:
         log_bbs_library_sync_failure(exc)
+
+    if shared_cluster:
+        # All native instances can browse this directory at the same time.
+        # Publish a common view without visitor-specific access or overlays.
+        location = _location_by_id(locations, default_location_id)
+        public_default = (
+            location is not None and location.enabled and location.open_rule == "Public"
+            and location.visibility_rule == "Public" and not limit_access_enabled
+        )
+        summary = "Managed BBS Library · Shared cluster Default view"
+        try:
+            if public_default:
+                result = publish_location(
+                    location, live_bbs_dir=live_bbs_dir, managed_root=managed_root,
+                    manifest_db_path=manifest_db_path,
+                )
+            else:
+                result = _publish_manifest_entries(
+                    (), source_dir=managed_root, live_bbs_dir=live_bbs_dir, managed_root=managed_root,
+                )
+                summary = "Managed BBS Library · Shared cluster folder needs a public Default location"
+        except Exception as exc:
+            summary = f"Managed BBS Library degraded: {exc}"
+            _persist_runtime_state(settings, runtime_state, summary)
+            return VaracBbsVaultRunResult(True, 0, 0, False, default_location_id, "", summary)
+        next_state = _update_state(
+            runtime_state, current_location_id=default_location_id, current_session_callsign="",
+            current_session_qso_guid="", current_view_mode=DEFAULT_VIEW_MODE,
+            current_view_label=_summary_location_name(locations, default_location_id),
+            current_overlay_file="", last_action=summary, last_error="",
+            last_publish_manifest_path=result.manifest_path,
+            last_publish_ts=time.time() if result.changed else runtime_state.last_publish_ts,
+            unmanaged_live_files=list(result.unmanaged_live_files),
+        )
+        _persist_runtime_state(settings, next_state, summary)
+        return VaracBbsVaultRunResult(
+            True, 0, 0, result.changed, default_location_id, "", summary,
+            state_changed=vault_runtime_state_to_data(next_state) != initial_state_data,
+            publish_changed=result.changed,
+            unmanaged_live_files_changed=tuple(next_state.unmanaged_live_files) != initial_unmanaged_live_files,
+        )
 
     alias_map, alias_collisions = _build_alias_map(locations, default_location_id=default_location_id)
     _record_alias_health(alias_collisions)
@@ -4467,7 +4743,9 @@ def run_varac_bbs_vault(settings) -> VaracBbsVaultRunResult:
         settings.get("callsign", "") if settings is not None else "",
     ]
     log_paths = resolve_varac_traffic_log_paths(settings)
-    seen_keys = set(runtime_state.processed_event_keys)
+    # Preserve loaded order on idle and append newly observed events. A set
+    # round-trip can reorder unchanged keys and falsely mark every poll dirty.
+    seen_keys = dict.fromkeys(runtime_state.processed_event_keys)
     log_cursor_map = {str(key): dict(value) for key, value in runtime_state.log_cursors.items()}
     log_events_for_run: List[VaultLogEvent] = []
     for log_path in log_paths:
@@ -4499,7 +4777,8 @@ def run_varac_bbs_vault(settings) -> VaracBbsVaultRunResult:
         scanned += 1
         runtime_state = _update_state(runtime_state, last_datastream_id=event.row_id)
         if event.kind == "disconnect":
-            if runtime_state.current_session_qso_guid and event.qso_guid == runtime_state.current_session_qso_guid:
+            if (runtime_state.current_session_qso_guid and event.qso_guid == runtime_state.current_session_qso_guid
+                    and event.timestamp_utc and event.timestamp_utc >= runtime_state.last_request_ts):
                 if return_mode != "Manual operator reset only":
                     result = reset_to_default_location(
                         locations=locations,
@@ -4823,7 +5102,7 @@ def run_varac_bbs_vault(settings) -> VaracBbsVaultRunResult:
             key = _state_key(event)
             if key in seen_keys and not (event.kind == "open_alias" and bool(event.code_text)):
                 continue
-            seen_keys.add(key)
+            seen_keys.setdefault(key, None)
             if event.kind == "root_request":
                 result = None
                 if flamp_enabled and flamp_relay_dir:
@@ -5097,6 +5376,9 @@ def run_varac_bbs_vault(settings) -> VaracBbsVaultRunResult:
                 except Exception as exc:
                     runtime_state = _update_state(runtime_state, last_action=f"FLAMP block request failed: {exc}", last_error=str(exc))
             elif event.kind == "disconnect" and runtime_state.current_session_callsign:
+                if (not event.sender or (event.sender.strip().upper() != runtime_state.current_session_callsign.strip().upper())
+                        or not event.timestamp_utc or event.timestamp_utc < runtime_state.last_request_ts):
+                    continue
                 if return_mode != "Manual operator reset only":
                     result = reset_to_default_location(
                         locations=locations,
@@ -5106,12 +5388,16 @@ def run_varac_bbs_vault(settings) -> VaracBbsVaultRunResult:
                         runtime_state=runtime_state,
                         reason="disconnect",
                         now_ts=event.timestamp_utc or now_ts,
+                        global_allowed_callsigns=global_allowed,
+                        limit_access_enabled=limit_access_enabled,
+                        global_code_policy=global_code_policy,
+                        flamp_enabled=flamp_enabled,
                         manifest_db_path=manifest_db_path,
                     )
                     runtime_state = result.runtime_state
                     published = published or bool(result.publish_result and result.publish_result.changed)
                 processed += 1
-    runtime_state = _update_state(runtime_state, processed_event_keys=list(tuple(list(seen_keys)[-MAX_PROCESSED_EVENT_KEYS:])))
+    runtime_state = _update_state(runtime_state, processed_event_keys=list(seen_keys)[-MAX_PROCESSED_EVENT_KEYS:])
 
     # Do not reset the BBS on idle. VarAC file transfers and repeated file
     # retrievals can take a long time; the active listing stays live until a

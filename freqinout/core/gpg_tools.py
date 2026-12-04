@@ -114,6 +114,23 @@ def _looks_like_clearsigned(file_path: Path, *, max_scan_bytes: int = 65536) -> 
     return _PGP_CLEARSIGNED_HEADER in head
 
 
+def extract_clearsigned_text(text: str) -> str | None:
+    """Unwrap a complete clearsigned message for display. This does not verify it."""
+    header, separator, body = text.replace("\r\n", "\n").partition("\n\n")
+    if not separator or header.split("\n", 1)[0] != _PGP_CLEARSIGNED_HEADER.decode("ascii"):
+        return None
+    lines = body.split("\n")
+    try:
+        signature_start = lines.index("-----BEGIN PGP SIGNATURE-----")
+        lines.index("-----END PGP SIGNATURE-----", signature_start + 1)
+    except ValueError:
+        return None
+    return "".join(
+        (line[2:] if line.startswith("- ") else line) + "\n"
+        for line in lines[:signature_start]
+    )
+
+
 def is_detached_signature_file(file_path: Path) -> bool:
     return str(Path(file_path).suffix or "").strip().lower() in DETACHED_SIGNATURE_SUFFIXES
 

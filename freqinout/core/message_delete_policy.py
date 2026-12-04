@@ -6,6 +6,7 @@ from typing import Any, Dict, Sequence
 from freqinout.core.message_file_scanner import FileRecord
 from freqinout.core.message_row_identity import message_row_identity
 from freqinout.core.message_row_presentation import relative_age_label
+from freqinout.core.message_summary import is_local_ncs_report
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,14 @@ def _source_label_for_origin(origin: object, msg_type: object = "") -> str:
 
 
 def message_delete_capability(payload: Any, *, origin: object = "", msg_type: object = "") -> MessageDeleteCapability:
+    if is_local_ncs_report(payload, source_family=origin, message_type=msg_type):
+        return MessageDeleteCapability(
+            source_label="Local NCS",
+            effect_label="Delete from Local Report History",
+            audit_action="Local Report History source deletion",
+            deletable=False,
+            requires_source_identity=False,
+        )
     source_label = _source_label_for_origin(origin, msg_type)
     cls = _class_name(payload)
     if isinstance(payload, FileRecord):
@@ -86,7 +95,10 @@ def message_delete_capability(payload: Any, *, origin: object = "", msg_type: ob
                 "SpotterMessage": "CommsPlan Spotter",
                 "SitrepMessage": "SitRep",
             }.get(cls, source_label),
-            effect_label="Delete from CommsPlan message store",
+            effect_label=(
+                "Delete from the native JS8Call inbox and CommsPlan"
+                if cls == "JS8Message" else "Delete from CommsPlan message store"
+            ),
             audit_action="Delete from CommsPlan message store",
         )
     return MessageDeleteCapability(

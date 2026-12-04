@@ -46,6 +46,9 @@ class MapReadBudget:
 @contextmanager
 def map_read_budget(seconds=5.0, row_limit=20000):
     budget = MapReadBudget(seconds, row_limit)
+    parent = _current.get()
+    if parent is not None:
+        budget.deadline = min(budget.deadline, parent.deadline)
     token = _current.set(budget)
     try:
         yield budget

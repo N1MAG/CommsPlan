@@ -177,6 +177,8 @@ def ensure_resource_catalog_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE net_directory_sessions ADD COLUMN fldigi_tuning_json TEXT NOT NULL DEFAULT '{}'")
     if "day_utc" not in session_columns:
         conn.execute("ALTER TABLE net_directory_sessions ADD COLUMN day_utc TEXT")
+    from freqinout.core.local_net_projection_revision import ensure_schema as ensure_local_outlook_revision
+    ensure_local_outlook_revision(conn)
 
 
 def create_resource_catalog_schema(db_path: str | Path) -> None:

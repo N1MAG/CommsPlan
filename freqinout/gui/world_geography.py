@@ -92,15 +92,30 @@ def _simplify(points, tolerance):
     while pending:
         start, end = pending.pop()
         a, b = values[start], values[end]
-        dx, dy = b[0] - a[0], b[1] - a[1]
+        ax, ay = a
+        dx, dy = b[0] - ax, b[1] - ay
         denominator = dx * dx + dy * dy
         maximum, selected = tolerance * tolerance, None
-        for index in range(start + 1, end):
-            p = values[index]
-            t = max(0, min(1, ((p[0]-a[0])*dx + (p[1]-a[1])*dy) / denominator)) if denominator else 0
-            distance = (p[0]-a[0]-t*dx)**2 + (p[1]-a[1]-t*dy)**2
-            if distance > maximum:
-                maximum, selected = distance, index
+        if not denominator:
+            # Closed rings begin/end at the same vertex. Their initial radial
+            # pass needs no projection, division or per-vertex clamp.
+            for index, p in enumerate(values[start + 1:end], start + 1):
+                x, y = p[0] - ax, p[1] - ay
+                distance = x * x + y * y
+                if distance > maximum:
+                    maximum, selected = distance, index
+        else:
+            for index, p in enumerate(values[start + 1:end], start + 1):
+                x, y = p[0] - ax, p[1] - ay
+                t = (x * dx + y * dy) / denominator
+                if t < 0:
+                    t = 0
+                elif t > 1:
+                    t = 1
+                x, y = x - t * dx, y - t * dy
+                distance = x * x + y * y
+                if distance > maximum:
+                    maximum, selected = distance, index
         if selected is not None:
             keep.add(selected)
             pending.extend(((start, selected), (selected, end)))
@@ -113,33 +128,45 @@ def _simplify(points, tolerance):
     return result
 
 
-@lru_cache(maxsize=3)
-def _countries(detail):
+@lru_cache(maxsize=1)
+def _country_rings():
+    """Packaged rings and raw bounds; prepare geometry only where it is visible."""
     data = json.loads((ASSETS / "world_countries.geojson").read_text(encoding="utf-8"))
     output = []
-    tolerance = (0.20, 0.06, 0.015)[detail]
     for feature in data["features"]:
         props, geometry = feature["properties"], feature["geometry"]
         polygons = geometry["coordinates"] if geometry["type"] == "MultiPolygon" else [geometry["coordinates"]]
         rings = []
         for index, polygon in enumerate(polygons):
-            # Decorative basemap uses exteriors; holes are not operational areas.
-            raw = polygon[0]
-            for piece, ring in enumerate(split_ring([{"lon": p[0], "lat": p[1]} for p in raw])):
+            for piece, ring in enumerate(split_ring([{"lon": p[0], "lat": p[1]} for p in polygon[0]])):
                 area = abs(sum(a["lon"]*b["lat"]-b["lon"]*a["lat"] for a,b in zip(ring[-1:]+ring[:-1],ring)))
-                coords = _simplify([(p["lon"],p["lat"]) for p in ring], tolerance)
-                if len(coords) < 3:
-                    continue
-                points = [{"lon": x,"lat": y} for x,y in coords]
-                bbox = (min(p["lon"] for p in points), min(p["lat"] for p in points),
-                        max(p["lon"] for p in points), max(p["lat"] for p in points))
-                rings.append((area, index, piece, points, bbox))
-        rings.sort(key=lambda r: (-r[0], r[1], r[2]))
-        for rank, (_, index, piece, points, bbox) in enumerate(rings):
-            output.append({"id": f"world:{props['ADM0_A3']}:{index}:{piece}", "kind": "base",
-                           "name": props["name"], "area_code": props["ADM0_A3"], "points": points,
-                           "bbox": bbox, "rank": rank, "color_role": "muted", "fill_opacity": 0.035})
+                coords = [(p["lon"],p["lat"]) for p in ring]
+                bbox = (min(p[0] for p in coords),min(p[1] for p in coords),
+                        max(p[0] for p in coords),max(p[1] for p in coords))
+                rings.append((area,index,piece,coords,bbox))
+        rings.sort(key=lambda r:(-r[0],r[1],r[2]))
+        for rank, (_,index,piece,coords,bbox) in enumerate(rings):
+            output.append((dict(id=f"world:{props['ADM0_A3']}:{index}:{piece}",kind="base",
+                                name=props["name"],area_code=props["ADM0_A3"],rank=rank,
+                                color_role="muted",fill_opacity=0.035),coords,bbox))
     return tuple(output)
+
+
+@lru_cache(maxsize=5000)
+def _country_piece(detail, index):
+    # Fixed bundled asset:1,626 pieces x3 LODs; no station-dependent keys.
+    metadata,raw,_ = _country_rings()[index]
+    coords = _simplify(raw,(0.20,0.06,0.015)[detail])
+    points = [{"lon":x,"lat":y} for x,y in coords]
+    bbox = (min(p[0] for p in coords),min(p[1] for p in coords),
+            max(p[0] for p in coords),max(p[1] for p in coords))
+    return dict(metadata,points=points,bbox=bbox)
+
+
+@lru_cache(maxsize=3)
+def _countries(detail):
+    """Complete prepared geometry, retained for whole-asset qualification."""
+    return tuple(_country_piece(detail,i) for i in range(len(_country_rings())))
 
 
 @lru_cache(maxsize=1)
@@ -179,8 +206,13 @@ def prepare_geography(view=None, width=1000, height=700, *, show_cities=False, m
     intervals, south, north = viewport_bounds(view,width,height)
     zoom = float(view.get("zoom",3.6))
     detail = 0 if zoom < 3 else 1 if zoom < 5 else 2
-    visible = [p for p in _countries(detail) if p["bbox"][3]>=south and p["bbox"][1]<=north
-               and any(p["bbox"][2]>=west and p["bbox"][0]<=east for west,east in intervals)]
+    def overlaps(bbox):
+        return bbox[3]>=south and bbox[1]<=north and any(bbox[2]>=west and bbox[0]<=east for west,east in intervals)
+    # Raw bounds are conservative. Recheck simplified bounds to preserve the
+    # original clipping result and IDs exactly; invisible detail never consumes
+    # the operational snapshot's cold preparation budget.
+    candidates = (_country_piece(detail,i) for i,(_,_,bbox) in enumerate(_country_rings()) if overlaps(bbox))
+    visible = [p for p in candidates if overlaps(p["bbox"])]
     # One visible piece of every declared country precedes secondary islands.
     # Country coverage cannot depend on source order or a global truncation.
     first_visible = {}

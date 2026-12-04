@@ -4,15 +4,20 @@ import hashlib
 import datetime
 import json
 import sqlite3
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from freqinout.core.sqlite_utils import connect_sqlite, connect_sqlite_readonly
 
 PROJECTION_SCHEMA_VERSION = 3
 MAX_PROJECTED_MESSAGE_PAGE_SIZE = 200
 MAX_PROJECTED_MESSAGE_DETAIL_ROWS = 200
+
+
+class MessageProjectionQueryTimeout(sqlite3.OperationalError):
+    """A filtered read exceeded its worker budget without publishing a page."""
 
 
 def utc_now_iso() -> str:
@@ -216,6 +221,18 @@ def _ensure_columns(conn: sqlite3.Connection, table: str, columns: Mapping[str, 
 
 
 def ensure_message_projection_schema(conn: sqlite3.Connection) -> None:
+    from freqinout.core.intelligence_topic_feedback import ensure_topic_feedback_schema
+    ensure_topic_feedback_schema(conn)
+    from freqinout.core.intelligence_analyst import ensure_analyst_schema
+    ensure_analyst_schema(conn)
+    from freqinout.core.official_context import ensure_official_context_schema
+    ensure_official_context_schema(conn)
+    from freqinout.core.intelligence_evidence_quality import ensure_evidence_quality_schema
+    ensure_evidence_quality_schema(conn)
+    from freqinout.core.intelligence_incident_store import ensure_incident_schema
+    ensure_incident_schema(conn)
+    from freqinout.core.message_intelligence_item_store import ensure_intelligence_item_schema
+    ensure_intelligence_item_schema(conn)
     cur = conn.cursor()
     cur.execute(
         """
@@ -678,6 +695,7 @@ def ensure_message_projection_schema(conn: sqlite3.Connection) -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_msg_projection_status ON message_projection(status, severity, event_ts DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_msg_projection_attention ON message_projection(operator_attention, actionable, event_ts DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_msg_projection_calls ON message_projection(from_call, to_call, event_ts DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_msg_projection_intelligence_sender ON message_projection(UPPER(TRIM(COALESCE(from_call,''))),inbox_visible,deleted,archived)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_msg_projection_geo ON message_projection(state_code, grid, event_ts DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_msg_projection_search ON message_projection(search_text)")
     # Bounded Inbox pages use a keyset cursor ordered by the following durable
@@ -833,6 +851,7 @@ def upsert_message_projection(conn: sqlite3.Connection, message: MessageProjecti
             message_type=excluded.message_type,
             display_type=excluded.display_type,
             status=CASE
+                WHEN excluded.primary_source_id='local_ncs:reports' THEN message_projection.status
                 WHEN LOWER(COALESCE(message_projection.read_state, ''))='read'
                      AND UPPER(COALESCE(excluded.status, '')) IN ('NEW', 'UNREAD')
                 THEN message_projection.status
@@ -840,6 +859,7 @@ def upsert_message_projection(conn: sqlite3.Connection, message: MessageProjecti
             END,
             severity=excluded.severity,
             read_state=CASE
+                WHEN excluded.primary_source_id='local_ncs:reports' THEN message_projection.read_state
                 WHEN LOWER(COALESCE(message_projection.read_state, ''))='read'
                      AND LOWER(COALESCE(excluded.read_state, '')) IN ('new', 'unread', 'info', '')
                 THEN message_projection.read_state
@@ -863,12 +883,19 @@ def upsert_message_projection(conn: sqlite3.Connection, message: MessageProjecti
             topics_json=excluded.topics_json,
             entities_json=excluded.entities_json,
             actionable=excluded.actionable,
-            operator_attention=excluded.operator_attention,
+            operator_attention=CASE WHEN excluded.primary_source_id='local_ncs:reports'
+                THEN message_projection.operator_attention ELSE excluded.operator_attention END,
             confidence=excluded.confidence,
             recommended_action=excluded.recommended_action,
             intelligence_version=excluded.intelligence_version,
             intelligence_utc=excluded.intelligence_utc,
-            intelligence_json=excluded.intelligence_json,
+            intelligence_json=CASE
+                WHEN CASE WHEN json_valid(message_projection.intelligence_json)
+                    THEN json_type(message_projection.intelligence_json,'$.operator_item_contexts')='object'
+                    ELSE 0 END
+                THEN json_set(excluded.intelligence_json, '$.operator_item_contexts',
+                    json_extract(message_projection.intelligence_json,'$.operator_item_contexts'))
+                ELSE excluded.intelligence_json END,
             pinned=CASE WHEN message_projection.pinned=1 THEN 1 ELSE excluded.pinned END,
             archived=CASE WHEN message_projection.archived=1 THEN 1 ELSE excluded.archived END,
             deleted=CASE WHEN message_projection.deleted=1 THEN 1 ELSE excluded.deleted END,
@@ -886,6 +913,8 @@ def upsert_message_projection(conn: sqlite3.Connection, message: MessageProjecti
         """,
         _message_values(message, stamp),
     )
+    from freqinout.core.message_intelligence_item_store import persist_message_intelligence
+    persist_message_intelligence(conn, message)
     # Keep the compact Ops entity index current without making the UI parse or
     # scan retained message bodies. Import lazily to avoid a projection-module
     # dependency cycle at startup.
@@ -964,6 +993,8 @@ def upsert_external_ref(conn: sqlite3.Connection, ref: ExternalMessageRef, *, up
             source_id=_sanitize_sql_text(ref.source_id),
             external_key=_sanitize_sql_text(ref.external_key),
         )
+    from freqinout.core.intelligence_receipt_context import register_receipt_context
+    register_receipt_context(conn,ref)
     return ref.message_id
 
 
@@ -1084,6 +1115,8 @@ def _merge_relinked_projection(
         remove_message_from_ops_focus,
     )
 
+    from freqinout.core.message_intelligence_item_store import move_intelligence_items
+    move_intelligence_items(conn, previous_message_id, message_id)
     remove_message_from_ops_focus(conn, previous_message_id)
     conn.execute("DELETE FROM message_projection WHERE message_id=?", (previous_message_id,))
     refreshed = conn.execute(
@@ -1389,6 +1422,11 @@ def query_projected_message_page(
     cursor: MessageProjectionPageCursor | None = None,
     include_total: bool = False,
     strict_errors: bool = False,
+    row_predicate: Callable[[Mapping[str, object]], bool] | None = None,
+    predicate_requires_external_refs: bool = False,
+    include_content: bool = False,
+    predicate_requires_content: bool | None = None,
+    predicate_budget_seconds: float = 5.0,
 ) -> MessageProjectionPage:
     """Read one 200-row-at-most projection page using indexed keyset paging.
 
@@ -1462,6 +1500,7 @@ def query_projected_message_page(
     rows: list[sqlite3.Row] = []
     total_count: int | None = None
     generation = 0
+    deadline = None
     try:
         conn = connect_sqlite_readonly(db_path, row_factory=sqlite3.Row)
         # Without an explicit transaction, SQLite may complete the page SELECT
@@ -1469,10 +1508,33 @@ def query_projected_message_page(
         # one UI result internally inconsistent.  Keep these compact reads in
         # one read-only snapshot; this never waits for or mutates the writer.
         conn.execute("BEGIN")
+        if row_predicate is not None:
+            # Apply the shared view semantics inside the same read snapshot,
+            # before both LIMIT and COUNT. This is worker-only, pure matching;
+            # it never opens source files, repairs projections or calls Qt.
+            def matches_view(candidate):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Message filtering budget exhausted")
+                return int(bool(row_predicate(candidate)))
+
+            predicate_sql = _projection_callback_expression(
+                conn, "message_matches_view", matches_view,
+                include_external_refs=predicate_requires_external_refs,
+                include_content=include_content if predicate_requires_content is None else predicate_requires_content,
+            ) + "=1"
+            clauses.append(predicate_sql)
+            base_clauses.append(predicate_sql)
+            deadline = time.monotonic() + max(0.05, min(float(predicate_budget_seconds), 5.0))
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        content_columns = ''
+        if include_content:
+            text_sql, native_sql = _inbox_content_expressions(conn)
+            content_columns = f', {text_sql} AS _inbox_source_text, {native_sql} AS _inbox_native_entities'
         rows = list(
             conn.execute(
                 f"""
-                SELECT *
+                SELECT message_projection.* {content_columns}
                   FROM message_projection
                 {where}
                  ORDER BY COALESCE(NULLIF(received_ts, 0), event_ts, 0) DESC,
@@ -1485,9 +1547,17 @@ def query_projected_message_page(
         if include_total:
             base_where = " WHERE " + " AND ".join(base_clauses) if base_clauses else ""
             total_count = _count_projected_messages_on_connection(conn, base_where, base_params)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise MessageProjectionQueryTimeout("Message filtering budget exhausted")
         generation = _message_projection_generation_on_connection(conn)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise MessageProjectionQueryTimeout("Message filtering budget exhausted")
     except sqlite3.Error:
         if strict_errors:
+            if row_predicate is not None and deadline is not None and time.monotonic() >= deadline:
+                raise MessageProjectionQueryTimeout(
+                    "Filtering took too long. Choose a shorter received period or refine the scope, then retry."
+                ) from None
             raise
         rows = []
         total_count = 0 if include_total else None
@@ -1505,6 +1575,156 @@ def query_projected_message_page(
     )
 
 
+def _inbox_content_expressions(conn):
+    """Indexed retained evidence in this snapshot; no source-file or schema I/O."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    text = "''"
+    if 'message_intelligence_parents' in tables:
+        text = "COALESCE((SELECT source_text FROM message_intelligence_parents content_parent WHERE content_parent.parent_id=message_projection.message_id), '')"
+    native_sources = []
+    def has_columns(table, required):
+        return table in tables and set(required) <= {row[1] for row in conn.execute('PRAGMA table_info("'+table+'")')}
+
+    if ('message_external_refs' in tables
+            and has_columns('spotter_traffic', ('id','raw_text','js8_instance_id','source_radio_id'))):
+        native_sources.append("""WHEN message_projection.source_family='spotter' THEN (
+          SELECT json_object('spotter_raw_evidence', SUBSTR(s.raw_text,1,4000))
+          FROM message_external_refs r JOIN spotter_traffic s ON s.id=CAST(r.external_key AS INTEGER)
+          WHERE r.message_id=message_projection.message_id AND r.external_kind='spotter_message'
+            AND CAST(s.id AS TEXT)=r.external_key
+            AND r.source_id=message_projection.primary_source_id
+            AND r.source_id='spotter:'||COALESCE(NULLIF(s.js8_instance_id,''),NULLIF(CAST(s.source_radio_id AS TEXT),''),'legacy')
+          LIMIT 1)""")
+    if ('message_external_refs' in tables
+            and has_columns('js8_messages', ('id','source_id','raw_text','decoded_text','source_key','source_path','js8_instance_id'))):
+        from freqinout.core.message_source_projectors import _js8_source_key
+        conn.create_function('inbox_js8_condition_source_key', 3,
+            lambda key, path, instance: 'js8:' + _js8_source_key(
+                {'source_key': key, 'source_path': path, 'js8_instance_id': instance}),
+            deterministic=True)
+        native_sources.append("""WHEN message_projection.source_family='js8' THEN (
+          SELECT json_object('spotter_raw_evidence',SUBSTR(s.raw_text,1,4000),
+                             'commstat_raw_evidence',SUBSTR(s.raw_text,1,4000),
+                             'commstat_decoded_evidence',SUBSTR(s.decoded_text,1,4000))
+          FROM message_external_refs r JOIN js8_messages s
+            ON s.id=CAST(CASE WHEN json_valid(r.metadata_json) THEN json_extract(r.metadata_json,'$.row_id') END AS INTEGER)
+          WHERE r.message_id=message_projection.message_id AND r.external_kind='js8_message'
+            AND CAST(COALESCE(NULLIF(CAST(s.source_id AS TEXT),''),s.id) AS TEXT)=r.external_key
+            AND r.source_id=message_projection.primary_source_id
+            AND r.source_id=inbox_js8_condition_source_key(s.source_key,s.source_path,s.js8_instance_id)
+          LIMIT 1)""")
+    if ('message_external_refs' in tables
+            and has_columns('varac_messages', ('id','urgent','guid','vmail_guid','ingest_source_key','source'))):
+        native_sources.append("""WHEN message_projection.source_family='varac' THEN (
+          SELECT json_object('declared_priority',CASE WHEN v.urgent=1 THEN 'urgent' ELSE '' END)
+          FROM message_external_refs r JOIN varac_messages v
+            ON v.id=CAST(CASE WHEN json_valid(r.metadata_json) THEN json_extract(r.metadata_json,'$.row_id') END AS INTEGER)
+            AND v.source IN (CASE WHEN json_valid(r.metadata_json) THEN json_extract(r.metadata_json,'$.source') END,
+                CASE WHEN json_valid(r.metadata_json) AND json_extract(r.metadata_json,'$.source')='varac' THEN '' END)
+            AND v.ingest_source_key IN (
+                SUBSTR(r.source_id,7,LENGTH(r.source_id)-7-LENGTH(CASE WHEN json_valid(r.metadata_json) THEN json_extract(r.metadata_json,'$.source') END)),
+                CASE WHEN r.source_id='varac:legacy:'||CASE WHEN json_valid(r.metadata_json) THEN json_extract(r.metadata_json,'$.source') END THEN '' END)
+          WHERE r.message_id=message_projection.message_id AND r.external_kind='varac_message'
+            AND CAST(COALESCE(NULLIF(v.guid,''),NULLIF(v.vmail_guid,''),v.id) AS TEXT)=r.external_key
+            AND r.source_id=message_projection.primary_source_id
+            AND r.source_id='varac:'||COALESCE(NULLIF(v.ingest_source_key,''),'legacy')||':'||COALESCE(NULLIF(v.source,''),'varac')
+          LIMIT 1)""")
+    if {'commstat_artifacts', 'message_external_refs'} <= tables:
+        status_payload = """CASE WHEN json_valid(c.payload_json) THEN
+            CASE WHEN json_type(c.payload_json,'$.status_payload')='object'
+                 THEN json_extract(c.payload_json,'$.status_payload') END END"""
+        if 'sitrep_source_events' in tables:
+            # A source row number alone is not globally unique. Require its
+            # complete semantic key (including every condition) to equal the
+            # referenced canonical artifact key before borrowing its evidence.
+            from freqinout.core.commstat_artifacts import build_statrep_artifact_key
+            from freqinout.core.sitrep_ingest import _commstat_status_signature
+
+            def source_key(raw, sender, target, grid, scope, event_ts):
+                try:
+                    payload = json.loads(raw or '{}')
+                    if not isinstance(payload, dict):
+                        return ''
+                    return build_statrep_artifact_key(from_call=sender, target=target,
+                        grid=grid, scope=scope, event_ts=event_ts,
+                        status_signature=_commstat_status_signature(payload))
+                except (OverflowError, RecursionError, TypeError, ValueError):
+                    return ''
+
+            conn.create_function('inbox_condition_source_key', 6, source_key, deterministic=True)
+            legacy = """CASE WHEN UPPER(c.artifact_kind)='STATREP'
+                AND UPPER(COALESCE(c.subtype,'')) NOT LIKE 'SPOTTER_%' THEN (
+                SELECT se.status_payload
+                FROM sitrep_source_events se
+                WHERE se.from_call=c.from_call
+                  AND se.event_ts >= CAST(c.event_ts / 60 AS INTEGER) * 60
+                  AND se.event_ts < (CAST(c.event_ts / 60 AS INTEGER) + 1) * 60
+                  AND se.subtype IN ('COMMSTAT_12','COMMSTAT_FWD')
+                  AND EXISTS (SELECT 1 FROM json_each(
+                      CASE WHEN json_valid(c.source_refs_json) THEN c.source_refs_json ELSE '[]' END) j
+                      WHERE j.value=se.source_table||':'||CAST(se.source_id AS TEXT))
+                  AND inbox_condition_source_key(se.status_payload,se.from_call,se.target,se.grid,se.scope,se.event_ts)=c.artifact_key
+                LIMIT 1) END"""
+            status_payload = f'COALESCE({status_payload}, {legacy})'
+        native_sources.append(f"""WHEN message_projection.source_family='commstat' THEN (
+          SELECT json_object(
+            'artifact_kind',c.artifact_kind,'subtype',c.subtype,
+            'overall_status', CASE WHEN UPPER(c.artifact_kind)='STATREP' THEN c.status_label ELSE '' END,
+            'commstat_alert_color', c.alert_color,
+            'commstat_status_payload', json({status_payload}),
+            'commstat_raw_evidence', CASE WHEN json_valid(c.payload_json) THEN json_extract(c.payload_json,'$.message') END,
+            'inbox_keyword_values', json_array(c.remarks_text,c.body_text))
+          FROM message_external_refs r JOIN commstat_artifacts c ON c.artifact_key=r.external_key
+          WHERE r.message_id=message_projection.message_id AND r.external_kind='commstat_artifact'
+          LIMIT 1)""")
+    if {'sitrep_events', 'message_external_refs'} <= tables:
+        raw = "CASE WHEN json_valid(s.raw_payload_json) THEN s.raw_payload_json ELSE '{}' END"
+        response = f"json_extract({raw},'$.responses')"
+        native_sources.append(f"""WHEN message_projection.source_family='sitrep' THEN (
+          SELECT json_object(
+            'subtype',s.subtype,
+            'spotter_raw_evidence', COALESCE(
+                NULLIF(json_extract({raw},'$.raw_text'),''),
+                NULLIF(json_extract({raw},'$.message'),''),
+                CASE WHEN json_type({raw},'$.responses')='text' THEN
+                  'F!'||SUBSTR(s.subtype,9)||' '||{response}||' '||COALESCE(json_extract({raw},'$.msgtxt'),'')
+                END),
+            'commstat_status_payload', json_object('responses',{response}))
+          FROM message_external_refs r JOIN sitrep_events s ON s.report_key=r.external_key
+          WHERE r.message_id=message_projection.message_id AND r.external_kind='sitrep_event'
+            AND s.subtype IN ('SPOTTER_104','SPOTTER_301','SPOTTER_304','SPOTTER_701B','SPOTTER_701C')
+          LIMIT 1)""")
+    native = "COALESCE(CASE " + " ".join(native_sources) + " END, '{}')" if native_sources else "'{}'"
+    return text, native
+
+
+def _projection_callback_expression(conn, name, callback, *, include_external_refs=False, include_content=False):
+    """Register a pure worker predicate against this connection's read snapshot."""
+    columns = tuple(str(row[1]) for row in conn.execute("PRAGMA table_info(message_projection)"))
+    values = [f'message_projection."{column}"' for column in columns]
+    if include_external_refs:
+        ref_columns = tuple(str(row[1]) for row in conn.execute("PRAGMA table_info(message_external_refs)"))
+        pairs = ",".join(f"'{column}',r.\"{column}\"" for column in ref_columns)
+        values.append(
+            "(SELECT COALESCE(json_group_array(json_object(" + pairs + ")), '[]') "
+            "FROM message_external_refs AS r WHERE r.message_id=message_projection.message_id)"
+        )
+    else:
+        values.append("'[]'")
+    if include_content:
+        values.extend(_inbox_content_expressions(conn))
+
+    def evaluate(*args):
+        row = dict(zip(columns, args[:len(columns)]))
+        row["_external_refs"] = json.loads(args[len(columns)] or "[]")
+        if include_content:
+            row['_inbox_source_text'], row['_inbox_native_entities'] = args[-2:]
+        return int(callback(row))
+
+    conn.create_function(name, len(values), evaluate, deterministic=True)
+    return name + "(" + ",".join(values) + ")"
+
+
 def query_projected_inbox_focus_counts(
     db_path: str | Path,
     *,
@@ -1513,6 +1733,8 @@ def query_projected_inbox_focus_counts(
     received_after_ts: float = 0.0,
     received_before_ts: float = 0.0,
     strict_errors: bool = False,
+    focus_classifier: Callable[[Mapping[str, object]], int] | None = None,
+    classifier_requires_external_refs: bool = False,
 ) -> MessageProjectionFocusCounts:
     """Return all Inbox focus counters with one scalar aggregate read.
 
@@ -1526,8 +1748,8 @@ def query_projected_inbox_focus_counts(
     clauses, params = _projected_message_filter_sql(
         source_family="",
         source_families=None,
-        group_name=group_name,
-        group_names=group_names,
+        group_name=group_name if focus_classifier is None else "",
+        group_names=group_names if focus_classifier is None else None,
         status="",
         statuses=None,
         severity="",
@@ -1548,7 +1770,15 @@ def query_projected_inbox_focus_counts(
             OR LOWER(COALESCE(read_state, '')) IN ('new', 'unread', 'alert')
         )
     )"""
-    clauses.append(unread)
+    if focus_classifier is not None:
+        # Same whitespace normalization as Python str.strip, without decoding
+        # already-read payloads in the per-row callback.
+        whitespace = "char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)"
+        normalized_status = f"UPPER(TRIM(COALESCE(status,''),{whitespace}))"
+        normalized_read = f"LOWER(TRIM(COALESCE(read_state,''),{whitespace}))"
+        clauses.append(f"({normalized_status}<>'READ' AND ({normalized_status} IN ('NEW','UNREAD','ALERT','YELLOW','RED') OR {normalized_read} IN ('new','unread','alert')))")
+    else:
+        clauses.append(unread)
     where = " WHERE " + " AND ".join(clauses)
     empty = {
         "all": 0,
@@ -1565,6 +1795,32 @@ def query_projected_inbox_focus_counts(
     try:
         conn = connect_sqlite_readonly(db_path, row_factory=sqlite3.Row)
         conn.execute("BEGIN")
+        if focus_classifier is not None:
+            from freqinout.core.message_inbox_query_filter import INBOX_FOCUS_KEYS
+            deadline = time.monotonic() + 5.0
+
+            def classify(row):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Message counter budget exhausted")
+                return focus_classifier(row)
+
+            expression = _projection_callback_expression(
+                conn, "message_unread_focus", classify,
+                include_external_refs=classifier_requires_external_refs,
+            )
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            aggregate = ",".join(
+                f"COALESCE(SUM((mask & {1 << index}) <> 0),0) AS \"{key}\""
+                for index, key in enumerate(INBOX_FOCUS_KEYS)
+            )
+            counted = conn.execute(
+                f"WITH classified AS MATERIALIZED (SELECT {expression} AS mask "
+                f"FROM message_projection {where}) SELECT {aggregate} FROM classified", tuple(params),
+            ).fetchone()
+            return MessageProjectionFocusCounts(
+                counts={key: int(counted[key] or 0) for key in INBOX_FOCUS_KEYS},
+                generation=_message_projection_generation_on_connection(conn),
+            )
         rows = conn.execute(
             f"""
             SELECT
@@ -1753,7 +2009,7 @@ def _projected_message_filter_sql(
         exact_marks = ",".join("?" for _ in requested_groups)
         search_terms = " OR ".join("LOWER(COALESCE(search_text,'')) LIKE ?" for _ in requested_groups)
         clauses.append(
-            f"(group_name IN ({exact_marks}) OR "
+            f"(COALESCE(NULLIF(TRIM(group_name),''),'UNASSIGNED') IN ({exact_marks}) OR "
             f"(source_family IN ('spotter','sitrep') AND ({search_terms})))"
         )
         params.extend(requested_groups)
@@ -1837,36 +2093,51 @@ def list_projected_attention_messages(
     db_path: str | Path,
     *,
     limit: int = 250,
+    received_after_ts: float = 0.0,
+    row_predicate: Callable[[Mapping[str, object]], bool] | None = None,
+    strict_errors: bool = False,
 ) -> list[sqlite3.Row]:
     # Use the Inbox's canonical visibility/duplicate authority before counting.
     clauses, params = _projected_message_filter_sql(
         source_family="", source_families=None, group_name="", group_names=None,
         status="", statuses=None, severity="", from_call="", to_call="",
-        message_type="", search_text="", received_after_ts=0, received_before_ts=0,
+        message_type="", search_text="", received_after_ts=received_after_ts, received_before_ts=0,
         include_archived=False, include_deleted=False, include_suppressed=False,
     )
     clauses.append("(operator_attention=1 OR actionable=1 OR severity IN ('critical', 'warning'))")
-    where = " AND ".join(clauses)
-    return _read_projected_rows(
-        db_path,
-        f"""
-        SELECT *
-          FROM message_projection
-         WHERE {where}
-         ORDER BY
-           CASE severity
-               WHEN 'critical' THEN 0
-               WHEN 'warning' THEN 1
-               WHEN 'watch' THEN 2
-               ELSE 3
-           END,
-           event_ts DESC,
-           received_ts DESC,
-           message_id DESC
-         LIMIT ?
-        """,
-        tuple(params) + (_bounded_int(limit, default=250, maximum=1_000),),
-    )
+    conn = None
+    deadline = None
+    try:
+        conn = connect_sqlite_readonly(db_path, row_factory=sqlite3.Row)
+        conn.execute("BEGIN")
+        if row_predicate is not None:
+            deadline = time.monotonic() + 5.0
+
+            def matches(candidate):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Ops message filtering budget exhausted")
+                return int(bool(row_predicate(candidate)))
+
+            clauses.append(_projection_callback_expression(conn, "ops_message_matches_scope", matches) + "=1")
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        where = " AND ".join(clauses)
+        rows = list(conn.execute(
+            f"""SELECT * FROM message_projection WHERE {where}
+                ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1
+                         WHEN 'watch' THEN 2 ELSE 3 END,
+                         event_ts DESC, received_ts DESC, message_id DESC LIMIT ?""",
+            tuple(params) + (_bounded_int(limit, default=250, maximum=1_000),),
+        ).fetchall())
+        if deadline is not None and time.monotonic() >= deadline:
+            raise MessageProjectionQueryTimeout("Ops message filtering budget exhausted")
+        return rows
+    except sqlite3.Error:
+        if strict_errors:
+            raise
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def list_projected_geo_messages(
@@ -2468,6 +2739,7 @@ def _complete_delete_queue_row(
 
 
 def _message_values(message: MessageProjectionRecord, projected_utc: str) -> tuple[object, ...]:
+    from freqinout.core.message_traffic_policy import compact_intelligence_metadata
     return (
         _sanitize_sql_text(message.message_id),
         _sanitize_sql_text(message.canonical_key),
@@ -2505,7 +2777,7 @@ def _message_values(message: MessageProjectionRecord, projected_utc: str) -> tup
         _sanitize_sql_text(message.recommended_action),
         int(message.intelligence_version or 0),
         _sanitize_sql_text(message.intelligence_utc),
-        _json(message.intelligence, "{}"),
+        _json(compact_intelligence_metadata(message.intelligence), "{}"),
         1 if message.pinned else 0,
         1 if message.archived else 0,
         1 if message.deleted else 0,

@@ -97,6 +97,7 @@ from freqinout.gui.theme import (
     resolve_theme, active_app_theme, button_style, fit_child_combo_boxes, fit_combo_box_to_contents,
     font_derived_widget_height,
 )
+from freqinout.gui.responsive_geometry import WrappingControlLayout
 
 
 def _nets_db_path() -> Path:
@@ -276,7 +277,7 @@ class JS8CallNetControlTab(QWidget):
         from freqinout.gui.ncs_workbench_panel import NcsWorkbenchPanel
         from freqinout.gui.ncs_workbench_controller import NcsWorkbenchController
         self.workbench_panel = NcsWorkbenchPanel(self)
-        self._workbench_layout.insertWidget(0, self.workbench_panel, 1)
+        self._workbench_layout.addWidget(self.workbench_panel, 1)
         self._mount_workbench_rail()
         # Reuse the original buttons and guarded handlers at their target.
         self._js8_action_row.removeWidget(self.ack_btn)
@@ -304,6 +305,8 @@ class JS8CallNetControlTab(QWidget):
         self.review_form_tools_btn.hide()
         self._mount_live_query_actions()
         self.workbench = NcsWorkbenchController(self, self.workbench_panel)
+        self.workbench_panel.set_keep_station_overview(True)
+        self._mount_operating_rows()
         self.workbench_panel.state_presented.connect(self._update_workspace_presentation)
         self.workbench_panel.workspace_changed.connect(self._ncs_workspace_changed)
         self.workbench_panel.editor_reveal_requested.connect(self._reveal_saved_message_editor)
@@ -311,6 +314,52 @@ class JS8CallNetControlTab(QWidget):
         self._ncs_workspace_mode = 'traffic'
         self._prepared_receiver.changed.connect(self._update_workspace_presentation)
         self._update_workspace_presentation()
+        self._update_checkin_empty_state()
+
+    def _mount_operating_rows(self):
+        """Place existing commands above the workbench without changing owners."""
+        panel = self.workbench_panel
+        page = self.js8_ncs_scroll_area.widget().layout()
+        self.net_action_rail.hide()
+
+        def row_before(anchor):
+            host = QWidget()
+            layout = WrappingControlLayout(host, alignment=Qt.AlignLeft, constrain_width=True)
+            page.insertWidget(page.indexOf(anchor), host)
+            return layout
+
+        lifecycle = row_before(self.form_tools_status)
+        for control in (self.start_btn, self.save_btn, self.end_btn, self.ad_hoc_btn):
+            lifecycle.addWidget(control)
+            control.show()
+        self._operating_lifecycle = lifecycle
+
+        query_row = row_before(self._workbench_host)
+        query_row.addWidget(self.query_context_widget)
+        query_row.addWidget(self.live_query_widget)
+        self.query_context_widget.show()
+        self.live_query_widget.show()
+        self._operating_query_row = query_row
+
+        navigation = row_before(self._workbench_host)
+        self.mapped_checkins_btn = QPushButton('Mapped check-ins')
+        self.mapped_checkins_btn.setCheckable(True)
+        self.mapped_checkins_btn.setAccessibleName('Show mapped JS8 check-ins')
+        self.mapped_checkins_btn.toggled.connect(self._show_mapped_checkins)
+        for control in (self.mapped_checkins_btn, panel.send_toggle, panel.manage_messages_toggle,
+                        panel.sent_activity_toggle, panel.traffic_button, panel.refresh_button,
+                        self._secondary_actions_button):
+            navigation.addWidget(control)
+            if control is not panel.traffic_button:
+                control.show()
+        self._operating_navigation = navigation
+        # The old menu and radio controls remain for existing compatibility paths.
+        self.net_actions_more.hide()
+        self.workspace_menu_button.hide()
+        self.net_setup_toggle.hide()
+
+    def _show_mapped_checkins(self, shown):
+        self._mapped_checkins_container.setVisible(bool(shown))
         self._update_checkin_empty_state()
 
 
@@ -564,7 +613,7 @@ class JS8CallNetControlTab(QWidget):
             return Path(self.settings.db_path).parent / 'freqinout_nets.db'
         return _nets_db_path()
 
-    def _send_js8_message(self, text: str) -> bool:
+    def _send_js8_message(self, text: str, *, automatic: bool = False) -> bool:
         """
         Send through the shared endpoint-scoped JS8 API client with safety preflight.
         """
@@ -581,6 +630,7 @@ class JS8CallNetControlTab(QWidget):
                 text,
                 timeout_s=0.6,
                 allow_uncertain_target_state=True,
+                automatic=automatic,
             )
             if result.sent:
                 self._last_tx_ts = time.time()
@@ -715,10 +765,9 @@ class JS8CallNetControlTab(QWidget):
             chip = QPushButton(name)
             chip.setToolTip(f"Switch this NCS workspace to {name}.")
             chip.setStyleSheet(button_style("success" if ident == selected_id else "info", theme))
-            chip.setEnabled(not self._net_in_progress)
+            chip.setEnabled(not self._net_in_progress and getattr(self, '_preparation_scope', None) is None)
             chip.clicked.connect(lambda _checked=False, profile_id=ident: self._select_ncs_radio_session(profile_id))
             self.ncs_session_chip_layout.addWidget(chip)
-        self.ncs_session_chip_layout.addStretch()
         selected_profile = next((p for p in profiles if int(p.get("id", 0) or 0) == selected_id), None)
         self._preparation_radio_id = selected_id or None
         self._preparation_operating_id = (selected_profile or {}).get("operating_profile_id")
@@ -783,9 +832,12 @@ class JS8CallNetControlTab(QWidget):
         session_layout.setSpacing(6)
         chip_row = QHBoxLayout()
         chip_row.addWidget(QLabel("Radio:"))
-        self.ncs_session_chip_layout = QHBoxLayout()
-        self.ncs_session_chip_layout.setSpacing(8)
-        chip_row.addLayout(self.ncs_session_chip_layout, 1)
+        self._ncs_session_chip_host = QWidget()
+        self._ncs_session_chip_host.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.ncs_session_chip_layout = WrappingControlLayout(
+            self._ncs_session_chip_host, alignment=Qt.AlignLeft, constrain_width=True,
+        )
+        chip_row.addWidget(self._ncs_session_chip_host, 1)
         self.ncs_session_summary_label = QLabel("Session: Radio | JS8Call | NCS", session_group)
         self.ncs_session_summary_label.setWordWrap(True)
         self.ncs_session_summary_label.setTextFormat(Qt.PlainText)
@@ -899,11 +951,14 @@ class JS8CallNetControlTab(QWidget):
 
         # Check-ins table
         checkins_group = QWidget()
+        self._workbench_host = checkins_group
         checkins_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         table_layout = QVBoxLayout()
         self._workbench_layout = table_layout
         table_layout.setContentsMargins(0, 0, 0, 0)
         table_layout.setSpacing(8)
+        self._mapped_checkins_container = QWidget()
+        mapped_layout = QVBoxLayout(self._mapped_checkins_container)
         filter_row = QHBoxLayout()
         filter_row.addWidget(QLabel("Check-in Filter:"))
         self.checkin_filter_combo = QComboBox()
@@ -913,14 +968,10 @@ class JS8CallNetControlTab(QWidget):
         from freqinout.gui.call_finder_dialog import open_call_finder
         self.fcc_lookup_btn = QPushButton("FCC lookup…")
         self.fcc_lookup_btn.setToolTip("Review the selected callsign offline; does not alter check-ins or send RF.")
-        self.fcc_lookup_btn.clicked.connect(lambda: open_call_finder(self, self._selected_callsign() or ""))
+        self.fcc_lookup_btn.clicked.connect(lambda: open_call_finder(self, self._selected_mapped_callsign() or ""))
         filter_row.addWidget(self.fcc_lookup_btn)
         filter_row.addStretch()
-        for index in range(filter_row.count()):
-            widget = filter_row.itemAt(index).widget()
-            if widget is not None:
-                widget.hide()
-        table_layout.addLayout(filter_row)
+        mapped_layout.addLayout(filter_row)
         self.checkin_table = QTableWidget(0, 10)
         self.checkin_table.setHorizontalHeaderLabels(
             ["CALLSIGN", "NAME", "ST", "GRID", "REGION", "MODE", "SNR", "OFFSET", "STATUS", ""]
@@ -938,8 +989,10 @@ class JS8CallNetControlTab(QWidget):
         self.checkin_empty_label.setObjectName("js8NcsCheckinEmptyState")
         self.checkin_empty_label.setWordWrap(True)
         self.checkin_empty_label.setVisible(False)
-        table_layout.addWidget(self.checkin_empty_label)
-        table_layout.addWidget(self.checkin_table, 1)
+        mapped_layout.addWidget(self.checkin_empty_label)
+        mapped_layout.addWidget(self.checkin_table, 1)
+        self._mapped_checkins_container.hide()
+        table_layout.addWidget(self._mapped_checkins_container)
 
         # Buttons row
         self.net_action_buttons = QWidget()
@@ -1059,8 +1112,8 @@ class JS8CallNetControlTab(QWidget):
         if not hasattr(self, 'net_setup_toggle'):
             return
         shown = self.net_setup_toggle.isChecked()
-        self._js8_setup_group.setVisible(shown)
-        self._js8_session_group.setVisible(shown and not self._net_in_progress)
+        self._js8_setup_group.setVisible(True)
+        self._js8_session_group.setVisible(True)
         self.net_setup_toggle.setText('Edit setup' if self._net_in_progress else 'Net setup')
         role = self.role_combo.currentText().strip()
         panel = getattr(self, 'workbench_panel', None)
@@ -1069,7 +1122,7 @@ class JS8CallNetControlTab(QWidget):
         group = normalize_group_name(run.get('group_name') or self._group_target) or 'Group not set'
         name = run.get('label') or self.net_name_edit.text().strip() or 'Net not named'
         radio = getattr(self, '_ncs_context_radio_name', '') or 'Radio not selected'
-        self.net_context_label.setText(f'{radio} · {name} · {group} · {role}' if not shown else f'{radio} · {group} · {role}')
+        self.net_context_label.setText(f'{radio} · {name} · {group} · {role}')
         self.net_context_label.setToolTip(self.ncs_session_summary_label.text())
         if panel is not None:
             panel.group_context_label.setText(f'Group: {group}')
@@ -1086,24 +1139,18 @@ class JS8CallNetControlTab(QWidget):
     def _reflow_ncs_layouts(self) -> None:
         """Reposition cached controls; labels and data never choose breakpoints."""
         metrics = self.fontMetrics()
+        # Mapped check-ins are an optional bounded data surface; the page owns
+        # workspace scrolling and the table retains its own row scrollbar.
+        if hasattr(self, 'checkin_table'):
+            row_height = max(self.checkin_table.verticalHeader().defaultSectionSize(),
+                             font_derived_widget_height(self.checkin_table, include_size_hints=False))
+            mapped_max = (self.checkin_table.horizontalHeader().sizeHint().height() + row_height * 8
+                          + self.checkin_table.horizontalScrollBar().sizeHint().height()
+                          + 2 * self.checkin_table.frameWidth())
+            if self.checkin_table.maximumHeight() != mapped_max:
+                self.checkin_table.setMaximumHeight(mapped_max)
         self.spotter_combo.setMaximumWidth(metrics.horizontalAdvance("M") * 46)
         panel = getattr(self, 'workbench_panel', None)
-        commands = (self.net_setup_toggle, self.start_btn, self.save_btn, self.end_btn)
-        if panel is not None:
-            commands += (panel.manage_messages_toggle, panel.sent_activity_toggle, self._secondary_actions_button)
-        rail_floor = sum(max(button.sizeHint().height(), button.minimumHeight()) for button in commands)
-        rail_floor += self._js8_action_row.spacing() * (len(commands) + 2)
-        rail_floor += metrics.lineSpacing() * 3
-        short = self.height() < rail_floor
-        self.net_actions_more.setVisible(short)
-        self.net_action_buttons.setVisible(not short)
-        if panel is not None:
-            self.ack_btn.show()
-            self.ack_callsign_btn.show()
-            self.net_setup_toggle.setVisible(not short)
-            for button in (panel.manage_messages_toggle, panel.sent_activity_toggle):
-                button.setVisible(not short)
-            self.workspace_menu_button.setVisible(short)
         available = self.js8_ncs_scroll_area.viewport().width()
         panel = getattr(self, 'workbench_panel', None)
         if panel is not None:
@@ -1117,7 +1164,7 @@ class JS8CallNetControlTab(QWidget):
             self._live_query_compact = compact
             grid = self._live_query_layout
             while grid.count(): grid.takeAt(0)
-            controls = (self.query_target_mode, self.query_target_label, *self.live_query_buttons, self.ack_btn, self.ack_callsign_btn, panel.send_toggle)
+            controls = (self.query_target_mode, self.query_target_label, *self.live_query_buttons, self.ack_btn, self.ack_callsign_btn)
             for index, widget in enumerate(controls):
                 grid.addWidget(widget, index // (3 if compact else 8), index % (3 if compact else 8))
                 widget.show()
@@ -1131,38 +1178,65 @@ class JS8CallNetControlTab(QWidget):
             panel.layout().invalidate()
             panel.layout().activate()
             panel.updateGeometry()
-        if self._js8_setup_mode == compact:
+        identity_width = sum(control.sizeHint().width() for control in (
+            self._js8_role_label, self.role_combo, self._js8_net_name_label,
+            self._js8_group_label, self.group_selector,
+        )) + metrics.horizontalAdvance('M') * 16 + self._identity_grid.horizontalSpacing() * 5
+        identity_compact = available < identity_width
+        if self._js8_setup_mode == identity_compact:
             return
-        self._js8_setup_mode = compact
+        self._js8_setup_mode = identity_compact
         identity, query, radio = self._identity_grid, self._query_grid, self._radio_grid
         for grid in (identity, query, radio):
             while grid.count():
                 grid.takeAt(0)
             for column in range(6):
                 grid.setColumnStretch(column, 0)
-        identity.addWidget(self._js8_net_name_label, 0, 0)
-        identity.addWidget(self.net_name_edit, 0, 1, 1, 3 if not compact else 1)
-        identity.addWidget(self.ad_hoc_btn, 1 if compact else 0, 1 if compact else 4, alignment=Qt.AlignLeft)
-        identity.addWidget(self._js8_group_label, 2 if compact else 1, 0)
-        identity.addWidget(self.group_selector, 2 if compact else 1, 1)
-        identity.addWidget(self._js8_role_label, 3 if compact else 1, 0 if compact else 3)
-        identity.addWidget(self.role_combo, 3 if compact else 1, 1 if compact else 4)
-        identity.setColumnStretch(1, 1)
+        if identity_compact:
+            identity.addWidget(self._js8_net_name_label, 0, 0)
+            identity.addWidget(self.net_name_edit, 0, 1, 1, 3)
+            identity.addWidget(self._js8_group_label, 1, 0)
+            identity.addWidget(self.group_selector, 1, 1)
+            identity.addWidget(self._js8_role_label, 1, 2)
+            identity.addWidget(self.role_combo, 1, 3)
+            identity.setColumnStretch(1, 1)
+        else:
+            identity.addWidget(self._js8_role_label, 0, 0)
+            identity.addWidget(self.role_combo, 0, 1)
+            identity.addWidget(self._js8_net_name_label, 0, 2)
+            identity.addWidget(self.net_name_edit, 0, 3)
+            identity.addWidget(self._js8_group_label, 0, 4)
+            identity.addWidget(self.group_selector, 0, 5)
+            identity.setColumnStretch(3, 1)
         self._js8_setup_group.updateGeometry()
 
     def event(self, event):
-        result = super().event(event)
+        # DeferredDelete can destroy the C++ receiver/event inside Qt's default
+        # handler. Inspect and queue presentation work before handing it over.
         if (event.type() in (QEvent.Type.LayoutRequest, QEvent.Type.FontChange, QEvent.Type.StyleChange)
-                and hasattr(self, 'net_actions_more') and not getattr(self, '_ncs_reflow_pending', False)):
+                and hasattr(self, 'net_actions_more') and not getattr(self, '_is_shutting_down', False)
+                and not getattr(self, '_ncs_reflow_pending', False)):
             self._ncs_reflow_pending = True
             QTimer.singleShot(0, self._publish_ncs_reflow)
-        return result
+        return super().event(event)
 
     def _publish_ncs_reflow(self):
         self._ncs_reflow_pending = False
         if self._is_shutting_down:
             return
         self._reflow_ncs_layouts()
+        panel = getattr(self, 'workbench_panel', None)
+        if panel is not None:
+            wrapper = panel.parentWidget()
+            minimum = wrapper.minimumSizeHint()
+            if minimum != getattr(self, '_ncs_workbench_minimum_hint', None):
+                # Nested stacking can leave the wrapper's QWidgetItem using
+                # its earlier wide minimum. Publish only changed geometry so
+                # the page can shrink without a layout-request feedback loop.
+                self._ncs_workbench_minimum_hint = minimum
+                self._workbench_layout.invalidate()
+                wrapper.updateGeometry()
+                wrapper.parentWidget().layout().invalidate()
 
     def _sync_net_action_menu(self):
         if hasattr(self, '_undo_net_action'):
@@ -1938,10 +2012,10 @@ class JS8CallNetControlTab(QWidget):
         prompt = QMessageBox(self)
         prompt.setIcon(QMessageBox.Question)
         prompt.setWindowTitle("End Net")
-        prompt.setText("TX NET CONCLUDED MSG?")
-        btn_yes = prompt.addButton("YES", QMessageBox.YesRole)
-        btn_no = prompt.addButton("NO", QMessageBox.NoRole)
-        btn_end_no_tx = prompt.addButton("END w/o TX", QMessageBox.DestructiveRole)
+        prompt.setText("How do you want to end this JS8Call net?")
+        btn_yes = prompt.addButton("End and send conclusion", QMessageBox.YesRole)
+        prompt.addButton("Cancel", QMessageBox.NoRole)
+        btn_end_no_tx = prompt.addButton("End without sending", QMessageBox.DestructiveRole)
         prompt.setDefaultButton(btn_yes)
         prompt.exec()
         clicked = prompt.clickedButton()
@@ -2482,7 +2556,7 @@ class JS8CallNetControlTab(QWidget):
     def _update_checkin_empty_state(self) -> None:
         if not hasattr(self, "checkin_empty_label") or not hasattr(self, "checkin_table"):
             return
-        if hasattr(self, 'workbench_panel'):
+        if hasattr(self, 'workbench_panel') and not getattr(self, 'mapped_checkins_btn', None):
             self.checkin_empty_label.hide()
             self.checkin_table.hide()
             return
@@ -2828,6 +2902,14 @@ class JS8CallNetControlTab(QWidget):
             return None
         row = selected[0].row()
         item = self.checkin_table.item(row, 0)
+        return item.text().strip().upper() if item else None
+
+    def _selected_mapped_callsign(self) -> Optional[str]:
+        """The mapped-check-in FCC action must use its own table selection."""
+        selected = self.checkin_table.selectedItems()
+        if not selected:
+            return None
+        item = self.checkin_table.item(selected[0].row(), 0)
         return item.text().strip().upper() if item else None
 
     def _adopt_group_text(self, *_args):
@@ -3340,7 +3422,7 @@ class JS8CallNetControlTab(QWidget):
         JS8Check-in line examples:
 
           XY1245: ... F!103 ...
-          N1MAG: some text
+          <sender>: some text
           A1BC:  something
 
         Rules:
@@ -3626,16 +3708,9 @@ class JS8CallNetControlTab(QWidget):
         tokens = rest.strip().replace(",", " ").split()
         if not tokens:
             return
-        # Look for GRID token
-        try:
-            idx = [t.upper() for t in tokens].index("GRID")
-        except ValueError:
-            return
-        if idx + 1 >= len(tokens):
-            return
-        grid = tokens[idx + 1].strip().upper()
-        if not grid or "?" in grid or not self._valid_grid(grid):
-            return
+        from freqinout.core.operator_location_evidence import station_grid_evidence
+        grid = station_grid_evidence(msg, callsign=origin)
+        if not grid:return
         # Choose longest grid compared to existing later
         grp = ""
         # explicit @GROUP if present
@@ -3706,40 +3781,18 @@ class JS8CallNetControlTab(QWidget):
         return m.group(1) if m else ""
 
     def _maybe_capture_geo_tokens(self, callsign: str, text: str, group_name: str = "") -> None:
-        cs = self._base_callsign(callsign)
+        from freqinout.core.operator_location_evidence import station_callsign
+        cs = station_callsign(callsign)
         msg = (text or "").strip()
         if not cs or not msg:
             return
-        upper = msg.upper()
-        if "*DE*" in upper:
-            return
-        if any(code in upper for code in ("F!107", "F!305", "F!307", "F!308", "F!701")):
-            return
-        if "GR[" not in upper and "ST[" not in upper and "," not in msg:
-            return
-        state = ""
-        grid = ""
-        match = re.search(r"GR\[([A-R]{2}[0-9]{2}(?:[A-X]{2})?)\]", upper)
-        if match:
-            grid = match.group(1)
-        match = re.search(r"ST\[([A-Z]{2})\]", upper)
-        if match:
-            state = match.group(1)
-        if "," in msg:
-            if not grid:
-                grid = self._parse_commstat_grid(upper)
-            if not state:
-                state = self._parse_commstat_state(upper)
-        if grid and not self._valid_grid(grid):
-            grid = ""
-        if state and not re.match(r"^[A-Z]{2}$", state):
-            state = ""
-        if not grid and not state:
-            return
-        self._update_operator_geo(cs, state, grid, group_name=group_name)
+        from freqinout.core.operator_location_evidence import station_grid_evidence
+        grid = station_grid_evidence(msg, callsign=cs)
+        if grid:self._update_operator_geo(cs, "", grid, group_name=group_name)
 
     def _update_operator_geo(self, callsign: str, state: str, grid: str, group_name: str = "") -> None:
-        cs = self._base_callsign(callsign)
+        from freqinout.core.operator_location_evidence import station_callsign
+        cs = station_callsign(callsign)
         state = (state or "").strip().upper()
         grid = (grid or "").strip().upper()
         if not cs or (not state and not grid):
@@ -3787,26 +3840,10 @@ class JS8CallNetControlTab(QWidget):
                 )
             else:
                 old_state, old_grid, g1, g2, g3, groups_json, trusted = row
-                new_state = (old_state or "").strip().upper()
-                old_grid_norm = (old_grid or "").strip().upper()
-                has_group = bool((g1 or "").strip() or (g2 or "").strip() or (g3 or "").strip())
-                if not has_group and groups_json:
-                    try:
-                        parsed = json.loads(groups_json)
-                        if isinstance(parsed, list) and any(str(x).strip() for x in parsed):
-                            has_group = True
-                    except Exception:
-                        pass
-                if not (has_group and (new_state or old_grid_norm)) and state and state != new_state:
-                    new_state = state
-                new_grid = old_grid_norm
-                if grid:
-                    if not new_grid:
-                        new_grid = grid
-                    elif len(new_grid) == 4 and len(grid) == 6 and new_grid == grid[:4]:
-                        new_grid = grid
-                    elif len(new_grid) == 6 and len(grid) == 6 and grid != new_grid:
-                        new_grid = grid
+                new_state = old_state or ""
+                old_grid_norm = old_grid or ""
+                new_state = new_state or state
+                new_grid = old_grid_norm or grid
                 g_list = [g1 or "", g2 or "", g3 or ""]
                 if group_name and group_name not in g_list:
                     for idx, val in enumerate(g_list):
@@ -3849,7 +3886,8 @@ class JS8CallNetControlTab(QWidget):
                 pass
 
     def _upsert_operator_info(self, callsign: str, grid: str, groups: List[str], ts: datetime.datetime) -> None:
-        cs = self._base_callsign(callsign)
+        from freqinout.core.operator_location_evidence import station_callsign
+        cs = station_callsign(callsign)
         if not cs:
             return
         ts_str = ts.astimezone(datetime.timezone.utc).isoformat()
@@ -3887,7 +3925,7 @@ class JS8CallNetControlTab(QWidget):
             else:
                 existing_grid, g1, g2, g3, gj, trusted = row
                 # Keep existing grid if already set; do not replace with new reports
-                final_grid = existing_grid.strip().upper() if existing_grid else grid
+                final_grid = existing_grid if existing_grid else grid
                 # merge groups into slots then json
                 slots = [g1 or "", g2 or "", g3 or ""]
                 slot_set = {s.strip().upper() for s in slots if s}
@@ -4013,7 +4051,7 @@ class JS8CallNetControlTab(QWidget):
         mycall = self._my_callsign() or ""
         query_text = f"{mycall}: {call} QUERY MSG {msg_id}".strip()
         log.info("JS8CallNetControl: attempting auto-query TX to %s msg_id=%s text=\"%s\"", call, msg_id, query_text)
-        sent = self._send_js8_message(query_text)
+        sent = self._send_js8_message(query_text, automatic=True)
         if sent:
             self._backlog_touch_attempt(call, msg_id, "MSG")
             self._queried_msg_ids.add(key)
@@ -4057,6 +4095,9 @@ class JS8CallNetControlTab(QWidget):
                     combined = " ".join([txt, cmd_txt, extra_txt]).strip()
                     frm = (p.get("FROM") or "").strip().upper()
                     base_frm = self._base_callsign(frm) if frm else ""
+                    from freqinout.core.operator_location_evidence import station_callsign, station_grid_evidence
+                    station_grid = station_grid_evidence(txt or " ".join((cmd_txt, extra_txt)), callsign=frm,
+                        metadata_grid=p.get("GRID"), context=(cmd_txt, extra_txt))
                     if base_frm:
                         self._call_last_rx_ts[base_frm] = now_ts
                         # If awaiting MSG response for this call, mark retrieved on any MSG token
@@ -4098,13 +4139,7 @@ class JS8CallNetControlTab(QWidget):
                                 mode=mode_name,
                                 snr=snr_val,
                                 offset=offset_val,
-                                grid=(p.get("GRID") or "").strip().upper(),
-                            )
-                        if combined:
-                            self._maybe_capture_geo_tokens(
-                                base_frm,
-                                combined,
-                                group_name=self._active_group_name(),
+                                grid=station_grid if station_callsign(frm)==base_frm else "",
                             )
                     snr_val = None
                     try:
@@ -4130,16 +4165,10 @@ class JS8CallNetControlTab(QWidget):
                                         snr_val,
                                     )
                                     self._backlog_upsert(frm, mid, "MSG", status="PENDING")
-                    # Passive grid capture
-                    grid_val = (p.get("GRID") or "").strip()
-                    base_frm = self._base_callsign(frm) if frm else ""
-                    if grid_val and base_frm:
-                        self._update_operator_grid(base_frm, grid_val, self._active_group_name())
-                    else:
-                        for token in txt.split():
-                            if 4 <= len(token) <= 6 and token[:2].isalpha() and token[2:4].isdigit():
-                                self._update_operator_grid(base_frm or frm, token, self._active_group_name())
-                                break
+                    # The same attributed station evidence feeds the roster
+                    # and check-in view; arbitrary report grids stay in reports.
+                    if station_grid and base_frm:
+                        self._update_operator_grid(station_callsign(frm), station_grid, self._active_group_name())
                     # Form identity describes received content; it is not reply
                     # matching or a check-in purpose/selected-query restriction.
                     if self._net_in_progress and base_frm and self._receiver_traffic_belongs_to_net(str(p.get('TO') or ''), txt) and not is_incidental_net_traffic(
@@ -4529,7 +4558,8 @@ class JS8CallNetControlTab(QWidget):
                 pass
 
     def _update_operator_grid(self, callsign: str, grid: str, group_name: str = "") -> None:
-        cs = self._base_callsign(callsign)
+        from freqinout.core.operator_location_evidence import station_callsign
+        cs = station_callsign(callsign)
         grid = (grid or "").strip().upper()
         if not cs or not grid:
             return
@@ -4696,7 +4726,7 @@ class JS8CallNetControlTab(QWidget):
         mycall = self._my_callsign() or ""
         query_text = f"{mycall}: {call} GRID?".strip()
         log.info("JS8CallNetControl: attempting auto grid query to %s text=\"%s\"", call, query_text)
-        if self._send_js8_message(query_text):
+        if self._send_js8_message(query_text, automatic=True):
             log.info("JS8CallNetControl: auto grid query to %s", call)
             self._grid_waiting = True
             self._awaiting_grid_responses[call] = time.time() + 120

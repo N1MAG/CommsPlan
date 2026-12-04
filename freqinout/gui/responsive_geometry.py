@@ -1,8 +1,55 @@
 """Cache-only sizing primitives for screen work areas and bounded tables."""
 from __future__ import annotations
 
+import re
+import unicodedata
+
 from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer
-from PySide6.QtWidgets import QHeaderView, QLayout, QTableWidget
+from PySide6.QtWidgets import QBoxLayout, QHeaderView, QLabel, QLayout, QTableWidget, QWidget
+
+
+class NaturalWrapLabel(QLabel):
+    """Let assigned width determine wrapped height, without sticky hint rows.
+
+    QLabel's rich-text minimum hint can reserve several lines before the real
+    width is known. Layouts must use heightForWidth for the full wording, while
+    the vertical floor protects one line in the current font. Unwrapped labels
+    retain their ordinary Qt behavior.
+    """
+    def _line_floor(self):
+        margins=self.contentsMargins()
+        return self.fontMetrics().lineSpacing()+margins.top()+margins.bottom()
+
+    def minimumSizeHint(self):
+        if self.wordWrap():
+            return QSize(0,self._line_floor())
+        return super().minimumSizeHint()
+
+    def sizeHint(self):
+        hint=super().sizeHint()
+        if self.wordWrap():
+            return QSize(hint.width(),self._line_floor())
+        return hint
+
+
+def soft_wrap_display_text(value, *, token_width=16):
+    """Allow QLabel to wrap long identifiers without changing their source.
+
+    Display-only break opportunities; callers keep canonical values for input,
+    copying, tooltips and accessibility. No inserted break splits a combining
+    sequence. This adds no style, font, geometry work or I/O.
+    """
+    if type(token_width) is not int or token_width < 1:
+        raise ValueError('A positive token width is required.')
+    def wrap(match):
+        result=[]; count=0
+        for char in match.group():
+            if count >= token_width and not unicodedata.combining(char):
+                result.append('\u200b'); count=0
+            result.append(char)
+            if not unicodedata.combining(char): count+=1
+        return ''.join(result)
+    return re.sub(r'\S+', wrap, str(value))
 
 
 class ResponsiveContentTable(QTableWidget):
@@ -192,6 +239,28 @@ def save_full_window_geometry(window, preferences) -> None:
     preferences.sync()
 
 
+class ContentWidthContainer(QWidget):
+    """Prefer content width without turning it into an inflexible page floor."""
+
+    def setContentWidth(self, preferred, minimum):
+        values = (max(1, int(preferred)), max(1, int(minimum)))
+        if values != getattr(self, '_content_widths', None):
+            self._content_widths = values
+            self.updateGeometry()
+
+    def sizeHint(self):
+        size = super().sizeHint()
+        if hasattr(self, '_content_widths'):
+            size.setWidth(self._content_widths[0])
+        return size
+
+    def minimumSizeHint(self):
+        size = super().minimumSizeHint()
+        if hasattr(self, '_content_widths'):
+            size.setWidth(self._content_widths[1])
+        return size
+
+
 class WrappingControlLayout(QLayout):
     """Wrapping controls with a font-derived, single-control width floor.
 
@@ -199,10 +268,11 @@ class WrappingControlLayout(QLayout):
     screen measurements are needed. Buttons keep their complete text/hit size.
     """
 
-    def __init__(self, parent=None, *, spacing=6, alignment=Qt.AlignRight, max_columns=None):
+    def __init__(self, parent=None, *, spacing=6, alignment=Qt.AlignRight, max_columns=None, constrain_width=False):
         super().__init__(parent)
         self._alignment = alignment
         self._max_columns = max_columns
+        self._constrain_width = constrain_width
         self._items = []
         self.setContentsMargins(0, 0, 0, 0)
         self.setSpacing(spacing)
@@ -254,6 +324,10 @@ class WrappingControlLayout(QLayout):
             if item.isEmpty():
                 continue
             size = item.sizeHint().expandedTo(item.minimumSize())
+            if self._constrain_width:
+                size.setWidth(max(item.minimumSize().width(), min(size.width(), available)))
+                if item.hasHeightForWidth():
+                    size.setHeight(max(size.height(), item.heightForWidth(size.width())))
             if row and (width + gap + size.width() > available
                         or (self._max_columns is not None and len(row) >= self._max_columns)):
                 rows.append((row, width, height))
@@ -273,3 +347,50 @@ class WrappingControlLayout(QLayout):
                 x += size.width() + gap
             y += height + gap
         return y - rect.y() - (gap if rows else 0) + margins.bottom()
+
+
+class CompactActionRow(QWidget):
+    """Shared natural-size actions, stacked when their font-derived widths need it."""
+
+    def __init__(self, *buttons):
+        super().__init__()
+        self._buttons = buttons
+        self._layout = QBoxLayout(QBoxLayout.LeftToRight, self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSizeConstraint(QLayout.SetNoConstraint)
+        for button in buttons:
+            self._layout.addWidget(button, 0, Qt.AlignLeft)
+        self._layout.addStretch(1)
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.timeout.connect(self._fit)
+
+    def minimumSizeHint(self):
+        return QSize(0, self._layout.minimumSize().height())
+
+    def _request_fit(self):
+        if not self._fit_timer.isActive():
+            self._fit_timer.start(0)
+
+    def _fit(self):
+        if not self.isVisible():
+            return
+        needed = sum(button.sizeHint().width() for button in self._buttons)
+        needed += max(0, len(self._buttons) - 1) * max(0, self._layout.spacing())
+        direction = QBoxLayout.LeftToRight if self.width() >= needed else QBoxLayout.TopToBottom
+        if self._layout.direction() != direction:
+            self._layout.setDirection(direction)
+            self.updateGeometry()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._request_fit()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._request_fit()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.ApplicationFontChange, QEvent.StyleChange) and hasattr(self, '_fit_timer'):
+            self._request_fit()

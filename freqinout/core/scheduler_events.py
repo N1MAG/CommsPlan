@@ -368,3 +368,51 @@ class AsyncSchedulerEventWriter:
         # Drain already accepted evidence without blocking Qt shutdown. The
         # daemon worker cannot keep a stuck storage operation holding app exit.
         self._executor.shutdown(wait=False, cancel_futures=False)
+
+
+def load_scheduler_event_page(limit: int = 100, before_id: int | None = None) -> Dict[str, Any]:
+    """Worker-only bounded history with explicit coverage and read failures.
+
+    Keyset pagination never infers station inactivity from an empty selection.
+    Reading history cannot initialize/migrate or mutate the operational store.
+    """
+    size = max(1, min(100, int(limit or 100)))
+    page = dict(events=[], limit=size, has_older=False, oldest_utc="", newest_utc="",
+                error="", next_before_id=None)
+    conn = None
+    try:
+        path = get_config_dir() / "config" / "freqinout.db"
+        conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True,
+                               timeout=0.8)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        clause, values = "", []
+        if before_id is not None:
+            cursor = int(before_id)
+            if cursor <= 0:
+                raise ValueError("History cursor must be a positive event ID")
+            clause, values = "WHERE id < ?", [cursor]
+        rows = conn.execute(
+            "SELECT id, ts_utc, event_type, code, source, action, detail, frequency_hz, "
+            "radio_profile_id, band, mode, vfo, schedule_key, metadata_json "
+            f"FROM scheduler_events {clause} ORDER BY id DESC LIMIT ?", (*values, size + 1)).fetchall()
+        page["has_older"] = len(rows) > size
+        for row in rows[:size]:
+            event = dict(row)
+            try:
+                metadata = json.loads(str(event.pop("metadata_json", "") or "{}"))
+                event["metadata"] = metadata if isinstance(metadata, dict) else {}
+            except (TypeError, ValueError):
+                event["metadata"] = {}
+            page["events"].append(event)
+        if page["events"]:
+            page["newest_utc"] = page["events"][0]["ts_utc"]
+            page["oldest_utc"] = page["events"][-1]["ts_utc"]
+            page["next_before_id"] = page["events"][-1]["id"] if page["has_older"] else None
+    except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+        page["error"] = f"Scheduler history unavailable: {type(exc).__name__}"
+        log.debug("Scheduler history page unavailable: %s", exc)
+    finally:
+        if conn is not None:
+            conn.close()
+    return page

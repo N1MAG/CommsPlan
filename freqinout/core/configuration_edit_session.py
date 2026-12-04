@@ -156,6 +156,42 @@ def load_unfinished_configuration(store, scope: str) -> dict[str, Any]:
         return _read_envelope(conn, _key(scope))
 
 
+def unfinished_configuration_summaries(store, *, limit: int = 200) -> dict[str, Any]:
+    """Bounded worker-side inventory; revision markers are not unfinished work."""
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise ValueError('Choose a draft inventory limit between 1 and 200.')
+    drafts, errors = [], 0
+    with store.connect_readonly() as conn:
+        # A primary-key range avoids treating the underscores in this prefix
+        # as SQL LIKE wildcards. Bound large/corrupt envelopes before transfer.
+        rows = conn.execute(
+            'SELECT key, CASE WHEN length(CAST(value AS BLOB))<=? THEN value ELSE NULL END '
+            'FROM kv WHERE key>=? AND key<? ORDER BY key LIMIT ?',
+            (MAX_DRAFT_BYTES, _DRAFT_PREFIX, _DRAFT_PREFIX[:-1] + ';', limit + 1)).fetchall()
+    for key, raw in rows[:limit]:
+        try:
+            value = json.loads(raw)
+            if (not isinstance(value, dict) or value.get('version') != DRAFT_VERSION
+                    or type(value.get('revision')) is not int or value['revision'] < 0):
+                raise ValueError('Invalid draft envelope')
+            payload = value.get('payload')
+            if payload is None:
+                continue
+            if (not isinstance(payload, dict) or payload.get('version') != DRAFT_VERSION
+                    or not isinstance(payload.get('values'), dict)
+                    or not isinstance(payload.get('base'), dict)
+                    or not isinstance(payload.get('session_id'), str) or not payload['session_id']):
+                raise ValueError('Invalid draft payload')
+            values = payload['values']
+            drafts.append({'scope': key[len(_DRAFT_PREFIX):], 'revision': value['revision'],
+                           'label': str(values.get('instance_name') or values.get('name') or '')[:160]})
+        except (ValueError, TypeError):
+            errors += 1
+            drafts.append({'scope': key[len(_DRAFT_PREFIX):], 'revision': 0, 'label': '',
+                           'error': 'Saved draft could not be read. Review this application before continuing.'})
+    return {'drafts': drafts, 'truncated': len(rows) > limit, 'errors': errors}
+
+
 def open_configuration_edit(store, scope: str, *, read_current, watch_fields=()):
     """Worker-side coherent open: retain unfinished evidence without adopting it."""
     with store.connect_readonly() as conn:
@@ -171,6 +207,7 @@ def save_configuration_edit(
     read_current: Callable[[Any], Mapping[str, Any]],
     validate: Callable[[Mapping[str, Any]], tuple[str, ...]],
     publish: Callable[[Any, Mapping[str, Any]], None],
+    retained_context: Callable[[], Mapping[str, Any]] | None = None,
 ) -> ConfigurationSaveResult:
     """Atomic CP-only save; invalid raw values are kept outside typed runtime rows.
 
@@ -204,7 +241,10 @@ def save_configuration_edit(
             if issues:
                 # Raw/invalid values are durable but do not replace active typed
                 # rows. Keep the original base for later conflict review.
-                payload = request
+                payload = deepcopy(request)
+                if 'retained_values' in request:
+                    payload['values'] = deepcopy(request['retained_values'])
+                    payload.pop('retained_values', None)
                 state, result_values = 'incomplete', deepcopy(proposed)
             else:
                 for name in set(changed) | set(request.get('watch_fields', ())):
@@ -219,9 +259,24 @@ def save_configuration_edit(
                 if mismatches:
                     raise ValueError('Saved configuration readback does not match the reviewed changes: ' + ', '.join(sorted(mismatches)))
                 payload, state = None, 'saved'
+                if 'retained_values' in request:
+                    original = request['retained_values']
+                    residual = {name: deepcopy(value) for name, value in original.items()
+                                if name != '__edited_fields__' and name not in changed
+                                and (name not in base or value != base[name])}
+                    if residual:
+                        payload = deepcopy(request)
+                        payload.pop('retained_values', None)
+                        payload['base'] = {**deepcopy(result_values),
+                                           **{name: deepcopy(base[name]) for name in residual if name in base}}
+                        payload['values'] = {**deepcopy(result_values), **residual}
+                        payload['values']['__edited_fields__'] = sorted(residual)
+                        if retained_context is not None:
+                            payload['operator_context'] = deepcopy(dict(retained_context()))
+
             if not owns_draft:
                 next_revision = expected
-            elif changed or issues or envelope.get('payload') is not None:
+            elif changed or issues or payload is not None or envelope.get('payload') is not None:
                 encoded = _encode(dict(version=DRAFT_VERSION, revision=next_revision, payload=payload))
                 conn.execute('INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                              (key, encoded))
@@ -250,7 +305,7 @@ def discard_unfinished_configuration(store, scope: str, *, expected_revision: in
     return revision
 
 
-def retain_configuration_edit(store, scope: str, request: Mapping[str, Any]) -> ConfigurationSaveResult:
+def retain_configuration_edit(store, scope: str, request: Mapping[str, Any], *, verify_owner=None) -> ConfigurationSaveResult:
     """Explicit draft-only commit. Never writes typed radio/application rows."""
     request = deepcopy(dict(request))
     if request.get('version') != DRAFT_VERSION:
@@ -258,6 +313,8 @@ def retain_configuration_edit(store, scope: str, request: Mapping[str, Any]) -> 
     _encode(request)
     with store.configuration_save_transaction() as transaction:
         with store.connect() as conn:
+            if verify_owner is not None:
+                verify_owner(conn)
             envelope = _read_envelope(conn, _key(scope))
             if envelope['revision'] != request['draft_revision']:
                 raise ConfigurationConflict('The previous draft changed. Review it before replacing it.')

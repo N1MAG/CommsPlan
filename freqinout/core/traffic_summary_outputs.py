@@ -31,7 +31,8 @@ def estimate_airtime_seconds(text: str) -> float:
     The longer bound plus 20 seconds avoids treating a long unbroken ID as one
     ordinary word. UTF-8/non-ASCII can take longer on the actual modem.
     """
-    return 20.0 + max(len(text.split()) / 2.0, len(text.encode('utf-8')) / 12.0)
+    from freqinout.core.traffic_airtime import estimate_airtime_seconds as estimate
+    return estimate(text)
 
 
 def _population(snapshot, excluded_ids):
@@ -45,10 +46,16 @@ def _stamp(value):
     return dt.datetime.fromtimestamp(value, dt.timezone.utc).strftime('%d %b %Y %H%MZ').upper()
 
 
-def _counts_block(entries):
+def _counts_block(entries, snapshot=None):
     from freqinout.core.traffic_summary import COMPUTED_START, COMPUTED_END
     statuses = collections.Counter(dict(e.sector_status).get('overall_status', 'unknown') for e in entries if e.sector_status)
     lines = [COMPUTED_START, f'Traffic: {len(entries)} entries; elevated source labels: {sum(_elevated(e) for e in entries)}.']
+    if snapshot is not None and snapshot.schema_version >= 3:
+        parents={e.parent_message_id or e.message_id for e in entries}
+        lines=[COMPUTED_START,f'Traffic: {len(entries)} intelligence items from {len(parents)} source message{"s" if len(parents)!=1 else ""}; elevated item labels: {sum(_elevated(e) for e in entries)}.',
+               f'Traffic context: {snapshot.scope.traffic_mode}; context-excluded items: {len(snapshot.context_exclusions)}.']
+        if snapshot.item_diagnostics.get('legacy_parents'):
+            lines.append(f'Legacy unsplit messages: {snapshot.item_diagnostics["legacy_parents"]}; item indexing incomplete.')
     if statuses:
         lines.append('Status: ' + ', '.join(f'{key} {value}' for key, value in sorted(statuses.items())) + '.')
     paths = collections.Counter(e.provenance for e in entries)
@@ -67,9 +74,14 @@ def _header(snapshot, entries, kind):
         values = getattr(snapshot.scope, field)
         if values:
             filters.append(label + ' ' + ','.join(values))
+    if snapshot.schema_version >= 3:
+        if snapshot.scope.traffic_mode == 'exercise':
+            lines.insert(0,'EXERCISE EXERCISE EXERCISE')
+        elif snapshot.scope.traffic_mode == 'all':
+            lines.insert(0,'REVIEW ONLY — MIXED OR UNCERTAIN TRAFFIC')
     if filters:
         lines.append('Scope: ' + '; '.join(filters))
-    return [*lines, REPORT_MARKER + snapshot.report_id, *_counts_block(entries), '']
+    return [*lines, REPORT_MARKER + snapshot.report_id, *_counts_block(entries,snapshot), '']
 
 
 
@@ -237,7 +249,10 @@ def render_rf(snapshot, *, target_minutes=3, notes='', excluded_ids=()):
     if lines[-1:] == ['REGIONAL / OTHER']:
         lines.pop()
     lines.extend(['', *tail(represented)])
-    return '\n'.join(lines) + '\n'
+    text='\n'.join(lines) + '\n'
+    if snapshot.schema_version >= 3:
+        text=re.sub(r'(?m)^(- F\d+ [^\n:]+: \d+) reports?;',r'\1 items;',text)
+    return text
 
 
 def render_detailed(snapshot, *, notes='', excluded_ids=()):
@@ -284,6 +299,8 @@ def render_detailed(snapshot, *, notes='', excluded_ids=()):
                           f'Stored time: {_stamp(entry.received_ts)}; event time: {_stamp(entry.event_ts) if entry.event_ts else "Unknown"}',
                           f'Sender origin: {origin} ({entry.origin_source or "unknown"}); reported event areas: {_places([entry])}',
                           '\n'.join('> ' + line for line in (entry.body_text or entry.excerpt or 'No stored narrative available.').splitlines())])
+            if snapshot.schema_version >= 3:
+                lines.append(f'Context: {entry.traffic_context or "unknown"}; parent: {entry.parent_message_id or entry.message_id}; item: {entry.item_id or "legacy unsplit"}; source span: {entry.source_start}:{entry.source_end}')
             lines.append(f'Group: {entry.group_name or "Unknown"}; receive path: {entry.provenance}; direction: {entry.direction}; reported grid: {entry.grid or "Unknown"}')
             if entry.sector_status:
                 lines.append('Reported sectors: ' + '; '.join(f'{key} {value}' for key, value in entry.sector_status))
@@ -303,4 +320,7 @@ def render_detailed(snapshot, *, notes='', excluded_ids=()):
         from freqinout.core.traffic_summary import _clean
         lines.extend(['OPERATOR NOTES', _clean(notes).strip(), ''])
     lines.append(f'end report de {snapshot.station_callsign or "Unknown"}')
-    return '\n'.join(lines) + '\n'
+    text='\n'.join(lines) + '\n'
+    if snapshot.schema_version >= 3:
+        text=re.sub(r'(?m)^(- F\d+ [^\n:]+: \d+) reports?;',r'\1 items;',text)
+    return text

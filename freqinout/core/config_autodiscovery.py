@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import configparser
-import io
 import os
 import platform as platform_module
 import shutil
@@ -11,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
+from freqinout.core.js8_settings_discovery import scan_js8_settings
 from freqinout.core.js8_storage import (
     js8_application_name,
     qt_data_root_candidates,
@@ -65,15 +65,8 @@ JS8CALL_COMMAND_NAMES: Tuple[str, ...] = (
     "subspace",
 )
 
-# Settings files are normally only a few KiB.  Keep guided discovery from
-# retaining a worker on an accidentally selected log, sparse file, or corrupt
-# settings file after its UI budget has elapsed.
+# Compatibility for callers that distinguish normal-sized settings fixtures.
 MAX_JS8CALL_SETTINGS_BYTES = 1024 * 1024
-_JS8CALL_SETTINGS_READ_CHUNK_BYTES = 64 * 1024
-
-
-class _JS8CallSettingsReadCancelled(Exception):
-    """Internal sentinel used to abandon a bounded settings read."""
 
 
 @dataclass(frozen=True)
@@ -520,100 +513,11 @@ def read_js8call_multisettings(
     *,
     cancelled: Optional[Callable[[], bool]] = None,
 ) -> Tuple[JS8CallConfigProfile, ...]:
-    """Read one normal-sized JS8Call settings file without blocking cancellation.
-
-    This is used by the guided-discovery worker, whose UI timeout cannot kill a
-    Python parser already running.  Bound both the bytes read and the parser's
-    input so a malformed or misidentified file cannot keep that worker busy.
-    """
-
-    path = Path(ini_path)
-    contents = _read_bounded_js8call_settings(path, cancelled=cancelled)
-    if contents is None:
-        return ()
-
-    parser = configparser.ConfigParser(interpolation=None)
-    parser.optionxform = str
-    profiles = []
-    try:
-        parser.read_file(_cancel_aware_js8call_lines(contents, cancelled))
-    except _JS8CallSettingsReadCancelled:
-        return ()
-    except configparser.Error:
-        return _read_js8call_qsettings_text(contents, cancelled=cancelled)
-
-    root_settings = _selected_js8_settings(parser.defaults())
-    if parser.has_section("Configuration"):
-        root_settings.update(_selected_js8_settings(dict(parser.items("Configuration"))))
-    if root_settings:
-        profiles.append(JS8CallConfigProfile(name="Default", settings=root_settings))
-
-    for section in parser.sections():
-        normalized = section.strip()
-        if not normalized.lower().startswith("multisettings/"):
-            continue
-        name = normalized.split("/", 1)[1].strip() or normalized
-        settings = _selected_js8_settings(dict(parser.items(section)))
-        if settings:
-            profiles.append(JS8CallConfigProfile(name=name, settings=settings))
-    if _js8call_settings_cancelled(cancelled):
-        return ()
-    qsettings_profiles = _read_js8call_qsettings_text(contents, cancelled=cancelled)
-    if not profiles:
-        return qsettings_profiles
-    merged = {profile.name.strip().casefold(): profile for profile in profiles}
-    ordered = list(profiles)
-    for qprofile in qsettings_profiles:
-        key = qprofile.name.strip().casefold()
-        existing = merged.get(key)
-        if existing is None:
-            merged[key] = qprofile
-            ordered.append(qprofile)
-            continue
-        combined = dict(existing.settings)
-        combined.update({k: v for k, v in qprofile.settings.items() if str(v).strip()})
-        replacement = JS8CallConfigProfile(name=existing.name, settings=combined)
-        merged[key] = replacement
-        for index, current in enumerate(ordered):
-            if current.name.strip().casefold() == key:
-                ordered[index] = replacement
-                break
-    return tuple(ordered)
-
-
-def _read_bounded_js8call_settings(
-    path: Path,
-    *,
-    cancelled: Optional[Callable[[], bool]],
-) -> Optional[str]:
-    if _js8call_settings_cancelled(cancelled) or not path.is_file():
-        return None
-    try:
-        if path.stat().st_size > MAX_JS8CALL_SETTINGS_BYTES:
-            return None
-        chunks = []
-        total = 0
-        with path.open("rb") as stream:
-            while True:
-                if _js8call_settings_cancelled(cancelled):
-                    return None
-                chunk = stream.read(
-                    min(
-                        _JS8CALL_SETTINGS_READ_CHUNK_BYTES,
-                        MAX_JS8CALL_SETTINGS_BYTES + 1 - total,
-                    )
-                )
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-                if total > MAX_JS8CALL_SETTINGS_BYTES:
-                    return None
-    except OSError:
-        return None
-    if _js8call_settings_cancelled(cancelled):
-        return None
-    return b"".join(chunks).decode("utf-8", errors="ignore")
+    """Discover selected JS8Call settings on the existing cancellable worker."""
+    profiles = scan_js8_settings(
+        Path(ini_path), cancelled=lambda: _js8call_settings_cancelled(cancelled),
+    )
+    return tuple(JS8CallConfigProfile(name=name, settings=settings) for name, settings in profiles)
 
 
 def _js8call_settings_cancelled(cancelled: Optional[Callable[[], bool]]) -> bool:
@@ -623,78 +527,6 @@ def _js8call_settings_cancelled(cancelled: Optional[Callable[[], bool]]) -> bool
         return bool(cancelled())
     except Exception:
         return True
-
-
-def _cancel_aware_js8call_lines(
-    contents: str,
-    cancelled: Optional[Callable[[], bool]],
-) -> Iterable[str]:
-    for line in io.StringIO(contents):
-        if _js8call_settings_cancelled(cancelled):
-            raise _JS8CallSettingsReadCancelled()
-        yield line
-
-
-def _read_js8call_qsettings_text(
-    contents: str,
-    *,
-    cancelled: Optional[Callable[[], bool]] = None,
-) -> Tuple[JS8CallConfigProfile, ...]:
-    lines = contents.splitlines()
-
-    grouped: Dict[str, Dict[str, str]] = {}
-    current_section = ""
-    for raw_line in lines:
-        if _js8call_settings_cancelled(cancelled):
-            return ()
-        line = raw_line.strip()
-        if not line or line.startswith(("#", ";")):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            current_section = line[1:-1].strip()
-            continue
-        if "=" not in line:
-            continue
-        raw_key, value = line.split("=", 1)
-        raw_key = raw_key.strip()
-        if not raw_key:
-            continue
-        group = current_section
-        key = raw_key
-        if "\\" in raw_key:
-            group, key = _split_js8_qsettings_key(current_section, raw_key)
-        if not group:
-            continue
-        grouped.setdefault(group, {})[key] = value.strip()
-
-    profiles = []
-    root_settings = _selected_js8_settings(grouped.get("Configuration", {}))
-    if root_settings:
-        profiles.append(JS8CallConfigProfile(name="Default", settings=root_settings))
-    for group, settings_map in grouped.items():
-        normalized = group.strip()
-        if not normalized.lower().startswith("multisettings/"):
-            continue
-        name = normalized.split("/", 1)[1].strip() or normalized
-        settings = _selected_js8_settings(settings_map)
-        if settings:
-            profiles.append(JS8CallConfigProfile(name=name, settings=settings))
-    return tuple(profiles)
-
-
-def _split_js8_qsettings_key(current_section: str, raw_key: str) -> tuple[str, str]:
-    prefix, key = raw_key.rsplit("\\", 1)
-    clean_prefix = prefix.strip()
-    clean_key = key.strip()
-    current = str(current_section or "").strip()
-    current_lower = current.lower()
-    prefix_lower = clean_prefix.lower()
-    if current_lower.startswith("multisettings/") and prefix_lower == "configuration":
-        return current, clean_key
-    marker = "\\configuration"
-    if prefix_lower.startswith("multisettings/") and prefix_lower.endswith(marker):
-        return clean_prefix[: -len(marker)], clean_key
-    return clean_prefix, clean_key
 
 
 def default_js8call_ini_paths(
@@ -818,10 +650,10 @@ def discover_js8call_file_profiles(
     discovered = []
     for candidate_ini in _unique_paths(ini_paths):
         if _js8call_settings_cancelled(cancelled):
-            break
+            return ()
         profiles = read_js8call_multisettings(candidate_ini, cancelled=cancelled)
         if _js8call_settings_cancelled(cancelled):
-            break
+            return ()
         if not profiles:
             continue
         rig_name = rig_name_from_settings_path(candidate_ini)
@@ -838,8 +670,8 @@ def discover_js8call_file_profiles(
         )
         for profile in profiles:
             if _js8call_settings_cancelled(cancelled):
-                break
-            save_dir_text = str(profile.settings.get("SaveDir", "") or "").strip()
+                return ()
+            save_dir_text = str(profile.settings.get("SaveDir", "") or "")
             tcp_server_port = str(profile.settings.get("TCPServerPort", "") or "").strip()
             save_dir = Path(os.path.expandvars(os.path.expanduser(save_dir_text))) if save_dir_text else None
             data_root = evidence_roots[0] if len(evidence_roots) == 1 else None
@@ -871,7 +703,7 @@ def discover_js8call_file_profiles(
                 )
             )
         if _js8call_settings_cancelled(cancelled):
-            break
+            return ()
     return tuple(discovered)
 
 
@@ -1332,23 +1164,6 @@ def _instance_name(index: int) -> str:
     if index < len(DEFAULT_RADIO_INSTANCE_NAMES):
         return DEFAULT_RADIO_INSTANCE_NAMES[index]
     return f"fio-{index + 1}"
-
-
-def _selected_js8_settings(settings: Mapping[str, str]) -> Dict[str, str]:
-    interesting = {
-        "Rig",
-        "CATNetworkPort",
-        "TCPEnabled",
-        "TCPServer",
-        "TCPServerPort",
-        "TCPMaxConnections",
-        "UDPEnabled",
-        "UDPServerPort",
-        "SaveDir",
-        "MyCall",
-        "MyGrid",
-    }
-    return {key: str(value) for key, value in settings.items() if key in interesting and str(value).strip()}
 
 
 def _unique_paths(paths: Iterable[Path]) -> Tuple[Path, ...]:

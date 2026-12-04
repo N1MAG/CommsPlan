@@ -18,17 +18,26 @@ def radio_choices(settings: Mapping, radio_id: int) -> dict:
     return choices
 
 
-def validated_timer_policy(policy: object) -> dict[str, str]:
+def validated_timer_policy(policy: object) -> dict[str, object]:
     if not isinstance(policy, Mapping):
         return {}
-    return {key: str(policy[key]) for keys, allowed in
-            ((MODE_KEYS, POLICY_MODES), (INTERVAL_KEYS, POLICY_INTERVALS))
-            for key in keys if policy.get(key) in allowed}
+    result = {key: str(policy[key]) for keys, allowed in
+              ((MODE_KEYS, POLICY_MODES), (INTERVAL_KEYS, POLICY_INTERVALS))
+              for key in keys if policy.get(key) in allowed}
+    try:
+        minutes = int(policy.get("fldigi_quiet_minutes", 0))
+    except (TypeError, ValueError):
+        minutes = 0
+    if minutes in (5, 10, 15):
+        result["fldigi_quiet_minutes"] = minutes
+    return result
 
 
 def filter_lane_sources(lane: Mapping, choices: Mapping) -> dict:
     """Detach the lane so disabling one source cannot mutate a peer or base plan."""
     out = dict(lane)
+    out['source_choices'] = dict(choices)
+    out['configured_row_counts'] = {key: len(lane.get(key+'_rows') or ()) for key in ('hf', 'net', 'sop')}
     if choices.get("routine_schedule_enabled") is False:
         out.update(hf_rows=[], net_rows=[])
     if choices.get("sop_tuning_enabled") is False:

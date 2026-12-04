@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import time
+import math
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from freqinout.core.logger import log
@@ -157,9 +158,10 @@ def _device_endpoint_summary(profile: Mapping[str, Any]) -> str:
         return f"{label} / receiver unavailable"
     backend = str(profile.get("control_backend", "") or "").strip().lower()
     if backend == "rigctld":
-        host = str(profile.get("rig_host", "") or "").strip() or "127.0.0.1"
-        port = int(profile.get("rig_port", 4532) or 4532)
-        return f"rigctld {host}:{port}"
+        from freqinout.core.operator_radio_configuration import rigctld_endpoint_issues
+        if rigctld_endpoint_issues(profile):
+            return "rigctld · incomplete saved endpoint"
+        return f"rigctld {str(profile['rig_host']).strip()}:{profile['rig_port']}"
     if backend == "js8call":
         host = str(profile.get("js8_host", "") or "").strip() or "127.0.0.1"
         port = int(profile.get("js8_port", 2442) or 2442)
@@ -346,6 +348,8 @@ class DeviceRuntimeSnapshot:
     operational_state: str = ""
     operational_detail: str = ""
     operational_endpoint_label: str = ""
+    operational_wait_kind: str = ""
+    operational_wait_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -358,6 +362,8 @@ class EndpointOperationalHealth:
     label: str
     detail: str
     endpoint_label: str
+    wait_kind: str = ""
+    wait_id: str = ""
 
 
 def endpoint_operational_health(
@@ -377,7 +383,9 @@ def endpoint_operational_health(
     endpoint_label = str(row.get("endpoint_label") or "").strip()
 
     if state_code == "on_schedule_verified":
-        indicator_state, control_ready = "ok", True
+        # Matching read-only observations establish Where/When, not permission
+        # for a command, launch handoff or transmit operation.
+        indicator_state, control_ready = "ok", None if row.get("observation_only") is True else True
     elif state_code == "js8_verification_unavailable":
         # RF control is verified; the missing JS8 offset is an advisory.
         indicator_state, control_ready = "ok", True
@@ -397,6 +405,8 @@ def endpoint_operational_health(
         label=label,
         detail=detail,
         endpoint_label=endpoint_label,
+        wait_kind=str(row.get("wait_kind") or ""),
+        wait_id=str(row.get("wait_id") or ""),
     )
 
 
@@ -418,6 +428,8 @@ def apply_endpoint_operational_summary(
     snapshot.operational_state = projection.state_code
     snapshot.operational_detail = projection.detail
     snapshot.operational_endpoint_label = projection.endpoint_label
+    snapshot.operational_wait_kind = projection.wait_kind
+    snapshot.operational_wait_id = projection.wait_id
     snapshot.control_ready = projection.control_ready
     snapshot.overall_state = projection.indicator_state
     snapshot.status_summary = projection.label
@@ -428,7 +440,58 @@ def apply_endpoint_operational_summary(
         "label": projection.label,
         "endpoint": projection.endpoint_label,
     }
+    if (isinstance(summary, Mapping) and "varac_status_current" in summary
+            and "VarAC" in snapshot.service_states
+            and snapshot.service_states["VarAC"].get("label") != "Not configured"):
+        from freqinout.core.varac_status_view import project_varac_status
+        view = project_varac_status(summary.get("varac_status"),
+            current=bool(summary.get("varac_status_current")),
+            now_monotonic=summary.get("observed_monotonic"),
+            route_error=str(summary.get("varac_route_error") or ""))
+        snapshot.service_states["VarAC"] = _varac_service_info(view)
+        if projection.state_code == "checking_endpoint" and view.state == "unreported":
+            snapshot.service_states["VarAC"].update(state="checking", evidence_state="checking",
+                label="Checking", tooltip="The first bounded VarAC observation is in progress.")
+        cluster = snapshot.service_states.get("VarAC Cluster")
+        evidence = summary.get("varac_status")
+        if isinstance(cluster, dict):
+            available = _cached_database_availability(evidence, str(cluster.get("endpoint") or ""),
+                summary.get("observed_monotonic")) if not summary.get("varac_route_error") else None
+            expected = str(cluster.get("endpoint") or "")
+            context_detail = str(cluster.get("context_tooltip") or "Configured VarAC cluster.")
+            if available is None:
+                cluster.update(state="warn" if cluster.get("ingest_warning") or not expected else "idle",
+                    running=None, reachable=None,
+                    tooltip=context_detail + " Shared DB connection/query availability is not currently verified.")
+            else:
+                cluster.update(state="warn" if cluster.get("ingest_warning") or not available else "ok",
+                    running=available, reachable=available,
+                    tooltip=context_detail + (f" Shared DB read connection and query succeeded at {expected}."
+                        if available else f" Shared DB read connection/query unavailable at {expected}."))
     return snapshot
+
+
+def _cached_database_availability(evidence, expected_path, now):
+    """Pure projection of worker connection/query evidence for this exact DB."""
+    if not expected_path or not isinstance(evidence, Mapping) or evidence.get("db_source_path") != expected_path:
+        return None
+    try:
+        now, stamp = float(now), float(evidence.get("db_checked_monotonic") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(now) or not math.isfinite(stamp) or stamp <= 0 or not 0 <= now - stamp <= 30:
+        return None
+    value = evidence.get("db_source_available")
+    return value if isinstance(value, bool) else None
+
+
+def _varac_service_info(view):
+    return dict(state="ok" if view.state in {"connected", "active"} else
+                     "idle" if view.state in {"absent", "unreported", "legacy"} else "warn",
+                label=view.label, tooltip=view.detail, running=view.running,
+                process_running=view.running, busy=view.positive_activity,
+                waiting_for_frequency=view.label == "Waiting for frequency",
+                evidence_state=view.state, checked_monotonic=view.checked_monotonic)
 
 
 @dataclass
@@ -798,93 +861,23 @@ class DeviceRuntime:
             varac_ini_path = str(self.profile.get("varac_ini_path", "") or "").strip()
             varac_launch_cmd = str(self.profile.get("launch_cmd", "") or "").strip()
             varac_configured = any((varac_install_path, varac_db_path, varac_ini_path, varac_launch_cmd))
-            running_varac = None
-            varac_process_reason = "Could not verify the configured VarAC instance"
-            if self.status_service is not None and varac_configured:
-                try:
-                    target = varac_install_path
-                    status_probe = getattr(self.status_service, 'cached_varac_process_state', None)
-                    if status_probe is None:
-                        from freqinout.core.software_status_service import SoftwareStatusService
-                        status_probe = SoftwareStatusService(getattr(self, "settings", {})).cached_varac_process_state
-                    observed = status_probe(target, varac_ini_path)
-                    running_varac = observed['running']
-                    varac_process_reason = observed['reason']
-                except Exception:
-                    pass
-            raw_varac_status = (
-                self.varac_status_client.get_status()
-                if self.varac_status_client is not None and varac_configured and not cache_only
-                else {}
-            )
-            varac_reason = str(raw_varac_status.get("reason", "") or "").strip().lower()
-            reason_map = {
-                "waiting_for_frequency": "waiting for frequency to clear",
-                "connecting": "connecting",
-                "connected": "connected",
-                "incoming": "incoming session",
-                "file_wait": "waiting for file confirmation",
-                "transfer": "transferring data",
-                "broadcast_incomplete": "broadcast in progress",
-            }
-            if varac_cluster_member_enabled and not varac_configured:
-                varac_info = {
-                    "state": "warn",
-                    "tooltip": "VarAC cluster member enabled, but device-local VarAC settings are incomplete.",
-                    "running": False,
-                    "busy": False,
-                    "waiting_for_frequency": False,
-                }
-            elif varac_configured:
-                if bool(raw_varac_status.get("busy")) or bool(raw_varac_status.get("waiting_for_frequency")):
-                    reason_txt = reason_map.get(varac_reason, varac_reason.replace("_", " ").strip())
-                    tooltip = "VarAC busy"
-                    if reason_txt:
-                        tooltip = f"VarAC busy: {reason_txt}"
-                    varac_info = {
-                        "state": "ok",
-                        "tooltip": tooltip,
-                        "running": True,
-                        "busy": True,
-                        "waiting_for_frequency": bool(raw_varac_status.get("waiting_for_frequency")),
-                    }
-                elif running_varac:
-                    varac_info = {
-                        "state": "ok",
-                        "tooltip": "VarAC node running for this device.",
-                        "running": True,
-                        "busy": False,
-                        "waiting_for_frequency": False,
-                    }
-                else:
-                    varac_info = {
-                        "state": "idle",
-                        "tooltip": varac_process_reason,
-                        "running": running_varac,
-                        "process_running": running_varac,
-                        "busy": False,
-                        "waiting_for_frequency": False,
-                    }
-            else:
-                varac_info = {
-                    "state": "idle",
-                    "tooltip": "VarAC not configured for this device.",
-                    "running": False,
-                    "busy": False,
-                    "waiting_for_frequency": False,
-                }
+            from freqinout.core.varac_status_view import project_varac_status
+            raw_varac_status = (self.varac_status_client.get_status()
+                if self.varac_status_client is not None and varac_configured and not cache_only else None)
+            view = project_varac_status(raw_varac_status)
+            varac_info = _varac_service_info(view)
+            if not varac_configured:
+                varac_info = dict(state="warn" if varac_cluster_member_enabled else "idle",
+                    tooltip="VarAC cluster member settings are incomplete." if varac_cluster_member_enabled else "VarAC not configured for this device.",
+                    label="Not configured", running=False, busy=False, waiting_for_frequency=False)
             service_states["VarAC"] = dict(varac_info)
 
             varac_cluster_summary = ""
             if varac_cluster_member_enabled:
                 raw_cluster_sync = self.profile.get("varac_cluster_ingest_status", {})
                 cluster_sync = dict(raw_cluster_sync) if isinstance(raw_cluster_sync, dict) else {}
-                shared_db_exists = False
-                if varac_shared_db_path:
-                    try:
-                        shared_db_exists = Path(varac_shared_db_path).expanduser().exists()
-                    except Exception:
-                        shared_db_exists = False
+                shared_db_available = _cached_database_availability(
+                    raw_varac_status, varac_shared_db_path, time.monotonic())
                 cluster_role_text = ""
                 if varac_gateway_handler:
                     cluster_role_text = "gateway handler"
@@ -904,12 +897,15 @@ class DeviceRuntime:
                 varac_cluster_summary = cluster_base + "."
 
                 if varac_shared_db_path:
-                    if shared_db_exists:
+                    if shared_db_available is True:
                         cluster_state = "ok"
                         cluster_tooltip = f"{cluster_base}. Shared DB available at {varac_shared_db_path}."
-                    else:
+                    elif shared_db_available is False:
                         cluster_state = "warn"
-                        cluster_tooltip = f"{cluster_base}. Shared DB missing at {varac_shared_db_path}."
+                        cluster_tooltip = f"{cluster_base}. Shared DB read connection/query unavailable at {varac_shared_db_path}."
+                    else:
+                        cluster_state = "idle"
+                        cluster_tooltip = f"{cluster_base}. Shared DB availability is not currently reported."
                     cluster_endpoint = varac_shared_db_path
                 else:
                     cluster_state = "warn"
@@ -920,6 +916,7 @@ class DeviceRuntime:
                     )
                     cluster_endpoint = ""
                 ingest_summary = ""
+                ingest_warning = False
                 finished_ts = float(cluster_sync.get("run_finished_ts", 0.0) or 0.0)
                 rows_written = int(cluster_sync.get("rows_written", 0) or 0)
                 success_flag = bool(int(cluster_sync.get("success", 0) or 0))
@@ -935,9 +932,11 @@ class DeviceRuntime:
                     stale = age_seconds > max(120.0, float(refresh_sec * 4))
                     if success_flag:
                         ingest_summary = f" Last ingest OK {age_label} ({rows_written} rows written)."
-                        if stale and cluster_state == "ok":
+                        if stale:
+                            ingest_warning = True
                             cluster_state = "warn"
-                            cluster_tooltip += f" Last ingest is stale ({age_label})."
+                            ingest_summary += f" Last ingest is stale ({age_label})."
+                            cluster_tooltip += ingest_summary
                         else:
                             cluster_tooltip += ingest_summary
                     else:
@@ -945,6 +944,7 @@ class DeviceRuntime:
                         ingest_summary = f" Last ingest failed {age_label}."
                         if ingest_error:
                             ingest_summary += f" {ingest_error}"
+                        ingest_warning = True
                         cluster_state = "warn"
                         cluster_tooltip += ingest_summary
                 elif cluster_state == "ok":
@@ -957,6 +957,8 @@ class DeviceRuntime:
                     "running": cluster_state == "ok",
                     "reachable": cluster_state == "ok",
                     "endpoint": cluster_endpoint,
+                    "context_tooltip": (cluster_base + "." + ingest_summary).strip(),
+                    "ingest_warning": ingest_warning,
                 }
 
             control_state = str(control_info.get("state", "ok" if backend == "manual" else "idle") or "idle").strip().lower()

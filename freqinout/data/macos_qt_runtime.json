@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "version": "6.12.1",
+  "minimum_macos": "15.0",
+  "architecture": "universal2",
+  "artifacts": [
+    {
+      "name": "pyside6",
+      "filename": "pyside6-6.12.1-6.12.1-cp310-abi3-macosx_15_0_universal2.whl",
+      "sha256": "f3c9d7800d5594c8d3bf40494285aaa4e80062c370a382b51c24e940b3fdeb14",
+      "size": 98904252
+    },
+    {
+      "name": "shiboken6",
+      "filename": "shiboken6-6.12.1-6.12.1-cp310-abi3-macosx_15_0_universal2.whl",
+      "sha256": "7f3aeaa373e3b6b18dde16f2b0653b259c0e813247906a54e142ef7b424db0d8",
+      "size": 479776
+    },
+    {
+      "name": "tomli",
+      "filename": "tomli-2.5.0-py3-none-any.whl",
+      "sha256": "32a7b79ac57a2e83670ce329ccf675798bc5a2094783a63676866b70503f2e2b",
+      "size": 14765,
+      "python_before": [
+        3,
+        11
+      ]
+    }
+  ],
+  "archive": {
+    "filename": "CommsPlan-Qt-6.12.1-macos15-universal2.zip",
+    "sha256": "cdaaf0f5b10cdab007f591d2147f44251a71e39042b1f76cb296cfeaae1fddd1",
+    "size": 98016767
+  },
+  "runtime_files": {
+    "PySide6/QtCore.abi3.so": "aea5b209255e56c11c30ef0ea036e099d72bdeb8415b05c148d4797eafb28776",
+    "shiboken6/Shiboken.abi3.so": "9a335f96b1c5dd50deacbd330092245d737778688dacff2bb70e5c15b9cb1d95",
+    "PySide6/Qt/plugins/platforms/libqcocoa.dylib": "615f123ff50e979288229a9399441df5a946cbfbbf37fdcc7a5cc20023d7cd18",
+    "PySide6/Qt/lib/QtCore.framework/Versions/A/QtCore": "4acc4bc428c9b765b6ef858f2eb5d07321656773d9d8fdcf4d917c8a6b923307",
+    "PySide6/__init__.py": "c64366c3acefdd0213ff333c10b1b103810fa9635467c979b3dcefb8ac7f773b",
+    "shiboken6/__init__.py": "5c6ba92deb68bf16e208e91c76ef0617efb1abc367ad19e2e8993ef9d432e132"
+  }
+}

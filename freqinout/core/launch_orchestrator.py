@@ -70,6 +70,7 @@ LAUNCH_READINESS_INITIAL_POLL_MS = 2000
 LAUNCH_READINESS_RELAXED_POLL_MS = 5000
 LAUNCH_READINESS_RELAX_AFTER_SEC = 30.0
 LAUNCH_PROCESS_PREFLIGHT_TIMEOUT_SEC = 15.0
+VARAC_TEST_START_MAX_AGE_SEC = 20.0
 LAUNCH_ENDPOINT_PREFLIGHT_TIMEOUT_SEC = 15.0
 LAUNCH_ENDPOINT_PREFLIGHT_POLL_MS = 250
 LAUNCH_RADIO_CONTROL_READY_TIMEOUT_SEC = 30.0
@@ -158,14 +159,8 @@ class LaunchOrchestrator(QObject):
     sequence_finished = Signal(object)
 
     @staticmethod
-    def read_status_recipe_items(db_path, settings_data, radio_id, items, hardware_lifecycle=None):
-        """Worker-only read preview, with no GUI-owned QObject or DB connection.
-
-        Initialize only preview dependencies, not the launch sequencer's timers,
-        shared dependency probes or lifecycle subscriptions. The independent
-        QObject is created and released on this reader's thread. Existing stores
-        open their own read connections; schema assurance belongs to startup.
-        """
+    def _worker_recipe_reader(db_path, settings_data, hardware_lifecycle=None):
+        """Use worker-owned stores and a read-only sequencer without timers."""
         class CachedSettings:
             def get(self, key, default=None):
                 return settings_data.get(key, default)
@@ -182,10 +177,19 @@ class LaunchOrchestrator(QObject):
         preview.planner = StationLaunchPlanner()
         preview.hardware_lifecycle = hardware_lifecycle
         preview._last_projection_warnings = {}
-        plan = preview.preview_radio_recipe_plan(
-            radio_id, bundle_override={"launch_enabled": True, "items": items},
-        )
-        return [instance.as_queue_item() for instance in plan.instances]
+        return preview
+
+    @classmethod
+    def read_status_recipe_items(cls, db_path, settings_data, radio_id, items=None, hardware_lifecycle=None):
+        """Read recipes without a GUI-owned QObject or database connection."""
+        preview = cls._worker_recipe_reader(db_path, settings_data, hardware_lifecycle)
+        bundle = {"launch_enabled": True, "items": items} if items is not None else None
+        return preview.preview_radio_recipe_plan(radio_id, bundle_override=bundle).queue()
+
+    @classmethod
+    def read_process_attribution_items(cls, db_path, settings_data, queue):
+        preview = cls._worker_recipe_reader(db_path, settings_data)
+        return preview._station_process_attribution_candidates(queue)
 
     def __init__(
         self,
@@ -743,6 +747,12 @@ class LaunchOrchestrator(QObject):
         base = dict(restored[selected])
         readiness = base.get("readiness_policy", {})
         readiness = dict(readiness) if isinstance(readiness, Mapping) else {}
+        # The saved operator recipe can be newer than the legacy identity
+        # projection. In particular, its launcher may select the audio devices.
+        if (self.is_truthy(readiness.get("operator_recipe_v1", False))
+                or self.is_truthy(readiness.get("structured_launch", False))
+                or self._structured_launch_command(base, "VarAC")):
+            return restored
         readiness.update(
             {
                 "structured_launch": True,
@@ -1088,11 +1098,8 @@ class LaunchOrchestrator(QObject):
                 if radio_id <= 0:
                     continue
                 try:
-                    # Attribution inventories identities; it does not approve
-                    # a multi-radio launch. Plan each radio independently so a
-                    # legitimate VarAC cluster-shared database does not invoke
-                    # the independent-instance collision gate. Normal startup
-                    # planning retains that station-wide validation.
+                    # Inventory identities independently so a collision on
+                    # another radio cannot hide this radio's attribution.
                     review = self.planner.plan_review(
                         (profile,),
                         {radio_id: self.get_radio_launch_bundle(radio_id)},
@@ -1187,6 +1194,24 @@ class LaunchOrchestrator(QObject):
             )
             return False
         return self._start_sequence("manual", queue)
+
+    def start_verified_varac_test_instance(
+        self, item: Mapping[str, Any], checked_at: float, attribution_items: tuple[Mapping[str, Any], ...],
+    ) -> bool:
+        """Dispatch one worker-verified test instance through normal Launch Control."""
+        if self._active:
+            return False
+        if (
+            self._queue_item_name(item) != "VarAC"
+            or len(self._radio_ids_for_item(item)) != 1
+            or item.get("operator_starts")
+            or not item.get("instance_identity")
+        ):
+            raise ValueError("The selected VarAC launch identity is no longer verified.")
+        return self._start_sequence(
+            "varac-test-port", [{**item, "varac_start_checked_at": checked_at}],
+            attribution_items=attribution_items,
+        )
 
     def start_manual_sequence(self, items: Optional[List[Dict[str, Any]]] = None) -> bool:
         if self._active:
@@ -1337,6 +1362,12 @@ class LaunchOrchestrator(QObject):
                 and (self._current_launch_process_is_stable(item) if launched_here else info.get("running", False))
             )
         if name == "JS8Call":
+            mapped = isinstance(item, Mapping) and bool(self.js8_launcher_process_identity(item))
+            if mapped:
+                info = self._cached_status_for_item(item, force=launched_here)
+                running = (info.get("process_running") is True if launched_here
+                           else self._configured_instance_process_running(item) is True)
+                return bool(running and not info.get("stale", True) and info.get("reachable"))
             if isinstance(policy, Mapping) and not bool(policy.get("require_api", True)):
                 return (
                     self._current_launch_process_is_stable(item)
@@ -1393,6 +1424,9 @@ class LaunchOrchestrator(QObject):
         if str(getattr(self, "_current_launch_description", "") or "") == "configured custom tool":
             return True
         current_name = str(getattr(self, "_current_name", "") or "").strip()
+        item = getattr(self, "_current_item", None)
+        if current_name == "JS8Call" and isinstance(item, Mapping) and self.js8_launcher_process_identity(item):
+            return True
         if current_name and current_name not in LAUNCH_APP_META:
             return True
         command = getattr(self, "_current_cmd", None)
@@ -1510,6 +1544,11 @@ class LaunchOrchestrator(QObject):
         daemon = self._custom_rigctld_identity(item)
         if daemon is not None:
             kwargs["instance_identities"] = {name: {"target": shlex.join((daemon.executable, *daemon.arguments))}}
+        elif name == "JS8Call" and isinstance(item, Mapping):
+            identity = self.js8_launcher_process_identity(item)
+            if identity:
+                kwargs["instance_identities"] = {name: identity}
+                kwargs["force_process_snapshot"] = bool(force and self._current_launch_process_for_item(item) is not None)
         try:
             snapshot = self.dependency_status.status_snapshot(**kwargs)
         except Exception:
@@ -1798,7 +1837,10 @@ class LaunchOrchestrator(QObject):
             return self._coerce_delay_seconds(raw, DEFAULT_JS8CALL_DEPENDENT_DELAY_SEC)
         return 0.0
 
-    def _start_sequence(self, trigger: str, queue: List[Any]) -> bool:
+    def _start_sequence(
+        self, trigger: str, queue: List[Any], *,
+        attribution_items: Optional[tuple[Mapping[str, Any], ...]] = None,
+    ) -> bool:
         self._active = True
         self._cancel_requested = False
         self._trigger = trigger
@@ -1821,8 +1863,9 @@ class LaunchOrchestrator(QObject):
         self._radio_control_last_evidence = {}
         self._radio_control_gate_states = {}
         self._radio_control_probe_due_monotonic = {}
-        self._sequence_attribution_candidates = self._station_process_attribution_candidates(
-            queue
+        self._sequence_attribution_candidates = (
+            self._station_process_attribution_candidates(queue)
+            if attribution_items is None else attribution_items
         )
         self._sequence_process_records = ()
         self._sequence_process_records_ready = False
@@ -2062,6 +2105,16 @@ class LaunchOrchestrator(QObject):
             return "occupied" if bool(info.get("endpoint_occupied", False)) else "clear"
         return "occupied" if bool(info.get("reachable", False)) else "clear"
 
+    def _varac_test_port_start_blocker(self, item: Any, process_running: Optional[bool]) -> str:
+        if getattr(self, "_trigger", "") != "varac-test-port":
+            return ""
+        if process_running is not False:
+            return "VarAC process state could not be verified as stopped."
+        checked_at = item["varac_start_checked_at"]
+        if not 0 <= time.monotonic() - checked_at <= VARAC_TEST_START_MAX_AGE_SEC:
+            return "VarAC test-port checks expired. Choose Start VarAC to check again."
+        return ""
+
     def _advance_queue(self) -> None:
         if not self._active:
             return
@@ -2269,7 +2322,8 @@ class LaunchOrchestrator(QObject):
                     "LaunchOrchestrator: skipped %s launch because its configured endpoint is active",
                     name,
                 )
-                if name == "JS8Call":
+                mapped_js8 = name == "JS8Call" and bool(self.js8_launcher_process_identity(queue_item))
+                if name == "JS8Call" and (not mapped_js8 or exact_process_running is True):
                     try:
                         self._persist_ready_js8_identity(
                             queue_item,
@@ -2281,12 +2335,14 @@ class LaunchOrchestrator(QObject):
                             storage_exc,
                         )
                 daemon = self._custom_rigctld_identity(queue_item)
-                owned = daemon is None or self._program_ready_for_sequence(queue_item)
+                owned = exact_process_running is True if mapped_js8 else (
+                    daemon is None or self._program_ready_for_sequence(queue_item)
+                )
                 result = self._result_for(
                     queue_item,
                     status="already_running" if owned else "failed",
                     detail=("configured endpoint is already active" if owned else
-                            "rigctld endpoint is occupied by an unverified process; duplicate launch skipped"),
+                            f"{name} endpoint is occupied by an unverified process; duplicate launch skipped"),
                 )
                 self._results.append(result)
                 if sequence_identity:
@@ -2453,6 +2509,13 @@ class LaunchOrchestrator(QObject):
                 self._poll_timer.setInterval(LAUNCH_READINESS_INITIAL_POLL_MS)
                 self._poll_timer.start()
                 return
+        start_blocker = self._varac_test_port_start_blocker(queue_item, exact_process_running)
+        if start_blocker:
+            result = self._result_for(queue_item, status="failed", detail=start_blocker)
+            self._results.append(result)
+            self.sequence_progress.emit(result)
+            self._schedule_advance_queue(0)
+            return
         cmd, cmd_desc = self._resolve_launch_command(queue_item)
         if not cmd:
             result = self._result_for(queue_item, status="failed", detail="no launch command")
@@ -2893,7 +2956,8 @@ class LaunchOrchestrator(QObject):
                     "name": name, "status": "schedule_ready" if passed else "schedule_unavailable",
                     "detail": ("current frequency verified" if status == "ready" else
                                "automatic frequency change not required" if passed else
-                               "Schedule verification timed out; review Station Health before retrying Launch Control."
+                               "Schedule verification timed out. Review Station Health and check the radio's "
+                               "scheduled frequency and VFO before retrying Launch Control."
                                if status == "pending" else
                                "Schedule verification is unavailable; review Station Health before retrying Launch Control."),
                     "counts_toward_total": False, "radio_ids": [radio_id],
@@ -2995,7 +3059,9 @@ class LaunchOrchestrator(QObject):
                         "LaunchOrchestrator: skipped %s launch because its configured endpoint is active",
                         name,
                     )
-                    if name == "JS8Call":
+                    mapped_js8 = name == "JS8Call" and bool(self.js8_launcher_process_identity(item))
+                    owned = not mapped_js8 or self._configured_instance_process_running(item) is True
+                    if name == "JS8Call" and owned:
                         try:
                             self._persist_ready_js8_identity(
                                 item,
@@ -3008,8 +3074,9 @@ class LaunchOrchestrator(QObject):
                             )
                     result = self._result_for(
                         item,
-                        status="already_running",
-                        detail="configured endpoint is already active",
+                        status="already_running" if owned else "failed",
+                        detail=("configured endpoint is already active" if owned else
+                                f"{name} endpoint is occupied by an unverified process; duplicate launch skipped"),
                     )
                     self._results.append(result)
                     if sequence_identity:
@@ -3279,6 +3346,15 @@ class LaunchOrchestrator(QObject):
         """Return exact process state, or ``None`` when it cannot be proven."""
 
         name = self._queue_item_name(item)
+        if name == "JS8Call" and isinstance(item, Mapping):
+            identity = self.js8_launcher_process_identity(item)
+            if identity:
+                records = self._launch_process_records()
+                inventory = {} if records is None else {"process_records": records}
+                return self.status.cached_program_instance_running(
+                    name, identity["target"], identity["arguments"],
+                    excluded_options=identity["excluded_options"], exact_executable=True, **inventory,
+                )
         if name == 'VarAC' and isinstance(item, Mapping):
             readiness = item.get('readiness_policy') or {}
             if isinstance(readiness, Mapping):
@@ -3300,6 +3376,50 @@ class LaunchOrchestrator(QObject):
             return bool(self.status.cached_program_instance_running(
                 "RigCtlD", daemon.executable, daemon.arguments, **inventory,
             ))
+        if name not in LAUNCH_APP_META:
+            raw = str(item.get("launch_command_override", "") or "").strip() if isinstance(item, Mapping) else ""
+            raw = raw or self._custom_tool_command(name)
+            command = self._command_from_freeform(raw) if raw else None
+            records = self._launch_process_records()
+            if command and records is not None:
+                if isinstance(item, Mapping):
+                    command.extend(self._launch_arguments_for(item))
+                expected_program = os.path.normcase(os.path.normpath(command[0]))
+                expected_arguments = tuple(command[1:])
+                expected_base = os.path.basename(expected_program).casefold()
+                python_launcher = expected_base in {"python", "python3", "pythonw", "python.exe", "python3.exe"}
+                accepted_arguments = {expected_arguments}
+                if (
+                    python_launcher
+                    and len(expected_arguments) == 3
+                    and os.path.isabs(expected_arguments[0])
+                    and os.path.basename(expected_arguments[0]) == "setup-station-pulse.py"
+                    and expected_arguments[1] == "control"
+                ):
+                    # Station Pulse replaces the launcher with a private D-Bus
+                    # session. Its Python child lives until pavucontrol closes.
+                    script, _, radio = expected_arguments
+                    accepted_arguments.add((script, "control-child", radio))
+                for record in records:
+                    if not SoftwareStatusService._process_record_is_active(record):
+                        continue
+                    actual = tuple(str(value) for value in record.get("cmdline", ()))
+                    if len(actual) != len(command) or record.get("cmdline_truncated"):
+                        continue
+                    actual_program = os.path.normcase(os.path.normpath(actual[0]))
+                    same_program = actual_program == expected_program
+                    if not os.path.isabs(expected_program):
+                        same_program = os.path.basename(actual_program) == expected_program
+                    elif expected_arguments and os.path.isabs(expected_arguments[0]):
+                        # Some Python builds replace argv[0] with their bundled
+                        # interpreter path. The exact script path and all its
+                        # arguments still identify the custom tool.
+                        actual_base = os.path.basename(actual_program).casefold()
+                        if python_launcher:
+                            same_program = same_program or actual_base == expected_base
+                    if same_program and actual[1:] in accepted_arguments:
+                        return True
+                return False
         if isinstance(item, Mapping) and item.get("instance_identity"):
             target = str(
                 item.get("launch_command_override", "")
@@ -3357,6 +3477,24 @@ class LaunchOrchestrator(QObject):
                 except Exception:
                     return None
         return None
+
+    @staticmethod
+    def js8_launcher_process_identity(item: Mapping[str, Any]) -> Dict[str, Any]:
+        """Project the reviewed child process separately from wrapper argv."""
+        readiness = item.get("readiness_policy") or {}
+        if not isinstance(readiness, Mapping) or readiness.get("settings_identity_mode") != "custom_launcher":
+            return {}
+        executable = str(readiness.get("process_executable") or "").strip()
+        if not executable or readiness.get("launch_control") == "remote":
+            return {}
+        rig_name = str(readiness.get("rig_name") or "").strip()
+        return {
+            "target": shlex.quote(executable) if os.name != "nt" else f'"{executable}"',
+            "process_executable": executable,
+            "exact_executable": True,
+            "arguments": ("--rig-name", rig_name) if rig_name else (),
+            "excluded_options": () if rig_name else ("-r", "--rig-name"),
+        }
 
     def _legacy_default_js8_profile_conflict(self, item: Any) -> str:
         """Return the obsolete generated rig name of a running default-profile sibling.

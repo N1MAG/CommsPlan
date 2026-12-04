@@ -146,8 +146,8 @@ SOFTWARE_EDITOR_TASKS: dict[str, dict[str, SoftwareEditorTask]] = {
             F("message_paths.varac", "Incoming folder", "path", browse=True),
             F("varac_outbox_dir", "Outbox folder", "path", browse=True),
         )),
-        "inbound_guard": T("Inbound Guard", "CommsPlan-only inbound safety: choose who may pass this radio's inbound file guard. Either enabled source may authorize. Selecting groups does not narrow the BBS access list. Save applies this policy in CommsPlan. Native Get/Update is in BBS > Radio Service.", (
-            F("varac_guard_allow_bbs_allowed_callsigns", "Allow BBS access list", "boolean"),
+        "inbound_guard": T("File RX Guard", "CommsPlan checks sender trust after receipt in the VarAC Incoming folder only. It does not control BBS access or scan for malware. Either selected trust source may authorize; reusing the BBS access list is optional. Save applies these trust-source choices in CommsPlan; guard enablement and handling mode are configured separately.", (
+            F("varac_guard_allow_bbs_allowed_callsigns", "Use BBS access list as a trust source", "boolean"),
             F("varac_guard_allow_operator_trusted", "Allow trusted operators", "boolean"),
             F("varac_guard_access_policy_v1", "HF Operator access scope", "access_policy"),
         )),
@@ -292,6 +292,11 @@ class SoftwareTaskEditor(QWidget):
         self.description_label.setWordWrap(True)
         self.description_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         root.addWidget(self.description_label)
+        self.file_rx_guard_configuration_label = QLabel()
+        self.file_rx_guard_configuration_label.setWordWrap(True)
+        self.file_rx_guard_configuration_label.setAccessibleName("Saved File RX Guard configuration")
+        self.file_rx_guard_configuration_label.hide()
+        root.addWidget(self.file_rx_guard_configuration_label)
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
         self.status_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
@@ -527,6 +532,7 @@ class SoftwareTaskEditor(QWidget):
     ) -> None:
         self._family_key = str(family_key or "").strip().lower()
         self._task_key = str(task_key or "").strip().lower()
+        self.set_file_rx_guard_configuration(None, "")
         self._radio_id = int(radio_id) if radio_id else None
         self._radio_name = str(radio_name or "").strip()
         self._state = deepcopy(dict(state or {}))
@@ -602,6 +608,18 @@ class SoftwareTaskEditor(QWidget):
         self._update_repair_presentation()
         self._apply_button_roles()
 
+    def set_file_rx_guard_configuration(self, enabled: Optional[bool], mode: str) -> None:
+        """Display saved global guard configuration without changing the draft."""
+        visible = self._family_key == "varac" and self._task_key == "inbound_guard"
+        if enabled is None:
+            text = "Saved File RX Guard: unknown."
+        elif enabled:
+            text = f"Saved File RX Guard: On · {str(mode or '').strip() or 'mode unknown'}. Runtime status is not verified."
+        else:
+            text = "Saved File RX Guard: Off. Trust-source choices are retained."
+        self.file_rx_guard_configuration_label.setText(text)
+        self.file_rx_guard_configuration_label.setVisible(visible)
+
     def set_configuration_attention(self, entry: Mapping[str, object]) -> None:
         """Explain cached saved-configuration evidence inside the content scroll."""
         label = getattr(self, "configuration_attention_label", None)
@@ -658,6 +676,7 @@ class SoftwareTaskEditor(QWidget):
             bool(managed)
             and self._task_key not in REFERENCE_TASKS.get(self._family_key, ())
             and not (self._family_key == "varac" and self._task_key == "inbound_guard")
+            and not (self._family_key == "external_spotter" and self._task_key in {"installation", "launch", "advanced"})
         )
         self._component_repair_available = bool(component_repair_available)
         self.identity_notice_label.setVisible(self._canonical_identity_managed)
@@ -821,7 +840,7 @@ class SoftwareTaskEditor(QWidget):
             self.guard_scope_combo.addItems([
                 "All trusted HF Operators (legacy)", "Only selected groups and callsigns",
             ])
-            self.guard_scope_combo.setAccessibleName("Inbound Guard HF Operator access scope")
+            self.guard_scope_combo.setAccessibleName("File RX Guard HF Operator access scope")
             self.guard_access_editor = BbsAccessEditor(control, operator_db_path=self._operator_db_path)
             layout.addWidget(self.guard_scope_combo)
             layout.addWidget(self.guard_access_editor)
@@ -863,7 +882,8 @@ class SoftwareTaskEditor(QWidget):
 
     def _set_guard_policy(self, value):
         blocked = self.guard_scope_combo.blockSignals(True)
-        self.guard_scope_combo.setCurrentIndex(1 if str(value or "").strip() else 0)
+        selected = value is not None and (bool(value.strip()) if isinstance(value, str) else True)
+        self.guard_scope_combo.setCurrentIndex(1 if selected else 0)
         self.guard_scope_combo.blockSignals(blocked)
         self.guard_access_editor.set_policy(value)
         self._update_guard_scope()
@@ -878,9 +898,7 @@ class SoftwareTaskEditor(QWidget):
 
     def _guard_policy_changed(self, *_args):
         self._update_guard_scope()
-        value = "" if self.guard_scope_combo.currentIndex() == 0 else json.dumps(
-            self.guard_access_editor.policy(), sort_keys=True, separators=(",", ":")
-        )
+        value = "" if self.guard_scope_combo.currentIndex() == 0 else self.guard_access_editor.serialized_policy()
         self._on_value_changed("varac_guard_access_policy_v1", value)
 
     def _on_value_changed(self, key: str, value: Any) -> None:

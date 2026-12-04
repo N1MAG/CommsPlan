@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import os
+import math
 import posixpath
 import re
 import shlex
 import socket
 import threading
 import time
+from itertools import islice
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
@@ -140,6 +142,7 @@ class SoftwareStatusService:
         self._proc_records: Sequence[Mapping[str, object]] = ()
         self._proc_snapshot_ts: float = 0.0
         self._process_snapshot_pinned = False
+        self._varac_process_identity_cache = None
         self._process_extra_tokens: frozenset[str] = frozenset()
         # Process inventory is station-wide and comparatively expensive on
         # some Linux /proc implementations. Endpoint reachability still has
@@ -313,10 +316,12 @@ class SoftwareStatusService:
         with cls._shared_proc_lock:
             return cls._shared_proc_snapshot, cls._shared_proc_records, cls._shared_proc_snapshot_ts
 
-    def pin_process_inventory(self, *, force=False, inspect_all=False, extra_tokens=()) -> None:
+    def pin_process_inventory(self, *, force=False, inspect_all=False, extra_tokens=(),
+                              refresh_after_s: float | None = None) -> None:
         """Pin one complete observation for a short-lived dependency worker."""
         self._process_extra_tokens = frozenset(str(token).lower() for token in extra_tokens if token)
-        self._refresh_process_snapshot(force=force, inspect_all=inspect_all)
+        options = {} if refresh_after_s is None else {"refresh_after_s": refresh_after_s}
+        self._refresh_process_snapshot(force=force, inspect_all=inspect_all, **options)
         self._process_snapshot_pinned = True
 
     def _refresh_process_snapshot(
@@ -324,9 +329,18 @@ class SoftwareStatusService:
         *,
         force: bool = False,
         inspect_all: bool = False,
+        refresh_after_s: float | None = None,
     ) -> None:
+        # Producer headroom affects reuse only, never consumer expiry or the
+        # provenance/coverage lifetime of an existing observation.
+        if refresh_after_s is not None and (
+                type(refresh_after_s) not in (int, float)
+                or not math.isfinite(refresh_after_s) or refresh_after_s <= 0):
+            raise ValueError("Process refresh threshold must be finite and positive")
         if getattr(self, "_process_snapshot_pinned", False):
             return
+        reuse_limit = (self._snapshot_ttl_sec if refresh_after_s is None else
+                       min(self._snapshot_ttl_sec, refresh_after_s))
         cls = type(self)
         requested_at = time.monotonic()
         with cls._shared_proc_lock:
@@ -349,7 +363,7 @@ class SoftwareStatusService:
             fresh_for_request = (
                 not force or (cls._shared_proc_generation > requested_generation and stamp >= requested_at)
             )
-            if (fresh_for_request and stamp > 0.0 and 0 <= age < self._snapshot_ttl_sec
+            if (fresh_for_request and stamp > 0.0 and 0 <= age < reuse_limit
                     and (cls._shared_proc_inspect_all or (
                         not inspect_all and target_tokens <= cls._shared_proc_target_tokens))):
                 self._proc_snapshot, self._proc_records, self._proc_snapshot_ts = (
@@ -361,7 +375,8 @@ class SoftwareStatusService:
             if adopt_fresh():
                 return
         started = time.perf_counter()
-        meta = {"force": int(force), "inspect_all": int(inspect_all)}
+        meta = {"force": int(force), "inspect_all": int(inspect_all),
+                "reuse_limit_s": reuse_limit, "enumerated": 0}
         # Serialize walks separately. Fresh readers can still adopt the prior
         # immutable generation while a forced walk is blocked in /proc.
         with cls._shared_proc_refresh_lock, perf_span(
@@ -371,7 +386,17 @@ class SoftwareStatusService:
             with cls._shared_proc_lock:
                 if adopt_fresh():
                     return
+                # Widen a still-fresh generation when different endpoint
+                # identities are requested in turn. The new walk must inspect
+                # the union; merely publishing wider coverage would be unsafe.
+                stamp = float(cls._shared_proc_snapshot_ts or 0.0)
+                age = time.monotonic() - stamp
+                if stamp > 0.0 and 0 <= age < self._snapshot_ttl_sec:
+                    widened = target_tokens | cls._shared_proc_target_tokens
+                    if len(widened) <= 1024:
+                        target_tokens = widened
             now = time.monotonic()
+            meta["enumerated"] = 1
             snap: List[str] = []
             records: List[Dict[str, object]] = []
             # Reading exe/cmdline for every process is disproportionately slow on
@@ -414,10 +439,19 @@ class SoftwareStatusService:
                         except Exception:
                             cmdline = ()
                     cwd = ""
-                    if direct_match or any(self._basename_token(arg) in {"varac", "varac.exe"} for arg in cmdline):
+                    is_varac = any(self._basename_token(arg) in {"varac", "varac.exe"}
+                                   for arg in (name, exe_path, *cmdline))
+                    if direct_match or is_varac:
                         try:
                             cwd = str(proc.cwd() or "")
                         except Exception:
+                            pass
+                    created_at = None
+                    if is_varac:
+                        try:
+                            if proc.is_running():
+                                created_at = proc.create_time()
+                        except (AttributeError, psutil.Error, OSError):
                             pass
                     cmd_paths: List[str] = []
                     cmd_tokens: List[str] = []
@@ -451,7 +485,15 @@ class SoftwareStatusService:
                             "cmd_tokens": tuple(cmd_tokens),
                             "cmd_paths": tuple(cmd_paths),
                             "cmdline": normalized_cmdline,
+                            # Wine may pad argv with exact-empty entries. Only
+                            # omitted meaningful arguments make attribution
+                            # incomplete; inspect raw values so whitespace (or
+                            # malformed values) cannot hide a later selector.
+                            "cmdline_truncated": any(
+                                arg != "" for arg in islice(cmdline, len(normalized_cmdline), None)
+                            ),
                             "cwd": cwd,
+                            "created_at": created_at,
                         }
                     )
                 except Exception:
@@ -603,14 +645,27 @@ class SoftwareStatusService:
         actual: Sequence[object],
         expected: Sequence[object],
     ) -> bool:
+        normalize_selector = "--rig-name" in expected
+
+        def arguments(values):
+            for value in values:
+                argument = cls._normalized_process_argument(value)
+                option, sep, selector = argument.partition("=")
+                if normalize_selector and option in {"--rig-name", "-r"}:
+                    yield "--rig-name"
+                    if sep:
+                        yield selector
+                else:
+                    yield argument
+
         wanted = tuple(
             value
-            for value in (cls._normalized_process_argument(item) for item in expected)
+            for value in arguments(expected)
             if value
         )
         if not wanted:
             return True
-        observed = tuple(cls._normalized_process_argument(item) for item in actual)
+        observed = tuple(arguments(actual))
         if len(observed) < len(wanted):
             return False
         return any(
@@ -654,6 +709,7 @@ class SoftwareStatusService:
         process_records: Sequence[Mapping[str, object]] | None = None,
         *,
         excluded_options: Sequence[object] = (),
+        exact_executable: bool = False,
     ) -> bool:
         """Match one configured process identity from shared cached records.
 
@@ -674,6 +730,8 @@ class SoftwareStatusService:
             if value and not value.startswith("-")
         ]
         target_paths = {str(path.resolve(strict=False)).casefold() for path in path_parts if path.is_absolute() or "/" in str(path) or "\\" in str(path)}
+        if exact_executable and not target_paths:
+            return False
         if not target_paths and not expected_arguments:
             # A launch recipe may intentionally use a PATH-resolved command
             # (``sdrpp``) or a platform launcher (``open -a SDR++``).  In that
@@ -697,7 +755,10 @@ class SoftwareStatusService:
             if not record_tokens.intersection(targets):
                 continue
             candidates = [str(record.get("exe_path") or "")]
-            candidates.extend(str(value or "") for value in record.get("cmd_paths", ()))
+            if not exact_executable:
+                candidates.extend(str(value or "") for value in record.get("cmd_paths", ()))
+            elif not record.get("cmdline"):
+                continue
             target_matches = not target_paths
             for candidate in candidates:
                 if not candidate:
@@ -740,7 +801,6 @@ class SoftwareStatusService:
         A native Windows path in Wine without observable prefix evidence stays
         unknown; neither a wrapper PID nor a basename establishes ownership.
         """
-        from freqinout.core.varac_launch_recipe import _wine_identity
         _tokens, captured_records, captured_stamp = self._capture_process_inventory()
         records = tuple(captured_records if process_records is None else process_records)
         stamp = float(captured_stamp if checked_monotonic is None else checked_monotonic)
@@ -748,8 +808,54 @@ class SoftwareStatusService:
         if not stamp or not 0 <= time.monotonic() - stamp <= max_age_s:
             out['reason'] = 'Process observation is stale or unavailable'
             return out
+        # Reuse only interpretation of one internally published immutable
+        # observation. Freshness above is checked on every call; never restamp.
+        # Explicit record/stamp overrides may be mutable and are never cached.
+        cacheable = False
+        if (process_records is None and checked_monotonic is None
+                and not getattr(self, "_process_snapshot_pinned", False)):
+            cls = type(self)
+            with cls._shared_proc_lock:
+                # A read-only view alone does not establish provenance: only
+                # this service's current immutable publication is eligible.
+                cacheable = (captured_records is cls._shared_proc_records
+                             and stamp == cls._shared_proc_snapshot_ts)
+        query = (str(configured_target), str(ini_path), str(wine_prefix), os.name)
+        cached = getattr(self, "_varac_process_identity_cache", None)
+        if (cacheable and cached is not None and cached[0] is captured_records
+                and cached[1] == stamp and cached[2] == query):
+            return dict(cached[3])
+        result = self._attribute_varac_process_state(configured_target, ini_path, wine_prefix, records, stamp)
+        if (cacheable and type(captured_records) is tuple
+                and all(isinstance(record, MappingProxyType) for record in captured_records)):
+            # Retain the tuple itself, not id(tuple), so identities cannot be
+            # recycled. One atomic entry also isolates concurrent query results.
+            self._varac_process_identity_cache = (
+                captured_records, stamp, query, MappingProxyType(dict(result)))
+        return result
+
+    def _attribute_varac_process_state(self, configured_target, ini_path, wine_prefix, records, stamp):
+        """Pure interpretation of one captured process observation."""
+        from freqinout.core.varac_launch_recipe import _wine_identity
+        out = dict(running=None, checked_monotonic=stamp, reason="Could not verify", pids=())
         def norm(value):
             return posixpath.normpath(str(value or '').strip().strip('"').replace('\\', '/')).casefold()
+
+        def absolute(value):
+            return value.startswith('/') or bool(re.match(r'^[a-z]:/', value))
+
+        def observed_path(value, cwd):
+            path = norm(value)
+            if str(value).strip().strip('"').startswith('\\') and not path.startswith('//'):
+                return ""
+            if absolute(path):
+                return path
+            if cwd and not re.match(r'^[a-z]:', path):
+                return norm(posixpath.join(cwd, path))
+            return ""
+
+        def is_varac(value):
+            return posixpath.basename(norm(value)).split(':')[-1] in {'varac', 'varac.exe'}
         target = str(configured_target or '').strip()
         if not target:
             return out
@@ -767,40 +873,49 @@ class SoftwareStatusService:
         ini = ini_path or target.replace('\\', '/').rsplit('/', 1)[0] + '/VarAC.ini'
         ini_mapping = _wine_identity(ini) if ini.startswith('/') else None
         native_ini = ini_mapping[1] if ini_mapping else ini
-        default_ini = self._basename_token(ini) == 'varac.ini'
+        default_ini = norm(ini) == norm(posixpath.join(posixpath.dirname(norm(target)), 'varac.ini'))
         unknown = False
         matched = []
+        created_by_pid = {}
         for record in records:
             if not self._process_record_is_active(record):
                 continue
             tokens = (record.get('name',''), record.get('exe',''), *record.get('cmd_tokens', ()))
             args = tuple(record.get('cmdline', ()))
             paths = (record.get('exe_path',''), *record.get('cmd_paths', ()), *args)
-            if not any(self._basename_token(token) in {'varac','varac.exe'} for token in (*tokens,*paths)):
+            if not any(is_varac(token) for token in (*tokens, *paths)):
                 continue
-            host_paths = [str(path) for path in paths if str(path).startswith('/')]
-            mapped_prefixes = {norm(mapping[0]) for path in (*host_paths, str(record.get('cwd') or ''))
+            cwd = str(record.get('cwd') or '')
+            executable_args = [path for path in paths if is_varac(path)]
+            executable_paths = {observed_path(path, cwd) for path in executable_args}
+            host_paths = {path for path in executable_paths if path.startswith('/')}
+            mapped_prefixes = {norm(mapping[0]) for path in (*host_paths, cwd)
                                if path and (mapping := _wine_identity(path))}
             if record.get('wine_prefix'):
                 mapped_prefixes.add(norm(record['wine_prefix']))
-            exact_host = any(norm(path) == norm(target) for path in host_paths)
+            exact_host = norm(target) in host_paths
             if prefix and mapped_prefixes and norm(prefix) not in mapped_prefixes:
                 continue
-            native_matches = any(norm(path) == norm(native_target) for path in paths if path)
+            native_matches = norm(native_target) in executable_paths
             if not exact_host and native_matches and prefix and norm(prefix) not in mapped_prefixes:
                 unknown = True
                 continue
             if not exact_host and not native_matches:
-                if not host_paths or not args:
+                if (not executable_paths or not args
+                        or any(not absolute(norm(path)) for path in executable_args)
+                        or (prefix and any(path.startswith('z:/') for path in executable_paths))):
                     unknown = True
                 continue
-            if not args:
+            if not args or record.get("cmdline_truncated"):
                 unknown = True
                 continue
-            selectors = [str(arg) for arg in args if self._basename_token(arg).endswith('.ini')]
+            selectors = [arg for arg in args if norm(arg).endswith('.ini')]
             if selectors:
                 expected = {norm(ini), norm(native_ini)}
-                if not any(norm(arg) in expected for arg in selectors):
+                if not expected.intersection(observed_path(arg, cwd) for arg in selectors):
+                    if any(not absolute(norm(arg)) or not observed_path(arg, cwd)
+                           or (prefix and norm(arg).startswith('z:/')) for arg in selectors):
+                        unknown = True
                     continue
             elif not default_ini:
                 continue
@@ -809,10 +924,14 @@ class SoftwareStatusService:
                 unknown = True
             else:
                 matched.append(pid)
+                created_by_pid[pid] = record.get("created_at")
         pids = tuple(sorted(set(matched)))
         out['pids'] = pids
         if len(pids) == 1 and not unknown:
             out.update(running=True, reason='Configured VarAC instance is running')
+            created_at = created_by_pid[pids[0]]
+            if isinstance(created_at, (int, float)) and 0 < created_at < float("inf"):
+                out["identity"] = (pids[0], created_at)
         elif len(pids) > 1 or unknown:
             out['reason'] = 'VarAC running — setup unverified'
         else:
@@ -823,6 +942,7 @@ class SoftwareStatusService:
         self, program_name: str, configured_target: str,
         expected_arguments: Sequence[object] = (), *, max_age_s: float = 30.0,
         default_ini: str = "", excluded_options: Sequence[object] = (),
+        exact_executable: bool = False,
     ) -> Dict[str, object]:
         """Bounded attribution from the existing inventory; never walk processes.
 
@@ -840,14 +960,16 @@ class SoftwareStatusService:
         family = set(self._target_tokens(program_name))
         matches = []
         for record in records:
-            if (expected_arguments or default_ini) and not record.get("cmdline"):
+            if (expected_arguments or default_ini or exact_executable) and not record.get("cmdline"):
                 continue
             ini_tokens = [str(value) for value in record.get("cmdline", ())
                           if str(value).lower().endswith(".ini")]
             if default_ini and ini_tokens and not self._process_arguments_match(ini_tokens, (default_ini,)):
                 continue
             tokens = (record.get("name", ""), record.get("exe", ""), *record.get("cmd_tokens", ()))
-            paths = (record.get("exe_path", ""), *record.get("cmd_paths", ()))
+            paths = (record.get("exe_path", ""),) if exact_executable else (
+                record.get("exe_path", ""), *record.get("cmd_paths", ()),
+            )
             if (self._process_record_is_active(record)
                     and any(self._matches_target_process_name(str(token), family) for token in tokens)
                     and any(self._normalized_process_argument(path) == target or
@@ -867,7 +989,8 @@ class SoftwareStatusService:
                 and any(self._matches_target_process_name(str(token), set(family))
                     for token in (record.get("name", ""), record.get("exe", ""), *record.get("cmd_tokens", ())))
                 and (not (record.get("exe_path") or record.get("cmd_paths"))
-                     or ((expected_arguments or default_ini) and not record.get("cmdline")))
+                     or ((expected_arguments or default_ini or exact_executable) and not record.get("cmdline"))
+                     or (exact_executable and not record.get("exe_path")))
                 for record in records
             )
             if not unknown:
@@ -881,6 +1004,7 @@ class SoftwareStatusService:
         expected_arguments: Sequence[object] = (),
         *,
         excluded_options: Sequence[object] = (),
+        exact_executable: bool = False,
     ) -> bool:
         self._refresh_process_snapshot()
         return self.cached_program_instance_running(
@@ -888,6 +1012,7 @@ class SoftwareStatusService:
             configured_target,
             expected_arguments,
             excluded_options=excluded_options,
+            exact_executable=exact_executable,
         )
 
     def js8_api_reachable(
@@ -1653,22 +1778,21 @@ class SoftwareStatusService:
                 if not isinstance(arguments, (list, tuple)):
                     arguments = ()
                 if target or arguments:
+                    excluded_options = tuple(identity.get("excluded_options") or (
+                        ("-r", "--rig-name") if program_name == "JS8Call" and not arguments else ()
+                    ))
+                    mapped_js8 = program_name == "JS8Call" and bool(identity.get("exact_executable"))
+                    process_options = {"exact_executable": True} if mapped_js8 else {}
                     process_observations[program_name] = self.cached_instance_process_state(
-                        program_name,target,arguments,
-                        excluded_options=('-r','--rig-name') if program_name == 'JS8Call' and not arguments else ())
-                    excluded_options: tuple[str, ...] = ()
-                    if program_name == "JS8Call" and not arguments:
-                        # The native default JS8Call namespace is selected by
-                        # the absence of a rig-name option. A named sibling on
-                        # another API port is not evidence that this identity
-                        # is running.
-                        excluded_options = ("-r", "--rig-name")
-                    if excluded_options:
+                        program_name, str(identity.get("process_executable")) if mapped_js8 else target, arguments,
+                        excluded_options=excluded_options, **process_options)
+                    if excluded_options or process_options:
                         return self.program_instance_running(
                             program_name,
                             target,
                             arguments,
                             excluded_options=excluded_options,
+                            **process_options,
                         )
                     return self.program_instance_running(
                         program_name,

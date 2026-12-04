@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from typing import Any, Mapping, Optional
+from weakref import ref
+
+from shiboken6 import isValid
 
 from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QPainter, QPalette
@@ -70,7 +73,7 @@ _TASKS: dict[str, tuple[tuple[str, str], ...]] = {
     "varac": (
         ("overview", "Overview"), ("application_radio", "Application & Radio"),
         ("runtime_paths", "Runtime & Paths"), ("inbox_outbox", "Inbox & Outbox"),
-        ("inbound_guard", "Inbound Guard"), ("cluster", "Cluster"),
+        ("inbound_guard", "File RX Guard"), ("cluster", "Cluster"),
         ("launch", "Launch"), ("health", "Health"), ("advanced", "Advanced"),
     ),
     "commstat": (
@@ -87,6 +90,12 @@ _TASKS: dict[str, tuple[tuple[str, str], ...]] = {
         ("overview", "Overview"), ("dependencies", "Dependencies & Radio Mapping"),
         ("forms", "Forms Library"), ("operational_workspace", "Open CommsPlan Spotter"),
     ),
+}
+
+_APPLICATION_EDITOR_TASKS = {
+    'js8call': frozenset({'overview', 'application_profile', 'api_radio', 'message_storage', 'launch', 'advanced'}),
+    'fast_light': frozenset({'overview', 'flrig_control', 'fldigi_modem_logs', 'flmsg', 'flamp_signing', 'launch', 'advanced', 'message_folders'}),
+    'varac': frozenset({'overview', 'application_radio', 'runtime_paths', 'launch', 'advanced'}),
 }
 
 
@@ -167,7 +176,7 @@ class _TaskNavigationDelegate(QStyledItemDelegate):
 
 
 class SoftwareAdministrationWorkspace(QWidget):
-    """Software-first Settings shell with no configuration or endpoint I/O."""
+    """Radio-first Settings shell with no configuration or endpoint I/O."""
 
     family_selected = Signal(str)
     radio_selected = Signal(object)
@@ -177,6 +186,9 @@ class SoftwareAdministrationWorkspace(QWidget):
     review_subspace_files_requested = Signal()
     operator_edit_opened = Signal(object)
     operator_unfinished_discard_requested = Signal(object)
+    operator_draft_save_requested = Signal(object)
+    draft_action_requested = Signal(object)
+    receiver_setup_requested = Signal(object)
     instance_discovery_requested = Signal(object)
     # Settings owns the bounded worker and persistence transaction.  These
     # relays intentionally carry cache-only assistant payloads only.
@@ -200,6 +212,14 @@ class SoftwareAdministrationWorkspace(QWidget):
         self._family_key = ""
         self._radio_id: Optional[int] = None
         self._radio_context_explicit = False
+        self._radio_overview_visible = False
+        self._radio_overview_signature = None
+        self._radio_overview_owner = None
+        self._retained_drafts: dict[tuple[int, str], tuple[int, str, str]] = {}
+        self._retained_draft_notice = ''
+        self._radio_overview_generation = 0
+        self._radio_list_signature = None
+        self._updating_snapshot = False
         self._radio_inventory_known = False
         self._task_key = ""
         # The Settings host owns draft values and persistence.  The workspace
@@ -272,7 +292,7 @@ class SoftwareAdministrationWorkspace(QWidget):
         disassociate.triggered.connect(self._emit_disassociate_request)
         menu.addAction(disassociate)
         menu.addSeparator()
-        save_all = QAction("Save all drafts", menu)
+        save_all = QAction("Save all software configuration", menu)
         save_all.triggered.connect(self.save_all_requested.emit)
         menu.addAction(save_all)
         self._manage_menu = menu
@@ -285,15 +305,38 @@ class SoftwareAdministrationWorkspace(QWidget):
 
     def _build_ui(self) -> None:
         self.setAccessibleName("Software administration workspace")
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(8)
+        self.radio_panel = QWidget()
+        self.radio_panel.setObjectName("softwareAdministrationRadioPanel")
+        radio_panel_layout = QVBoxLayout(self.radio_panel)
+        radio_panel_layout.setContentsMargins(0, 0, 0, 0)
+        radio_panel_layout.setSpacing(4)
+        self.radio_list_label = QLabel("Radios and receivers")
+        self.radio_list = QListWidget()
+        self.radio_list.setObjectName("softwareAdministrationRadioList")
+        self.radio_list.setAccessibleName("Choose a radio or receiver")
+        self.radio_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.radio_list.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.radio_list.setWordWrap(True)
+        self.radio_list.setTextElideMode(Qt.ElideNone)
+        self.radio_list.setItemDelegate(_TaskNavigationDelegate(self.radio_list))
+        self.radio_list.setMinimumWidth(0)
+        self.radio_list.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.radio_list.currentItemChanged.connect(self._on_radio_list_changed)
+        radio_panel_layout.addWidget(self.radio_list_label)
+        radio_panel_layout.addWidget(self.radio_list, 1)
+        outer.addWidget(self.radio_panel)
+        root = QVBoxLayout()
+        outer.addLayout(root, 1)
         root.setSpacing(6)
 
         self.heading_label = QLabel("Software administration")
         self.heading_label.setAccessibleName("Software administration heading")
         root.addWidget(self.heading_label)
         self.explanation_label = QLabel(
-            "Choose software, then a radio and task. Selections only change the workspace; "
+            "Choose a radio, then software and task. Selections only change the workspace; "
             "they do not save, scan, or contact a radio."
         )
         self.explanation_label.setWordWrap(True)
@@ -318,15 +361,19 @@ class SoftwareAdministrationWorkspace(QWidget):
         self.software_combo.currentIndexChanged.connect(self._on_software_combo_changed)
         self.software_family_combo = self.software_combo
         self.family_combo = self.software_combo
-        radio_label = QLabel("Radio")
+        radio_label = QLabel("Radio", self)
         radio_label.setObjectName("softwareAdministrationRadioLabel")
         radio_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
-        self.radio_combo = QComboBox()
+        self.radio_combo = QComboBox(self)
         self.radio_combo.setObjectName("softwareAdministrationRadioCombo")
         self.radio_combo.setAccessibleName("Radio context")
         self.radio_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.radio_combo.currentIndexChanged.connect(self._on_radio_combo_changed)
         self.radio_context_combo = self.radio_combo
+        # Retain the combo as a host compatibility seam, with the radio list
+        # as the only visible radio selector.
+        radio_label.hide()
+        self.radio_combo.hide()
         self.manage_instances_button = QToolButton()
         self.manage_instances_button.setObjectName("softwareAdministrationManageInstancesButton")
         self.manage_instances_button.setText("Manage instances")
@@ -375,6 +422,12 @@ class SoftwareAdministrationWorkspace(QWidget):
         self.context_banner.setWordWrap(True)
         self.context_banner.setAccessibleName("Selected software context")
         root.addWidget(self.context_banner)
+        self.back_to_software_button = QPushButton("← Back to software")
+        self.back_to_software_button.setObjectName("softwareAdministrationSecondaryAction")
+        self.back_to_software_button.setAccessibleName("Back to this radio's software overview")
+        self.back_to_software_button.clicked.connect(self._show_radio_overview)
+        self.back_to_software_button.hide()
+        root.addWidget(self.back_to_software_button, 0, Qt.AlignLeft)
 
         self.task_prompt_label = QLabel("3. Choose configuration task")
         root.addWidget(self.task_prompt_label)
@@ -471,6 +524,19 @@ class SoftwareAdministrationWorkspace(QWidget):
         self.editor_stack.setMinimumSize(0, 0)
         self.editor_stack.setAccessibleName("Software configuration editor surface")
         self.editor_stack.addWidget(self.editor_placeholder)
+        self.radio_overview_scroll = QScrollArea()
+        self.radio_overview_scroll.setObjectName("softwareAdministrationRadioOverview")
+        self.radio_overview_scroll.setAccessibleName("Software for selected radio")
+        self.radio_overview_scroll.setWidgetResizable(True)
+        self.radio_overview_scroll.setFrameShape(QFrame.NoFrame)
+        self.radio_overview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.radio_overview_content = QWidget()
+        self.radio_overview_content.setMinimumWidth(0)
+        self.radio_overview_content.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.radio_overview_layout = QVBoxLayout(self.radio_overview_content)
+        self.radio_overview_layout.setContentsMargins(0, 0, 0, 0)
+        self.radio_overview_scroll.setWidget(self.radio_overview_content)
+        self.editor_stack.addWidget(self.radio_overview_scroll)
         self.editor_host_layout.addWidget(self.editor_stack)
         self.editor_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.editor_host.setMinimumWidth(0)
@@ -478,7 +544,7 @@ class SoftwareAdministrationWorkspace(QWidget):
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(8)
-        task_panel = QWidget()
+        task_panel = self.task_panel = QWidget()
         task_panel.setObjectName("softwareAdministrationTaskPanel")
         task_panel.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         task_panel_layout = QVBoxLayout(task_panel)
@@ -506,7 +572,7 @@ class SoftwareAdministrationWorkspace(QWidget):
         ):
             legacy.setVisible(False)
 
-        QWidget.setTabOrder(self.radio_combo, self.software_combo)
+        QWidget.setTabOrder(self.radio_list, self.software_combo)
         QWidget.setTabOrder(self.software_combo, self.manage_instances_button)
         QWidget.setTabOrder(self.manage_instances_button, self.status_check_button)
         QWidget.setTabOrder(self.status_check_button, self.task_navigation)
@@ -583,6 +649,7 @@ class SoftwareAdministrationWorkspace(QWidget):
         }
         self._varac_clusters = tuple(dict(row) for row in varac_clusters if isinstance(row, Mapping))
         self._managed_root = str(managed_root or "").strip()
+        self._rebuild_radio_list(self._snapshot.family(self._family_key))
 
     def show_family_summary(self, family: Optional[SoftwareFamilySummary]) -> None:
         """Render the non-editing ``All`` context from the cached snapshot."""
@@ -636,11 +703,10 @@ class SoftwareAdministrationWorkspace(QWidget):
         natural = sum(
             widget.sizeHint().width()
             for widget in self._context_widgets
-            if widget is not None
+            if widget is not None and widget not in (self._context_widgets[2], self.radio_combo)
         )
-        # Include spacing and a small expansion allowance for the two closed
-        # selectors.  Font scaling therefore drives reflow before clipping.
-        return width < natural + self.fontMetrics().horizontalAdvance("  ") * 4 + 16
+        available = width - self.radio_panel.width() - 24
+        return available < natural + self.fontMetrics().horizontalAdvance("  ") * 4 + 16
 
     def _apply_context_row_layout(self, compact: bool) -> None:
         layout = self._context_row_layout
@@ -655,22 +721,17 @@ class SoftwareAdministrationWorkspace(QWidget):
         software_combo.setMinimumWidth(0)
         radio_combo.setMinimumWidth(0)
         if compact:
-            layout.addWidget(radio_label, 0, 0)
-            layout.addWidget(radio_combo, 0, 1)
-            layout.addWidget(manage, 0, 2, 2, 1)
-            layout.addWidget(check, 0, 3, 2, 1)
-            layout.addWidget(software_label, 1, 0)
-            layout.addWidget(software_combo, 1, 1)
+            layout.addWidget(software_label, 0, 0)
+            layout.addWidget(software_combo, 0, 1, 1, 2)
+            layout.addWidget(manage, 1, 1)
+            layout.addWidget(check, 1, 2)
             layout.setColumnStretch(1, 1)
         else:
-            layout.addWidget(radio_label, 0, 0)
-            layout.addWidget(radio_combo, 0, 1)
-            layout.addWidget(software_label, 0, 2)
-            layout.addWidget(software_combo, 0, 3)
-            layout.addWidget(manage, 0, 4)
-            layout.addWidget(check, 0, 5)
+            layout.addWidget(software_label, 0, 0)
+            layout.addWidget(software_combo, 0, 1)
+            layout.addWidget(manage, 0, 2)
+            layout.addWidget(check, 0, 3)
             layout.setColumnStretch(1, 1)
-            layout.setColumnStretch(3, 1)
         layout.invalidate()
 
     def _apply_compact_height(self, compact: bool) -> None:
@@ -778,7 +839,11 @@ class SoftwareAdministrationWorkspace(QWidget):
             "",
         )
         self._rebuild_family_buttons()
-        self.select_context(family_key, self._radio_id, self._task_key)
+        self._updating_snapshot = True
+        try:
+            self.select_context(family_key, self._radio_id, self._task_key)
+        finally:
+            self._updating_snapshot = False
 
     def update_runtime_status_labels(self, snapshot: SoftwareAdministrationSnapshot) -> None:
         """Update registered software editor status text without rebuilding them.
@@ -815,6 +880,8 @@ class SoftwareAdministrationWorkspace(QWidget):
             if (requested_family, radio_id, requested_task) != (self._family_key, self._radio_id, self._task_key):
                 if self._keep_open_instance_assistant_visible():
                     return
+        if task_key is not None and not self._updating_snapshot:
+            self._radio_overview_visible = False
         self._family_key = family.key if family is not None else ""
         valid_radio_ids = {ident for ident, _name, _assignment in self._radio_choices(family)}
         if radio_id is not None and radio_id not in valid_radio_ids:
@@ -921,6 +988,46 @@ class SoftwareAdministrationWorkspace(QWidget):
         self._update_context(family)
         self._sync_checked_buttons()
         self._update_save_all_button()
+        if self._radio_overview_visible:
+            self._show_registered_editor_for_context()
+
+    def set_retained_drafts(self, summaries: Iterable[Mapping[str, Any]], *, notice: str = '') -> None:
+        """Publish host-loaded application draft summaries without loading drafts."""
+        drafts: dict[tuple[int, str], tuple[int, str, str]] = {}
+        ambiguous: set[tuple[int, str]] = set()
+        for row in summaries or ():
+            if not isinstance(row, Mapping):
+                continue
+            scope, revision = row.get('scope'), row.get('revision')
+            if not isinstance(scope, str) or not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+                continue
+            parts = scope.split(':')
+            if len(parts) != 3 or parts[0] != 'application' or parts[2] not in {'js8call', 'fast_light', 'varac'}:
+                continue
+            try:
+                owner = int(parts[1])
+            except ValueError:
+                continue
+            if owner <= 0 or str(owner) != parts[1]:
+                continue
+            key = (owner, parts[2])
+            if key in drafts or key in ambiguous:
+                drafts.pop(key, None)
+                ambiguous.add(key)
+                continue
+            drafts[key] = (revision, str(row.get('label') or ''), str(row.get('error') or ''))
+        self._retained_drafts = drafts
+        self._retained_draft_notice = str(notice or '')[:2000]
+        if self._radio_overview_visible:
+            self._show_registered_editor_for_context()
+
+    def _request_draft_action(self, owner: int, family: str, revision: int, action: str) -> None:
+        current = self._retained_drafts.get((owner, family))
+        if (self._radio_id != owner or current is None or current[0] != revision
+                or current[2] or action not in {'resume', 'delete'}):
+            return
+        self.draft_action_requested.emit({'radio_id': owner, 'family_key': family,
+                                          'draft_revision': revision, 'action': action})
 
     def set_task_configuration_states(
         self,
@@ -1115,6 +1222,9 @@ class SoftwareAdministrationWorkspace(QWidget):
             self._apply_editor_theme(widget)
         if self.keep_instance_assistant_visible():
             return
+        if self._radio_overview_visible:
+            self._show_registered_editor_for_context()
+            return
         if widget is None:
             self.editor_stack.setCurrentWidget(self.editor_placeholder)
             return
@@ -1185,10 +1295,164 @@ class SoftwareAdministrationWorkspace(QWidget):
         fallback = (self._family_key, None, self._task_key)
         return self._registered_editors.get(exact) or self._registered_editors.get(fallback)
 
+    def _show_radio_overview(self) -> None:
+        if self._radio_id is None or self._keep_open_instance_assistant_visible():
+            return
+        self._radio_overview_visible = True
+        self._show_registered_editor_for_context()
+
+    def _open_overview_family(self, key: str, owner: Optional[int] = None) -> None:
+        if owner is not None and owner != self._radio_id:
+            return
+        if self._keep_open_instance_assistant_visible():
+            return
+        self._radio_overview_visible = False
+        self.select_context(key, self._radio_id, "overview")
+        self.family_selected.emit(self._family_key)
+
+    def _request_receiver_overview_setup(self, owner: int) -> None:
+        if owner == self._radio_id:
+            self.receiver_setup_requested.emit(owner)
+
+    def _rebuild_radio_overview(self) -> None:
+        layout = self.radio_overview_layout
+        signature = (self._radio_id, self._snapshot, self._dirty_contexts,
+                     tuple(sorted(self._retained_drafts.items())), self._retained_draft_notice,
+                     tuple((row.get("id"), row.get("name"), row.get("device_class"), row.get("radio_role"))
+                           for row in self._available_radios))
+        if signature == self._radio_overview_signature:
+            return
+        self._radio_overview_signature = signature
+        self._radio_overview_generation += 1
+        generation = self._radio_overview_generation
+        scrollbar = self.radio_overview_scroll.verticalScrollBar()
+        position = scrollbar.value() if self._radio_overview_owner == self._radio_id else 0
+        self._radio_overview_owner = self._radio_id
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().hide()
+                item.widget().deleteLater()
+        owner = self._radio_id
+        profile = next((row for row in self._available_radios if row.get("id") == owner), {})
+        role = str(profile.get("device_class") or profile.get("radio_role") or "").lower()
+        observer = role in {"observer", "receiver", "receive_only", "receive-only", "sdr"}
+        heading = QLabel("Software for " + str(profile.get("name") or "selected radio"))
+        heading.setTextFormat(Qt.PlainText)
+        heading.setWordWrap(True)
+        layout.addWidget(heading)
+        if self._retained_draft_notice:
+            notice_label = QLabel(self._retained_draft_notice)
+            notice_label.setObjectName('softwareAdministrationDraftNotice')
+            notice_label.setTextFormat(Qt.PlainText)
+            notice_label.setWordWrap(True)
+            notice_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            layout.addWidget(notice_label)
+        for family in self._snapshot.families:
+            assignment = next((a for a in family.assignments if a.radio_id == owner), None)
+            draft = self._retained_drafts.get((owner, family.key))
+            if observer and not assignment and not draft and family.key not in {"receiver", "commstat", "fio_spotter"}:
+                continue
+            if not observer and family.key == "receiver" and not assignment:
+                continue
+            if family.key not in _TASKS and family.key != "receiver":
+                continue
+            card = QFrame()
+            card.setFrameShape(QFrame.StyledPanel)
+            card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            row = QHBoxLayout(card)
+            text = QVBoxLayout()
+            title = QLabel(family.title)
+            title.setTextFormat(Qt.PlainText)
+            title.setWordWrap(True)
+            title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            text.addWidget(title)
+            details = []
+            if assignment:
+                if assignment.instance_name:
+                    details.append(("Station-shared service · JS8 connection: " if family.key == 'commstat'
+                                    else "JS8 connection: " if family.key == 'fio_spotter' else "")
+                                   + assignment.instance_name)
+                details.append(assignment.status_text or "Status unknown")
+                if assignment.is_shared:
+                    details.append("Used by: " + ", ".join(assignment.shared_radio_names))
+            else:
+                details.append("Not configured for this radio")
+            if (owner, family.key) in self._dirty_contexts:
+                details.append("Unsaved changes")
+            if draft:
+                details.append("Saved draft" + (": " + draft[1] if draft[1] else ""))
+                if draft[2]:
+                    details.append(draft[2])
+            detail = QLabel(" · ".join(details))
+            detail.setTextFormat(Qt.PlainText)
+            detail.setWordWrap(True)
+            detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            text.addWidget(detail)
+            identity = (assignment.manifest_instance_key or assignment.canonical_identity_key) if assignment else ""
+            if identity:
+                key_label = QLabel(("JS8 binding key: " if family.key in {'commstat', 'fio_spotter'}
+                                    else "Profile key: ") + identity)
+                key_label.setTextFormat(Qt.PlainText)
+                key_label.setWordWrap(True)
+                key_label.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+                key_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                text.addWidget(key_label)
+            row.addLayout(text, 1)
+            button = QPushButton("Configure")
+            button.setObjectName("softwareAdministrationSecondaryAction")
+            button.setAccessibleName("Configure " + family.title)
+            if family.key == "receiver":
+                button.clicked.connect(lambda _checked=False, ident=owner: self._request_receiver_overview_setup(ident))
+            else:
+                button.clicked.connect(lambda _checked=False, key=family.key, ident=owner: self._open_overview_family(key, ident))
+            actions = QVBoxLayout()
+            actions.addWidget(button)
+            if draft:
+                for action, label in (("resume", "Resume draft"), ("delete", "Delete draft…")):
+                    draft_button = QPushButton(label)
+                    draft_button.setObjectName("softwareAdministrationSecondaryAction")
+                    draft_button.setAccessibleName(label + " for " + family.title)
+                    draft_button.setEnabled(not bool(draft[2]))
+                    draft_button.clicked.connect(
+                        lambda _checked=False, ident=owner, key=family.key, rev=draft[0], intent=action:
+                            self._request_draft_action(ident, key, rev, intent))
+                    actions.addWidget(draft_button)
+            row.addLayout(actions)
+            layout.addWidget(card)
+        layout.addStretch(1)
+        weak_self = ref(self)
+        def restore_scroll() -> None:
+            workspace = weak_self()
+            if (workspace is None or not isValid(workspace)
+                    or workspace._radio_overview_generation != generation
+                    or workspace._radio_id != owner
+                    or not workspace._radio_overview_visible
+                    or not workspace.radio_overview_scroll.isVisible()
+                    or workspace.editor_stack.currentWidget() is not workspace.radio_overview_scroll):
+                return
+            workspace.radio_overview_scroll.verticalScrollBar().setValue(position)
+        QTimer.singleShot(0, restore_scroll)
+
     def _show_registered_editor_for_context(self) -> None:
+        overview = self._instance_assistant is None and self._radio_overview_visible and self._radio_id is not None
+        if not overview and self.editor_stack.currentWidget() is self.radio_overview_scroll:
+            self._radio_overview_generation += 1
+        for widget in (self._context_widgets[0], self.software_combo,
+                       self.manage_instances_button, self.status_check_button, self.context_banner):
+            widget.setVisible(not overview)
         if self._instance_assistant is not None:
+            self.task_panel.show()
             self.editor_stack.setCurrentWidget(self._instance_assistant)
             return
+        if overview:
+            self.task_panel.hide()
+            self.back_to_software_button.hide()
+            self._rebuild_radio_overview()
+            self.editor_stack.setCurrentWidget(self.radio_overview_scroll)
+            return
+        self.task_panel.show()
+        self.back_to_software_button.setVisible(self._radio_id is not None)
         editor = self._registered_editor_for_context()
         if editor is not None:
             self.editor_stack.setCurrentWidget(editor)
@@ -1220,6 +1484,9 @@ class SoftwareAdministrationWorkspace(QWidget):
         self.task_navigation.setProperty("fioTaskSelectedText", accent_text)
         self.task_navigation.setProperty("fioTaskText", theme["text"])
         self.task_navigation.setProperty("fioTaskMuted", theme["text_muted"])
+        for name in ("fioTaskSurface", "fioTaskBorder", "fioTaskHoverBorder", "fioTaskSelectedSurface",
+                     "fioTaskSelectedBorder", "fioTaskSelectedText", "fioTaskText", "fioTaskMuted"):
+            self.radio_list.setProperty(name, self.task_navigation.property(name))
         self.setStyleSheet(
             "QWidget { background: %(bg)s; color: %(text)s; }"
             "QLabel { color: %(text)s; }"
@@ -1268,6 +1535,9 @@ class SoftwareAdministrationWorkspace(QWidget):
 
     def _apply_minimum_hit_heights(self) -> None:
         height = button_height_for_font(self.assign_button, vertical_padding=12, floor=30)
+        self.radio_panel.setMinimumWidth(self.fontMetrics().horizontalAdvance("Radios and receivers") + 20)
+        self.radio_panel.setMaximumWidth(self.fontMetrics().horizontalAdvance("Radios and receivers") + 40)
+        self._rebuild_radio_list(self._snapshot.family(self._family_key))
         for button in (*self._family_buttons.values(), *self._radio_buttons.values(), *self._task_buttons.values()):
             button.setMinimumHeight(height)
         self.assign_button.setMinimumHeight(height)
@@ -1370,6 +1640,63 @@ class SoftwareAdministrationWorkspace(QWidget):
                 combo.setMaximumWidth(16777215)
         finally:
             self._context_controls_loading = False
+        self._rebuild_radio_list(family)
+
+    def _rebuild_radio_list(self, family: Optional[SoftwareFamilySummary]) -> None:
+        """Publish the cached radio inventory without changing its selection."""
+        if not hasattr(self, "radio_list"):
+            return
+        profiles = {int(row.get("id") or 0): row for row in self._available_radios}
+        choices = self._radio_choices(family)
+        signature = (self._dirty_contexts, family, choices,
+                     tuple((row.get("id"), row.get("device_class"), row.get("radio_role"))
+                           for row in self._available_radios))
+        if signature == self._radio_list_signature:
+            current = self.radio_list.currentItem()
+            if current is None or current.data(Qt.UserRole) != self._radio_id:
+                with QSignalBlocker(self.radio_list):
+                    for index in range(self.radio_list.count()):
+                        item = self.radio_list.item(index)
+                        if item.data(Qt.UserRole) == self._radio_id:
+                            self.radio_list.setCurrentItem(item)
+                            break
+            return
+        self._radio_list_signature = signature
+        scroll_position = self.radio_list.verticalScrollBar().value()
+        with QSignalBlocker(self.radio_list):
+            self.radio_list.clear()
+            all_item = QListWidgetItem("All radios")
+            all_item.setData(Qt.UserRole, None)
+            self.radio_list.addItem(all_item)
+            selected = all_item if self._radio_id is None else None
+            for ident, name, assignment in choices:
+                profile = profiles.get(ident, {})
+                role = str(profile.get("device_class") or profile.get("radio_role") or "").strip().lower()
+                receiver = role in {"observer", "receive_only", "receive-only", "sdr"}
+                state = "Receive only" if receiver else "Radio"
+                if any(radio_id == ident for radio_id, _family in self._dirty_contexts):
+                    state += " · Unsaved changes"
+                item = QListWidgetItem(f"{name}\n{state}")
+                item.setData(Qt.UserRole, ident)
+                item.setToolTip(self._radio_context_details(ident, name, assignment, family))
+                self.radio_list.addItem(item)
+                if ident == self._radio_id:
+                    selected = item
+            if selected is not None:
+                self.radio_list.setCurrentItem(selected)
+            self.radio_list.verticalScrollBar().setValue(scroll_position)
+
+    def _on_radio_list_changed(self, current: Optional[QListWidgetItem], _previous: Optional[QListWidgetItem]) -> None:
+        if current is None:
+            return
+        requested = current.data(Qt.UserRole)
+        before = self._radio_id
+        self._choose_radio(int(requested) if requested is not None else None)
+        if self._radio_id != before and self._radio_id == requested and requested is not None:
+            self._show_radio_overview()
+        # A dirty/busy assistant may reject the change; restore the accepted
+        # radio instead of displaying a selection that did not take effect.
+        self._sync_visible_context_controls()
 
     def _rebuild_task_navigation(self, tasks: tuple[tuple[str, str], ...]) -> None:
         self._context_controls_loading = True
@@ -1557,10 +1884,14 @@ class SoftwareAdministrationWorkspace(QWidget):
 
     def _choose_family(self, key: str) -> None:
         if key == self._family_key:
+            if self._radio_overview_visible:
+                self._open_overview_family(key)
+                return
             self._sync_checked_buttons()
             return
         if self._keep_open_instance_assistant_visible():
             return
+        self._radio_overview_visible = False
         self.select_context(key, self._radio_id)
         self.family_selected.emit(self._family_key)
 
@@ -1590,10 +1921,27 @@ class SoftwareAdministrationWorkspace(QWidget):
         if self._radio_id is None and key != "overview":
             return
         if key == self._task_key:
+            if self._radio_overview_visible:
+                self._radio_overview_visible = False
+                self._show_registered_editor_for_context()
+                self.task_selected.emit(key)
             self._sync_checked_buttons()
+            return
+        assistant = self._instance_assistant
+        if (assistant is not None and not assistant._busy
+                and assistant.family_key == self._family_key
+                and assistant.selected_radio_id == self._radio_id
+                and key in _APPLICATION_EDITOR_TASKS.get(self._family_key, ())):
+            self._radio_overview_visible = False
+            self._task_key = key
+            self._scope_instance_editor(assistant, key)
+            self._sync_checked_buttons()
+            self._sync_visible_context_controls()
+            self.editor_stack.setCurrentWidget(assistant)
             return
         if self._keep_open_instance_assistant_visible():
             return
+        self._radio_overview_visible = False
         self._task_key = key
         self._sync_checked_buttons()
         self._sync_visible_context_controls()
@@ -1714,6 +2062,7 @@ class SoftwareAdministrationWorkspace(QWidget):
             managed_root=self._managed_root,
             parent=self.editor_host,
         )
+        self._apply_editor_theme(assistant)
         assistant.completed.connect(self._on_instance_assistant_completed)
         assistant.review_subspace_files_requested.connect(self.review_subspace_files_requested.emit)
         assistant.cancelled.connect(self._close_instance_assistant)
@@ -1730,9 +2079,13 @@ class SoftwareAdministrationWorkspace(QWidget):
             lambda _family: self._on_instance_discovery_requested(assistant)
         )
         self._instance_assistant = assistant
+        owner_radio_id = self._radio_id
+        assistant.draft_save_requested.connect(
+            lambda value, owner=owner_radio_id, family_key=family.key: self.operator_draft_save_requested.emit({
+                **dict(value), 'family_key': family_key, 'radio_id': owner}))
         assistant.discard_unfinished_requested.connect(
-            lambda value: self.operator_unfinished_discard_requested.emit({
-                **dict(value), 'family_key':family.key,'radio_id':self._radio_id}))
+            lambda value, owner=owner_radio_id, family_key=family.key: self.operator_unfinished_discard_requested.emit({
+                **dict(value), 'family_key': family_key, 'radio_id': owner}))
         self.operator_edit_opened.emit({'family_key':family.key,'radio_id':self._radio_id})
         self._ensure_editor_in_stack(assistant)
         self.editor_stack.setCurrentWidget(assistant)
@@ -1782,32 +2135,13 @@ class SoftwareAdministrationWorkspace(QWidget):
     def _scope_instance_editor(self, assistant, task_key: str) -> None:
         """Filter the saved editor's view; its atomic payload retains all fields."""
         family = self._family_key
-        fields = None
-        components = None
+        assistant.set_task_scope(task_key)
         if family == 'js8call':
-            fields = {
-                'application_profile': ('application_path', 'settings_identity_mode', 'rig_name', 'launch_control', 'configuration_path', 'instance_name', 'custom_argv', 'launch_command'),
-                'api_radio': ('host', 'port', 'offset_hz'),
-                'message_storage': ('storage_path', 'configuration_path', 'directed_path', 'all_path', 'inbox_path'),
-                'ingest_forms': ('storage_path', 'directed_path', 'all_path', 'inbox_path'),
-                'launch': ('application_path', 'settings_identity_mode', 'rig_name', 'launch_control', 'launch_at_startup', 'launch_command', 'custom_argv', 'working_directory'),
-            }.get(task_key)
-        elif family == 'fast_light':
-            # The application editor owns the canonical task-to-component
-            # scope map.  Reuse it here so Radio Configure and Software
-            # Administration present the same component surface and retain
-            # every other component in the atomic draft.
-            if task_key in {'flrig_control', 'fldigi_modem_logs', 'flmsg', 'flamp_signing'}:
-                assistant.set_task_scope(task_key)
-            elif task_key == 'message_folders':
-                components = ()
-                fields = ('flmsg_message_path', 'flamp_receive_path', 'storage_path', 'secondary_storage_path')
-        if not (family == 'fast_light' and task_key in {'flrig_control', 'fldigi_modem_logs', 'flmsg', 'flamp_signing'}):
-            assistant.set_view_scope(visible_components=components, visible_fields=fields)
-        if fields:
-            assistant.editor.more_button.setChecked(True)
-        if family == 'js8call' and task_key not in {'application_profile', 'launch', 'overview', 'advanced'}:
-            assistant.editor.launch_preview_label.hide()
+            assistant.received_files_group.setVisible(task_key == 'message_storage')
+            assistant.editor.set_compact_js8_launch_preview(task_key == 'launch')
+        if family == 'js8call':
+            assistant.editor.launch_preview_label.setVisible(task_key in {
+                'application_profile', 'launch', 'overview', 'advanced'})
         assistant.set_configuration_attention(getattr(self, '_task_configuration_states', {}).get(task_key))
         heading = assistant.findChild(QLabel, 'operatorInstanceAssistantHeading')
         if heading is not None:
@@ -1827,7 +2161,8 @@ class SoftwareAdministrationWorkspace(QWidget):
         self.editor_stack.setCurrentWidget(assistant)
         if announce:
             assistant.set_operation_status(
-                "Finish this setup or choose Cancel before changing software, radio, or task."
+                "Wait for the current operation to finish." if assistant._busy else
+                "Save draft or cancel before changing software or radio. You can continue through this setup's sections."
             )
         return True
 
@@ -1845,7 +2180,8 @@ class SoftwareAdministrationWorkspace(QWidget):
             self._sync_checked_buttons()
             self.context_banner.setText(
                 f"Editing {self._snapshot.family(self._family_key).title if self._snapshot.family(self._family_key) else self._family_key}. "
-                "Save or cancel the open editor before changing software, radio, or task."
+                + ("Wait for the current operation to finish." if assistant._busy else
+                   "Keep these entries before changing software or radio; setup sections remain available.")
             )
         return held
 
@@ -2059,11 +2395,22 @@ class SoftwareAdministrationWorkspace(QWidget):
                 )
             detail = ("\nInstance details: " + " · ".join(detail_parts)) if detail_parts else ""
             observation = f" {self._observation_summary}" if self._observation_summary else ""
+            enable_hint = (
+                " In Settings → Radios, open Software → Change software used… for this radio."
+                if family.key == "js8call" and not assignment.software_enabled and assignment.instance_id is not None
+                else ""
+            )
             self.context_banner.setText(
                 f"Instance: {instance}. "
                 f"Status: {assignment.status_text}."
-                f"{' ' + ownership_label + '.' if ownership_label else ''}{shared}{dirty_suffix}{observation}"
+                f"{' ' + ownership_label + '.' if ownership_label else ''}{shared}{dirty_suffix}{observation}{enable_hint}"
             )
+            parity_detail = assignment.canonical_parity_detail
+            if enable_hint:
+                parity_detail = "; ".join(
+                    issue for issue in parity_detail.split("; ")
+                    if issue != "radio selection no longer includes this identity"
+                )
             self.context_banner.setToolTip(
                 "\n".join(
                     part
@@ -2075,10 +2422,11 @@ class SoftwareAdministrationWorkspace(QWidget):
                         (
                             "Canonical parity requires review: "
                             + (
-                                assignment.canonical_parity_detail
+                                parity_detail
                                 or "the saved identity and its application/launch projection differ"
                             )
                             if assignment.canonical_parity_state in {"missing", "needs_attention"}
+                            and (parity_detail or not assignment.canonical_parity_detail)
                             else ""
                         ),
                     )
@@ -2180,6 +2528,12 @@ class SoftwareAdministrationWorkspace(QWidget):
                 index = self.radio_combo.findData(self._radio_id)
                 if index >= 0:
                     self.radio_combo.setCurrentIndex(index)
+            with QSignalBlocker(self.radio_list):
+                for index in range(self.radio_list.count()):
+                    item = self.radio_list.item(index)
+                    if item.data(Qt.UserRole) == self._radio_id:
+                        self.radio_list.setCurrentItem(item)
+                        break
             with QSignalBlocker(self.task_navigation):
                 item = self._task_list_items.get(self._task_key)
                 if item is not None:
@@ -2262,7 +2616,7 @@ class SoftwareAdministrationWorkspace(QWidget):
         if self._save_all_action is not None:
             self._save_all_action.setEnabled(dirty > 0)
             self._save_all_action.setText(
-                f"Save all drafts ({dirty})" if dirty else "Save all drafts"
+                f"Save all software configuration ({dirty})" if dirty else "Save all software configuration"
             )
 
 

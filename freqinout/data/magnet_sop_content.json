@@ -1,0 +1,667 @@
+{
+  "format": "commsplan.sop.content-catalog",
+  "schema_version": 1,
+  "catalog_id": "magnet-information-cycle",
+  "catalog_version": "2026-11-20.1",
+  "language": "en",
+  "authority": {
+    "adoption": "Final requirements baseline by maintainer instruction, 2026-11-20",
+    "printed_draft_labels_retained": true,
+    "source_documents": [
+      {
+        "filename": "MAGNET_SOI_DRAFT_20261031.pdf",
+        "sha256": "05ab299cda087f02c99ee5433bfc048a3043c123fcb303746cd17445490ffeba"
+      },
+      {
+        "filename": "MAGNET-SOP-MAGCON-Ops-Card_2026-10-07.pdf",
+        "sha256": "7c53339410b0e54358eff3a23ec9d2f29bf84cbac26d0ce6958eae24873730dc"
+      },
+      {
+        "filename": "MAGNET_SOI_Quick_Reference_Card_DRAFT_20261007.pdf",
+        "sha256": "427aa4cd0c202eabb9d9e50c769f11944e08f199151020701ca77b119ee37cf1"
+      },
+      {
+        "filename": "MAGNET_Mission_Statement.pdf",
+        "sha256": "c54c2906b1d01201751f71e03126749bf990346bc9c0561141e6722d2e42fbeb"
+      }
+    ]
+  },
+  "compatibility": {
+    "purpose": "Authoring content for the planned SOP implementation; not a current SOP profile export.",
+    "requires_bundle_schema": 3,
+    "legacy_import_supported": false,
+    "top_level_profile_intentionally_absent": true
+  },
+  "common_instructions": "Listen first and follow NCS direction. Respect active nets and QSOs. Do not run automated queries, heartbeats or VarAC beacons during active nets. Restrictions accumulate as MAGCON becomes more serious. Prepare and review content before any deliberate transport action. A prepared file is not proof of transmission or delivery.",
+  "templates": [
+    {
+      "key": "magnet_hf_information_cycle",
+      "name": "MAGNET — Regional Information Cycle",
+      "category": "HF",
+      "summary": "Collect, assess and share useful information through the regional network, then return the regional picture to local operators.",
+      "responsibilities": [
+        "member",
+        "alternate",
+        "hub",
+        "s2"
+      ],
+      "actions": [
+        {
+          "key": "readiness",
+          "title": "Check station readiness",
+          "purpose": "Confirm the station is prepared to receive and handle traffic.",
+          "condition_levels": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "responsibilities": [
+            "member",
+            "alternate",
+            "hub",
+            "s2"
+          ],
+          "cadence": {
+            "kind": "on_entry",
+            "applicable_set": [
+              1,
+              2,
+              3,
+              4
+            ]
+          },
+          "instructions": "Review radio, computer and required software. Confirm backup power and inspect antenna/feedline. Record faults and work within available capabilities. This checklist does not verify radio or application health automatically.",
+          "completion_text": "Record the checks performed and unresolved faults."
+        },
+        {
+          "key": "collect",
+          "title": "Review received and local reports",
+          "purpose": "Build an accurate, sourced picture before drafting a report.",
+          "condition_levels": "ALL",
+          "responsibilities": [
+            "member",
+            "alternate",
+            "hub",
+            "s2"
+          ],
+          "cadence": {
+            "kind": "manual"
+          },
+          "instructions": "Review relevant local observations and received reports. Retain who, what, when, where, impacts and source. Combine repeated coverage of the same event; preserve conflicting details and uncertainty. Missing reports are not evidence that conditions are normal.",
+          "completion_text": "Record the collection scope, as-of time, gaps and reports used."
+        },
+        {
+          "key": "statrep_weekly",
+          "title": "Prepare the weekly STATREP",
+          "purpose": "Maintain routine regional awareness.",
+          "condition_levels": [
+            5
+          ],
+          "responsibilities": [
+            "member",
+            "alternate",
+            "hub",
+            "s2"
+          ],
+          "cadence": {
+            "kind": "weekly",
+            "weekdays_binding": "weekly_report_day",
+            "local_time_binding": "weekly_report_time",
+            "timezone_binding": "procedure_timezone"
+          },
+          "instructions": "Prepare a brief STATREP with current conditions and relevant changes. Use JS8Call with CommStat or Spotter when appropriate; use a detailed form/file when needed. Review the recipient and listen before any transmission.",
+          "completion_text": "Record preparation separately from transmission or receipt.",
+          "route_policy": "upstream"
+        },
+        {
+          "key": "statrep_twice_weekly",
+          "title": "Prepare the heightened-posture STATREP",
+          "purpose": "Provide two status updates each week at MAGCON 4.",
+          "condition_levels": [
+            4
+          ],
+          "responsibilities": [
+            "member",
+            "alternate",
+            "hub",
+            "s2"
+          ],
+          "cadence": {
+            "kind": "weekly",
+            "weekdays_binding": "heightened_report_days",
+            "weekday_count": 2,
+            "local_time_binding": "heightened_report_time",
+            "timezone_binding": "procedure_timezone"
+          },
+          "instructions": "Prepare a concise STATREP at each of the two locally agreed reporting times. Include changes, impacts and needs. The chosen weekdays are a local setting, not a network-wide requirement.",
+          "completion_text": "Record preparation separately from transmission or receipt.",
+          "route_policy": "upstream"
+        },
+        {
+          "key": "statrep_daily",
+          "title": "Prepare the daily STATREP",
+          "purpose": "Provide a current status picture during elevated posture.",
+          "condition_levels": [
+            3
+          ],
+          "responsibilities": [
+            "member",
+            "alternate",
+            "hub",
+            "s2"
+          ],
+          "cadence": {
+            "kind": "daily",
+            "local_time_binding": "daily_report_time",
+            "timezone_binding": "procedure_timezone"
+          },
+          "instructions": "Review new observations and prepare the daily STATREP. State location, as-of time, material impacts, changes and unmet needs. Keep routine detail brief and retain supporting sources for review.",
+          "completion_text": "Record preparation separately from transmission or receipt.",
+          "route_policy": "upstream"
+        },
+        {
+          "key": "mission_report",
+          "title": "Prepare an as-needed mission report",
+          "purpose": "Pass relevant changes without adding unnecessary traffic.",
+          "condition_levels": [
+            1,
+            2
+          ],
+          "responsibilities": [
+            "member",
+            "alternate",
+            "hub",
+            "s2"
+          ],
+          "cadence": {
+            "kind": "manual"
+          },
+          "instructions": "At MAGCON 2, prepare a SITREP or STATREP when relevant information or a material change warrants it. At MAGCON 1, prepare a SITREP with mission-relevant information and keep traffic essential. Follow NCS direction and do not create traffic merely because a timer elapsed.",
+          "completion_text": "Record why the report was needed, its scope and the outcome.",
+          "route_policy": "upstream"
+        },
+        {
+          "key": "relay",
+          "title": "Review a relay request",
+          "purpose": "Help information reach the intended recipient without duplicate or unauthorized traffic.",
+          "condition_levels": "ALL",
+          "responsibilities": [
+            "member",
+            "alternate",
+            "hub",
+            "s2"
+          ],
+          "cadence": {
+            "kind": "manual"
+          },
+          "instructions": "Review the requested relay, destination, original source, precedence and any handling limits. Preserve the original meaning and attribution. Coordinate with NCS during a directed net.",
+          "completion_text": "Record the request, intended recipient and observed or operator-reported outcome.",
+          "route_policy": "directed_recipient"
+        },
+        {
+          "key": "initial_event_summary",
+          "title": "Prepare the Initial Event Summary",
+          "purpose": "Give the region a common starting picture during incident activation.",
+          "condition_levels": "ALL",
+          "responsibilities": [
+            "hub"
+          ],
+          "cadence": {
+            "kind": "manual"
+          },
+          "instructions": "Summarize the known event, affected area, material impacts, uncertainty and immediate reporting needs. Include the next operational net time when established. Review alert and net-announcement distribution separately. Do not change MAGCON or announce an unconfirmed net automatically.",
+          "completion_text": "Record the reviewed IES and each intended distribution obligation.",
+          "route_policy": "regional_distribution"
+        },
+        {
+          "key": "regional_summary",
+          "title": "Prepare the regional update",
+          "purpose": "Combine area reports into one informative regional picture.",
+          "condition_levels": "ALL",
+          "responsibilities": [
+            "alternate",
+            "hub"
+          ],
+          "cadence": {
+            "kind": "manual"
+          },
+          "instructions": "Combine member or alternate reports with attributed outside and adjacent-region information as appropriate to your role. Remove repeated coverage while retaining locations, impacts, timing and uncertainty. Prepare separate short reports if complete coverage exceeds the airtime target.",
+          "completion_text": "Record the summary scope, sources and unresolved questions.",
+          "route_policy": "upstream_or_distribution"
+        },
+        {
+          "key": "national_assessment",
+          "title": "Prepare the national assessment",
+          "purpose": "Share a sourced picture across regions.",
+          "condition_levels": "ALL",
+          "responsibilities": [
+            "s2"
+          ],
+          "cadence": {
+            "kind": "manual"
+          },
+          "instructions": "Review regional inputs and distinguish reported facts, corroboration and analyst judgment. State material national implications and gaps. Treat any national MAGCON change as a separately authorized decision.",
+          "completion_text": "Record assessment provenance and separate distribution outcomes.",
+          "route_policy": "hub_distribution"
+        },
+        {
+          "key": "return_information",
+          "title": "Return the regional picture to local operators",
+          "purpose": "Close the information loop so local groups benefit from their reports.",
+          "condition_levels": "ALL",
+          "responsibilities": [
+            "member",
+            "alternate",
+            "hub"
+          ],
+          "cadence": {
+            "kind": "manual"
+          },
+          "instructions": "Review the regional summary and extract information relevant to your downstream audience. Preserve attribution and uncertainty. Prepare a distinct local or member update; sending upstream does not complete this step.",
+          "completion_text": "Record the audience, content prepared and dissemination outcome.",
+          "route_policy": "downstream"
+        },
+        {
+          "condition_levels": "ALL",
+          "cadence": {
+            "kind": "manual"
+          },
+          "key": "incident_alert",
+          "title": "Prepare the authorized posture alert",
+          "purpose": "Distribute an accepted posture change without creating condition authority from text.",
+          "responsibilities": [
+            "hub",
+            "s2"
+          ],
+          "instructions": "Use the accepted MAGCON level, affected scope and source authority. Prepare the regional alert for the appropriate JS8Call/VarAC path as directed. Review any repeated announcements individually; this action does not set a condition or create an automatic transmission loop.",
+          "completion_text": "Record the accepted condition reference and each reviewed announcement outcome.",
+          "route_policy": "regional_distribution"
+        },
+        {
+          "condition_levels": "ALL",
+          "cadence": {
+            "kind": "manual"
+          },
+          "key": "net_announcement",
+          "title": "Prepare the next operational net announcement",
+          "purpose": "Tell affected operators when and where to participate.",
+          "responsibilities": [
+            "hub"
+          ],
+          "instructions": "Use the confirmed operational net occurrence. State its local/UTC time basis, regional frequency and participation instructions as appropriate. Do not invent a start time or modify the schedule. Preparing this announcement is separate from conducting the net.",
+          "completion_text": "Record the source occurrence and each reviewed announcement outcome.",
+          "route_policy": "regional_distribution"
+        }
+      ],
+      "binding_keys": [
+        "responsibility",
+        "procedure_timezone",
+        "operating_group",
+        "region",
+        "weekly_report_day",
+        "weekly_report_time",
+        "heightened_report_days",
+        "heightened_report_time",
+        "daily_report_time",
+        "alternate_contact",
+        "hub_contact",
+        "regional_tag",
+        "regional_audience",
+        "other_hubs",
+        "directed_recipient",
+        "downstream_audience",
+        "radio_and_tools"
+      ],
+      "responsibility_guidance": {
+        "member": "Collect information from local groups, compile a useful report, route to the alternate first when reachable, and return regional information to local groups.",
+        "alternate": "Collect member inputs, consolidate the state/area picture, support relay and send the reviewed summary to the hub. Return regional information to members.",
+        "hub": "Collate regional inputs and attributed outside/adjacent-region information. Coordinate regional information distribution and other hubs, and prepare incident/net summaries as appropriate.",
+        "s2": "Develop sourced national assessment from regional inputs and distinguish evidence from analysis. Exercise national MAGCON authority only through the authorized condition workflow."
+      }
+    },
+    {
+      "key": "local_information_cycle",
+      "name": "Local — Collect and Return Information",
+      "category": "LOCAL",
+      "summary": "Collect local observations for the designated Tier 2 liaison and return useful regional information to the local group.",
+      "responsibilities": [
+        "local_liaison"
+      ],
+      "actions": [
+        {
+          "key": "local_collect",
+          "title": "Collect local observations",
+          "purpose": "Represent local conditions accurately in the regional network.",
+          "condition_levels": "ALL",
+          "responsibilities": [
+            "local_liaison"
+          ],
+          "cadence": {
+            "kind": "manual"
+          },
+          "instructions": "Review reports from the local group and record observation time, place, source, impacts and needs. Keep local contact details private. Local community members are not automatically MAGNET net participants.",
+          "completion_text": "Record observations, coverage gaps and follow-up questions."
+        },
+        {
+          "key": "local_net",
+          "title": "Review the local net commitment",
+          "purpose": "Prepare for an existing local check-in or net without creating radio authority.",
+          "condition_levels": "ALL",
+          "responsibilities": [
+            "local_liaison"
+          ],
+          "cadence": {
+            "kind": "linked_occurrence",
+            "binding": "local_net"
+          },
+          "instructions": "Review the configured local net time, channel and your participation role. Follow the local NCS. This reminder does not tune a radio, start a net or authorize transmission.",
+          "completion_text": "Record participation or a deferred/omitted occurrence with a reason."
+        },
+        {
+          "key": "local_upstream",
+          "title": "Prepare the local contribution",
+          "purpose": "Provide the Tier 2 operator with a useful local picture.",
+          "condition_levels": "ALL",
+          "responsibilities": [
+            "local_liaison"
+          ],
+          "cadence": {
+            "kind": "manual"
+          },
+          "instructions": "Combine local observations into a concise contribution. Preserve affected locations, changes and needs. Coordinate with the designated Tier 2 operator rather than assuming the local roster is the HF hub contact list.",
+          "completion_text": "Record the contribution and reviewed handoff.",
+          "route_policy": "local_liaison"
+        },
+        {
+          "key": "local_return",
+          "title": "Share the regional update locally",
+          "purpose": "Give local groups the information needed to act wisely.",
+          "condition_levels": "ALL",
+          "responsibilities": [
+            "local_liaison"
+          ],
+          "cadence": {
+            "kind": "manual"
+          },
+          "instructions": "Use the received regional update to prepare information relevant to the local group. Distinguish confirmed observations, reported claims and analyst commentary. Identify any specific request for local follow-up.",
+          "completion_text": "Record the audience and dissemination outcome.",
+          "route_policy": "downstream"
+        }
+      ],
+      "binding_keys": [
+        "responsibility",
+        "procedure_timezone",
+        "local_group",
+        "local_liaison",
+        "local_contacts",
+        "local_net",
+        "downstream_audience"
+      ]
+    }
+  ],
+  "route_policies": {
+    "upstream": {
+      "kind": "responsibility_routes",
+      "steps_by_responsibility": {
+        "member": [
+          {
+            "target_binding": "alternate_contact",
+            "when": "review_selected"
+          },
+          {
+            "target_binding": "hub_contact",
+            "when": "primary_declared_unreachable"
+          },
+          {
+            "target_binding": "regional_tag",
+            "when": "both_declared_unreachable"
+          }
+        ],
+        "alternate": [
+          {
+            "target_binding": "hub_contact",
+            "when": "review_selected"
+          },
+          {
+            "kind": "manual_review",
+            "instruction": "Coordinate adjacent-region collection case-by-case if the hub is unreachable."
+          }
+        ],
+        "hub": [
+          {
+            "target_binding": "other_hubs",
+            "when": "review_selected"
+          }
+        ],
+        "s2": [
+          {
+            "target_binding": "other_hubs",
+            "when": "review_selected"
+          }
+        ]
+      }
+    },
+    "directed_recipient": {
+      "kind": "reviewed_distribution",
+      "steps": [
+        {
+          "target_binding": "directed_recipient",
+          "when": "review_selected"
+        }
+      ]
+    },
+    "regional_distribution": {
+      "kind": "reviewed_distribution",
+      "steps": [
+        {
+          "target_binding": "regional_audience",
+          "when": "review_selected"
+        },
+        {
+          "target_binding": "other_hubs",
+          "when": "review_selected"
+        }
+      ]
+    },
+    "upstream_or_distribution": {
+      "kind": "responsibility_routes",
+      "steps_by_responsibility": {
+        "alternate": [
+          {
+            "target_binding": "hub_contact",
+            "when": "review_selected"
+          }
+        ],
+        "hub": [
+          {
+            "target_binding": "regional_audience",
+            "when": "review_selected"
+          },
+          {
+            "target_binding": "other_hubs",
+            "when": "review_selected"
+          }
+        ]
+      }
+    },
+    "hub_distribution": {
+      "kind": "reviewed_distribution",
+      "steps": [
+        {
+          "target_binding": "other_hubs",
+          "when": "review_selected"
+        }
+      ]
+    },
+    "downstream": {
+      "kind": "reviewed_distribution",
+      "steps": [
+        {
+          "target_binding": "downstream_audience",
+          "when": "review_selected"
+        }
+      ]
+    },
+    "local_liaison": {
+      "kind": "reviewed_distribution",
+      "steps": [
+        {
+          "target_binding": "local_liaison",
+          "when": "review_selected"
+        }
+      ]
+    }
+  },
+  "binding_notes": [
+    "Resolve targets from the appropriate local or HF roster; no callsigns or local IDs are embedded.",
+    "Choose reporting weekdays and times explicitly. The SOI does not prescribe universal weekdays.",
+    "Select tools from actual capabilities. Guidance labels do not imply automatic sending.",
+    "Use explicit TEST/EXERCISE labels in copied exercise content; exercise status does not replace the final operational instructions.",
+    "Weekly/twice-weekly/daily own-station reporting duties apply to all HF responsibilities. Assessment/distribution duties are additional, not substitutes.",
+    "Unresolved required bindings leave the affected step non-executable; never default a weekday, time, authority, recipient or radio.",
+    "Action wording starts a draft/preparation obligation. Route steps are reviewed instructions and never dispatch messages automatically."
+  ],
+  "binding_definitions": {
+    "responsibility": {
+      "type": "enum",
+      "values": [
+        "member",
+        "alternate",
+        "hub",
+        "s2",
+        "local_liaison"
+      ],
+      "required": "before adoption; must match template"
+    },
+    "procedure_timezone": {
+      "type": "iana_timezone",
+      "required": "for calendar and linked-time display"
+    },
+    "operating_group": {
+      "type": "local_reference",
+      "scope": "HF operating groups",
+      "required": "HF adoption"
+    },
+    "region": {
+      "type": "local_reference",
+      "scope": "configured regional context",
+      "required": "only for regional context/fallback"
+    },
+    "weekly_report_day": {
+      "type": "iso_weekday_list",
+      "min_items": 1,
+      "max_items": 1,
+      "unique": true,
+      "required": "when weekly-report action enabled"
+    },
+    "weekly_report_time": {
+      "type": "local_hhmm",
+      "required": "when weekly-report action enabled"
+    },
+    "heightened_report_days": {
+      "type": "iso_weekday_list",
+      "min_items": 2,
+      "max_items": 2,
+      "unique": true,
+      "required": "when twice-weekly action enabled"
+    },
+    "heightened_report_time": {
+      "type": "local_hhmm",
+      "required": "when twice-weekly action enabled"
+    },
+    "daily_report_time": {
+      "type": "local_hhmm",
+      "required": "when daily-report action enabled"
+    },
+    "alternate_contact": {
+      "type": "local_contact_reference",
+      "scope": "HF roster; explicit alternate selection",
+      "required": "member upstream route"
+    },
+    "hub_contact": {
+      "type": "local_contact_reference",
+      "scope": "HF roster; explicit hub selection",
+      "required": "alternate upstream route or member fallback"
+    },
+    "regional_tag": {
+      "type": "configured_group_reference",
+      "scope": "affected region",
+      "required": "regional broadcast contingency only"
+    },
+    "regional_audience": {
+      "type": "reviewed_recipient_set",
+      "scope": "regional members",
+      "required": "regional distribution"
+    },
+    "other_hubs": {
+      "type": "reviewed_recipient_set",
+      "scope": "HF hub roster",
+      "required": "hub/national distribution"
+    },
+    "directed_recipient": {
+      "type": "reviewed_recipient_reference",
+      "scope": "relay request",
+      "required": "relay occurrence"
+    },
+    "downstream_audience": {
+      "type": "reviewed_recipient_set",
+      "scope": "local or HF according to responsibility",
+      "required": "downstream occurrence"
+    },
+    "radio_and_tools": {
+      "type": "local_capability_reference",
+      "required": "only when preparing an actual transport action"
+    },
+    "local_group": {
+      "type": "local_group_reference",
+      "required": "Local adoption"
+    },
+    "local_liaison": {
+      "type": "local_contact_reference",
+      "scope": "explicit designated Tier2 liaison",
+      "required": "local upstream contribution"
+    },
+    "local_contacts": {
+      "type": "reviewed_recipient_set",
+      "scope": "local roster",
+      "required": "only for local collection/distribution"
+    },
+    "local_net": {
+      "type": "local_net_occurrence_reference",
+      "required": "only when local-net action enabled"
+    }
+  },
+  "posture_guidance": {
+    "5": {
+      "label": "Routine",
+      "instructions": "Monitor routinely, train, participate in nets/exercises and keep the station configured and updated. Prepare a weekly STATREP.",
+      "reporting": "weekly STATREP",
+      "additional_restrictions": "Do not transmit during scheduled nets unless participating. Do not run automated heartbeats, SNR/HEARING/QUERY requests or VarAC beacons during active nets."
+    },
+    "4": {
+      "label": "Heightened",
+      "instructions": "Increase monitoring. Verify radio, computer and software, confirm backup power and inspect antenna/feedline. Prepare two STATREPs each week.",
+      "reporting": "STATREP twice weekly",
+      "additional_restrictions": "Retain all Routine restrictions."
+    },
+    "3": {
+      "label": "Elevated",
+      "instructions": "Monitor primary frequencies more regularly. Keep JS8Call available for messaging, watch for directed nets and coordination, and be ready to relay. Prepare a daily STATREP.",
+      "reporting": "daily STATREP",
+      "additional_restrictions": "Do not send non-essential transmissions on MAGNET frequencies. Retain restrictions at levels 4 and 5."
+    },
+    "2": {
+      "label": "High",
+      "instructions": "Maintain active presence and station availability on regional frequencies. Join directed nets if announced and assist relay on request. Prepare STATREPs/SITREPs as needed.",
+      "reporting": "STATREP/SITREP as needed",
+      "additional_restrictions": "Avoid unnecessary transmissions and automated queries during active nets or QSOs. Do not transmit over directed nets. Retain restrictions at levels 3 through 5."
+    },
+    "1": {
+      "label": "Critical",
+      "instructions": "Monitor continuously as circumstances permit, follow directed nets and NCS, relay as requested, and prepare SITREPs with relevant information.",
+      "reporting": "SITREP as needed",
+      "additional_restrictions": "Do not send routine/non-essential traffic, transmit before monitoring, or interrupt directed nets. Retain restrictions at levels 2 through 5."
+    }
+  }
+}

@@ -18,7 +18,7 @@ class MissingScheduleSourceError(ScheduleSourceError):
     """Successful inspection proved a selected source no longer exists."""
 
 
-def read_plan_schedule_table(path: Path, tables: tuple[str, ...]) -> tuple[str, list[dict]] | None:
+def read_plan_schedule_table(path: Path, tables: tuple[str, ...], *, max_rows: int | None = None) -> tuple[str, list[dict]] | None:
     """Read the first existing legacy input table; absence is not a read error.
 
     Names come from application constants, never user input. A successful empty
@@ -39,7 +39,11 @@ def read_plan_schedule_table(path: Path, tables: tuple[str, ...]) -> tuple[str, 
             return None
         if not table.replace("_", "").isalnum():
             raise ValueError("Invalid internal schedule table")
-        return table, [dict(row) for row in conn.execute(f'SELECT * FROM "{table}"')]
+        cursor = conn.execute(f'SELECT * FROM "{table}" LIMIT ?', (max_rows + 1,)) if max_rows is not None else conn.execute(f'SELECT * FROM "{table}"')
+        rows = [dict(row) for row in cursor]
+        if max_rows is not None and len(rows) > max_rows:
+            raise ScheduleSourceError('Schedule source exceeds supported row capacity')
+        return table, rows
     except Exception as exc:
         raise ScheduleSourceError(f"Cannot read Plan Builder input {path.name}: {exc}") from exc
     finally:

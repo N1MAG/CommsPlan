@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import replace
 import sqlite3
 import datetime as dt
 from pathlib import Path
@@ -111,8 +113,10 @@ def _backfill_local_reports(conn: sqlite3.Connection, *, batch_limit: int) -> in
     if not table_exists(conn, "local_operator_reports"):
         return 0
     last_id = _checkpoint_id(conn, LOCAL_REPORT_SOURCE_KEY)
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(local_operator_reports)")}
+    extras = ",".join(c if c in columns else "NULL AS " + c for c in ("reported_condition", "affected_state", "affected_area"))
     rows = conn.execute(
-        """
+        f"""
         SELECT
             id,
             created_utc,
@@ -143,9 +147,9 @@ def _backfill_local_reports(conn: sqlite3.Connection, *, batch_limit: int) -> in
             source_app,
             raw_reference,
             created_by,
-            updated_by
+            updated_by, {extras}
         FROM local_operator_reports
-        WHERE id > ?
+        WHERE id > ? AND LOWER(TRIM(COALESCE(source_kind, ''))) != 'intelligence_entry'
         ORDER BY id ASC
         LIMIT ?
         """,
@@ -167,7 +171,7 @@ def _file_record_projection(record: FileRecord) -> tuple[MessageIntelligence, An
     origin = str(record.origin or "").strip().lower()
     if origin not in FORM_FILE_ORIGINS:
         return None
-    text = _read_text_head(record.path, limit=131072)
+    text, body_complete = _read_text_head(record.path, limit=131072, recorded_size=record.size)
     if not text:
         return None
     info = analyze_spotter_text(text) if text.strip().upper().startswith("F!") else None
@@ -177,6 +181,7 @@ def _file_record_projection(record: FileRecord) -> tuple[MessageIntelligence, An
             source_type=origin,
             path=record.path,
         )
+    info = replace(info, metadata={**info.metadata, "body_complete": body_complete, 'intelligence_source_text':text})
     mtime_utc = _mtime_utc(record.mtime)
     return (
         info,
@@ -416,7 +421,8 @@ def _upsert_condition_alert_observations(
         source_radio_id=source_radio_id,
         source_app=source_app,
         received_utc=received_utc,
-    ):
+                conn=conn,
+            ):
         upsert_observation_conn(conn, observation)
         count += 1
     return count
@@ -455,12 +461,27 @@ def _has_content_topic_evidence(info) -> bool:
     return False
 
 
-def _read_text_head(path: Path, *, limit: int) -> str:
+def _read_text_head(path: Path, *, limit: int, recorded_size: int = 0) -> tuple[str, bool]:
+    """Read a bounded preview and certify completeness only at a stable EOF."""
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            return fh.read(max(1, int(limit or 131072)))
-    except Exception:
-        return ""
+        bound = max(1, int(limit or 131072))
+        with path.open("rb") as fh:
+            before = os.fstat(fh.fileno())
+            data = fh.read(bound + 1)
+            after = os.fstat(fh.fileno())
+        complete = (len(data) <= bound and len(data) == after.st_size
+                    and before.st_size == after.st_size
+                    and before.st_mtime_ns == after.st_mtime_ns
+                    and (not recorded_size or int(recorded_size) == after.st_size))
+        data = data[:bound]
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = data.decode("utf-8", errors="replace")
+            complete = False
+        return text, complete
+    except (OSError, ValueError, TypeError):
+        return "", False
 
 
 def _mtime_utc(value: object) -> str:
@@ -544,6 +565,9 @@ def _local_report_row_to_dict(row: Sequence[Any]) -> Mapping[str, Any]:
         "raw_reference": row[27] or "",
         "created_by": row[28] or "",
         "updated_by": row[29] or "",
+        "reported_condition": (row[30] or "") if len(row)>30 else "",
+        "affected_state": (row[31] or "") if len(row)>31 else "",
+        "affected_area": (row[32] or "") if len(row)>32 else "",
     }
 
 

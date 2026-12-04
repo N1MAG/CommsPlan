@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from freqinout.core.message_status import message_status_label
+
 import datetime
 import re
 from dataclasses import dataclass
@@ -7,7 +9,8 @@ from typing import Mapping, Protocol, Sequence
 
 from freqinout.core.group_utils import normalize_group_name
 from freqinout.core.message_search_values import searchable_text_values
-from freqinout.core.sitrep_metadata import parse_filter_subtype_label
+from freqinout.core.message_summary import is_local_ncs_report, local_ncs_report_group
+from freqinout.core.sitrep_metadata import parse_filter_subtype_label, subtype_filter_label
 
 
 MESSAGE_SOURCE_LABELS = {
@@ -21,6 +24,7 @@ MESSAGE_SOURCE_LABELS = {
     "mesh": "Mesh",
     "meshcore": "MeshCore",
     "meshtastic": "Meshtastic",
+    "local_ncs": "Local NCS",
 }
 
 class MessageRowLike(Protocol):
@@ -68,19 +72,48 @@ def row_matches_type_filter(row: MessageRowLike, type_sel: str) -> bool:
         # exclusion, so legacy Spotter rows cannot leak into CommStat or vice
         # versa.
         return "spotter" in message_source_aliases(row)
+    if _normalize_source_alias(type_sel) == "local_ncs":
+        return _is_local_ncs_row(row)
     if type_sel == "JS8Call":
         return origin == "js8"
     if type_sel == "FLMSG/FLAMP":
         return _is_fast_light_row(row)
-    if type_sel == "SitRep":
-        return msg_type == "SitRep"
-    if type_sel.startswith("SitRep/"):
-        subtype = parse_filter_subtype_label(type_sel)
-        if msg_type != "SitRep":
-            return False
-        row_subtype = str(getattr(getattr(row, "payload", None), "subtype", "") or "").strip().upper()
-        return row_subtype == subtype
+    if type_sel == "SitRep" or type_sel.startswith("SitRep/"):
+        row_subtype = row_sitrep_subtype(row)
+        if type_sel == "SitRep":
+            return row_subtype is not None
+        return bool(row_subtype) and (
+            row_subtype == parse_filter_subtype_label(type_sel)
+            or subtype_filter_label(row_subtype).casefold() == type_sel.casefold()
+        )
     return msg_type == type_sel
+
+
+def row_sitrep_subtype(row: MessageRowLike) -> str | None:
+    """Return the subtype, an empty string for a generic SitRep, or None."""
+
+    payload = getattr(row, "payload", None)
+    msg_type = str(getattr(row, "msg_type", "") or "").strip().upper()
+    display_types = (
+        getattr(row, "display_type", ""),
+        getattr(payload, "display_type", ""),
+    )
+    if msg_type != "SITREP" and not any(
+        str(value or "").strip().upper() == "SITREP" for value in display_types
+    ):
+        return None
+    entities = getattr(payload, "entities", None)
+    candidates = (
+        getattr(payload, "subtype", ""),
+        entities.get("subtype", "") if isinstance(entities, Mapping) else "",
+        getattr(payload, "message_type", ""),
+        msg_type,
+    )
+    for value in candidates:
+        subtype = str(value or "").strip().upper()
+        if subtype and subtype != "SITREP":
+            return subtype
+    return ""
 
 
 def _fast_light_source_family(row: MessageRowLike) -> str:
@@ -123,7 +156,14 @@ def message_source_value(row: MessageRowLike) -> str:
     source.  Non-CommStat rows from that legacy store belong to Spotter.
     """
 
+    if _is_local_ncs_row(row):
+        return "local_ncs"
     return _normalize_source_alias(getattr(row, "origin", ""))
+
+
+def _is_local_ncs_row(row: MessageRowLike) -> bool:
+    return is_local_ncs_report(getattr(row, "payload", None), source_family=getattr(row, "origin", ""),
+                               message_type=getattr(row, "msg_type", ""))
 
 
 def _normalize_source_alias(value: object) -> str:
@@ -148,6 +188,10 @@ def _normalize_source_alias(value: object) -> str:
         "commstat_rf": "commstat",
         "commstat rf": "commstat",
         "local_report": "local_report",
+        "local report": "local_report",
+        "local ncs": "local_ncs",
+        "local ncs report": "local_ncs",
+        "local_ncs_report": "local_ncs",
     }
     if "commstat" in text:
         return "commstat"
@@ -156,6 +200,8 @@ def _normalize_source_alias(value: object) -> str:
 
 def message_source_aliases(row: MessageRowLike) -> set[str]:
     origin = message_source_value(row)
+    if origin == "local_ncs":
+        return {"local_ncs", "local_report"}
     aliases = {_normalize_source_alias(origin)} if origin else set()
     payload = getattr(row, "payload", None)
     for attr in (
@@ -182,6 +228,7 @@ def message_source_aliases(row: MessageRowLike) -> set[str]:
     # filter the same row as Spotter merely because of its storage family.
     if "commstat" in aliases:
         aliases.discard("spotter")
+    aliases.discard("local_ncs")
     return {alias for alias in aliases if alias}
 
 
@@ -198,7 +245,9 @@ def row_matches_source_filter(
 
 
 def message_source_label(source: object) -> str:
-    value = str(source or "").strip().lower()
+    value = _normalize_source_alias(source)
+    if value == "local_report":
+        return "Local Report"
     return MESSAGE_SOURCE_LABELS.get(value, value.upper())
 
 
@@ -309,6 +358,8 @@ def is_message_group_candidate(value: object, *, configured_groups: set[str] | f
 
 def message_group_value(row: MessageRowLike, *, configured_groups: set[str] | frozenset[str] | None = None) -> str:
     payload = getattr(row, "payload", None)
+    if _is_local_ncs_row(row):
+        return normalize_message_group_filter_value(local_ncs_report_group(payload)) or "unassigned"
     configured = set(configured_groups or set())
     for attr in ("report_group", "group", "operating_group"):
         value = normalize_message_group_filter_value(getattr(payload, attr, "") if payload is not None else "")
@@ -370,6 +421,8 @@ def message_group_values(
         if normalize_message_group_filter_value(value)
     }
     primary = message_group_value(row, configured_groups=configured)
+    if _is_local_ncs_row(row):
+        return {primary}
     values = {primary} if primary and primary != "unassigned" else set()
     payload = getattr(row, "payload", None)
     texts = [str(getattr(row, "search_text", "") or "")]
@@ -607,12 +660,22 @@ def message_group_option_sections(
     return sections or [("Groups", options(["unassigned"] if "unassigned" in sources else []))]
 
 
+def row_is_unread_for_focus_count(row: MessageRowLike) -> bool:
+    status = str(getattr(row, "status", "") or "").strip().upper()
+    if status == "READ":
+        return False
+    if status in {"NEW", "UNREAD", "ALERT", "YELLOW", "RED"}:
+        return True
+    payload = getattr(row, "payload", None)
+    return str(getattr(payload, "read_state", "") or "").strip().lower() in {"new", "unread", "alert"}
+
+
 def row_matches_inbox_focus(row: MessageRowLike, focus: str) -> bool:
     focus = str(focus or "all").strip().lower()
     if focus == "all":
         return True
     if focus == "new":
-        return str(getattr(row, "status", "") or "").strip().upper() not in {"", "READ", "INFO"}
+        return row_is_unread_for_focus_count(row)
     if focus == "forms":
         return row_matches_type_filter(row, "FLMSG/FLAMP")
     if focus == "spotter":
@@ -632,6 +695,8 @@ def row_matches_inbox_focus(row: MessageRowLike, focus: str) -> bool:
         )
     if focus == "bbs":
         return str(getattr(row, "origin", "") or "").strip().lower() in {"bbs", "bbs_archive"}
+    if _normalize_source_alias(focus) == "local_ncs":
+        return _is_local_ncs_row(row)
     return True
 
 
@@ -669,14 +734,12 @@ def mesh_row_is_inbox_message(row: MessageRowLike) -> bool:
 
 
 def age_filter_bounds(age_filter: object) -> tuple[int, int]:
-    """Return inclusive ``(minimum_age, maximum_age)`` bounds in seconds.
+    """Return ``(minimum_age, maximum_age)`` bounds in seconds.
 
-    ``0`` keeps the historic unbounded behavior, a positive integer means
-    "newer than this many seconds", and a negative integer means "this old or
-    older".  A two-item sequence expresses a non-overlapping review band.  A
-    zero endpoint is unbounded.  This compatibility contract lets existing
-    Map/Ops callers keep passing integers while Inbox can offer precise age
-    ranges without loading a larger, overlapping history into the UI.
+    Zero means unbounded. A positive integer is an inclusive maximum age
+    and a negative integer is an inclusive minimum age. Two-item review
+    bands exclude the minimum age and include the maximum age so adjacent
+    bands do not overlap. A zero endpoint leaves that end unbounded.
     """
 
     if isinstance(age_filter, (tuple, list)) and len(age_filter) == 2:
@@ -717,7 +780,8 @@ def row_matches_age_filter(
     if now_ts is None:
         now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
     age = max(0.0, float(now_ts) - ts)
-    if minimum_age and age < minimum_age:
+    review_band = isinstance(age_filter_seconds, (tuple, list))
+    if minimum_age and (age < minimum_age or (review_band and age == minimum_age)):
         return False
     if maximum_age and age > maximum_age:
         return False
@@ -730,7 +794,7 @@ def row_matches_status_filter(row: MessageRowLike, status_sel: str) -> bool:
         return True
     if status_sel == "Action Needed":
         return bool(getattr(getattr(row, "payload", None), "flag_state", 0) == 1 or getattr(row, "actionable", False))
-    return str(getattr(row, "status", "") or "") == status_sel
+    return message_status_label(getattr(row, "status", "")) == message_status_label(status_sel)
 
 
 def row_search_text(row: MessageRowLike) -> str:

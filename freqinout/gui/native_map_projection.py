@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 
 _ASSET_DIR = Path(__file__).resolve().parents[2] / "config" / "leaflet"
@@ -128,7 +128,8 @@ def _outer_rings(geometry: object) -> Iterable[Sequence[Sequence[object]]]:
 def _simplify_ring(ring: Sequence[Sequence[object]]) -> list[dict[str, float]]:
     points: list[dict[str, float]] = []
     for raw in ring:
-        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)) or len(raw) < 2:
+        if not (isinstance(raw, (list, tuple)) or
+                (isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)))) or len(raw) < 2:
             continue
         lon = _number(raw[0], 999.0)
         lat = _number(raw[1], 999.0)
@@ -147,7 +148,8 @@ def _ring_area(ring: Sequence[Sequence[object]]) -> float:
     """Rank bundled exterior pieces by area, independent of vertex density."""
     points: list[tuple[float, float]] = []
     for raw in ring:
-        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)) or len(raw) < 2:
+        if not (isinstance(raw, (list, tuple)) or
+                (isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)))) or len(raw) < 2:
             continue
         lon, lat = _number(raw[0], 999.0), _number(raw[1], 999.0)
         if -180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0:
@@ -155,9 +157,8 @@ def _ring_area(ring: Sequence[Sequence[object]]) -> float:
     if len(points) < 3:
         return 0.0
     return abs(sum(
-        point[0] * points[(index + 1) % len(points)][1]
-        - points[(index + 1) % len(points)][0] * point[1]
-        for index, point in enumerate(points)
+        point[0] * following[1] - following[0] * point[1]
+        for point, following in zip(points, points[1:] + points[:1])
     )) / 2.0
 
 

@@ -9,14 +9,18 @@ from freqinout.core.config_autodiscovery import APP_DISPLAY_NAMES, RadioInstance
 from freqinout.core.config_backup import (
     ConfigBackupResult,
     ConfigRestoreResult,
-    create_config_backup,
+    ConfigRestoreItem,
+    create_snapshot_config_backup,
     restore_config_backup,
 )
 from freqinout.core.config_js8_managed import (
     JS8CallManagedProfilePlan,
-    apply_js8call_multisettings_plan,
+    apply_js8call_reviewed_plan,
     build_js8call_managed_profile_plans,
     verify_js8call_multisettings_plan,
+)
+from freqinout.core.js8_ini_writer import (
+    JS8IniSnapshot, JS8IniEdit, JS8IniApplyFailure, snapshot_js8_ini, restore_js8_edit,
 )
 from freqinout.core.config_managed_profiles import build_flrig_fldigi_managed_profile_plans
 from freqinout.core.managed_directory_contract import (
@@ -62,6 +66,10 @@ GUIDED_NATIVE_WRITER_REGISTRY = NativeWriterRegistry(
         for operation in (NativeWriterOperation.CREATE, NativeWriterOperation.UPDATE)
     )
 )
+
+VERIFIED_NATIVE_CONFIGURATION_STATUSES = frozenset({
+    "native_applied_readback_verified", "native_unchanged_readback_verified",
+})
 
 
 @dataclass(frozen=True)
@@ -113,10 +121,12 @@ class GuidedAppConfigApplyResult:
     items: Tuple[GuidedAppConfigApplyItem, ...]
     backup: ConfigBackupResult | None = None
     restore: ConfigRestoreResult | None = None
+    native_edits: Tuple[JS8IniEdit, ...] | None = None
 
     @property
     def ok(self) -> bool:
-        return not any(item.status in {"failed", "rolled_back"} for item in self.items)
+        return ((self.restore is None or self.restore.ok)
+                and not any(item.status in {"failed", "rolled_back"} for item in self.items))
 
     @property
     def external_writes_applied(self) -> bool:
@@ -221,24 +231,53 @@ def rollback_guided_external_app_config_apply(
 
     if result.backup is None:
         return result
-    restore_result = restore_config_backup(result.backup)
-    restored = bool(restore_result.ok)
+    if result.native_edits is None:
+        restore_result = restore_config_backup(result.backup)
+    else:
+        backups = {item.original_path: item for item in result.backup.items}
+        restored_items = []
+        for edit in reversed(result.native_edits):
+            if not edit.changed:
+                continue
+            backup = backups.get(str(edit.path))
+            try:
+                if backup is None:
+                    raise OSError("Exact native recovery snapshot is unavailable.")
+                restore_js8_edit(edit, Path(backup.backup_path) if backup.backup_path else None)
+                restored_items.append(ConfigRestoreItem(str(edit.path), backup.backup_path, "restored"))
+            except OSError as exc:
+                restored_items.append(ConfigRestoreItem(str(edit.path), backup.backup_path if backup else "", "failed", str(exc)))
+        restore_result = ConfigRestoreResult(result.backup.backup_dir, tuple(restored_items))
+    restored_paths = {
+        str(Path(item.original_path).expanduser())
+        for item in restore_result.items if item.status == "restored"
+    }
+    restore_errors = {
+        str(Path(item.original_path).expanduser()): item.error
+        for item in restore_result.items if item.status == "failed"
+    }
+    def was_restored(item: GuidedAppConfigApplyItem) -> bool:
+        return str(Path(item.target).expanduser()) in restored_paths
+
     items = tuple(
         GuidedAppConfigApplyItem(
             action_id=item.action_id,
             app_id=item.app_id,
             action_type=item.action_type,
             target=item.target,
-            status=("rolled_back" if item.status in {"applied", "failed"} and restored else item.status),
+            status=("failed" if str(Path(item.target).expanduser()) in restore_errors
+                    else "rolled_back" if item.status in {"applied", "failed"} and was_restored(item) else item.status),
             detail=(
+                f"{item.detail} Automatic restore was refused: {restore_errors[str(Path(item.target).expanduser())]}"
+                if str(Path(item.target).expanduser()) in restore_errors else
                 f"{item.detail} Native configuration backup was restored."
-                if restored and item.status in {"applied", "failed"}
+                if was_restored(item) and item.status in {"applied", "failed"}
                 else item.detail
             ),
         )
         for item in result.items
     )
-    return GuidedAppConfigApplyResult(items=items, backup=result.backup, restore=restore_result)
+    return GuidedAppConfigApplyResult(items=items, backup=result.backup, restore=restore_result, native_edits=result.native_edits)
 
 
 def qualified_native_writer_for_action(
@@ -429,16 +468,28 @@ def apply_guided_external_app_config_plan(
         if allow_external_writes
         else ()
     )
-    backup_result = (
-        create_config_backup(write_targets, reason=backup_reason, backup_root=backup_root)
-        if write_targets
-        else None
-    )
+    snapshots: dict[str, JS8IniSnapshot] = {}
+    snapshot_errors: dict[str, str] = {}
+    retained_bytes = 0
+    for path in write_targets:
+        try:
+            snapshot = snapshot_js8_ini(path)
+            if retained_bytes + len(snapshot.data) > 64 * 1024 * 1024:
+                raise OSError("Native configuration batch exceeds its recovery snapshot budget.")
+            retained_bytes += len(snapshot.data)
+            snapshots[str(path)] = snapshot
+        except (OSError, ValueError) as exc:
+            snapshot_errors[str(path)] = str(exc)
+    backup_result = create_snapshot_config_backup(
+        ((Path(path), snapshot.data if snapshot.identity is not None else None, snapshot.mode)
+         for path, snapshot in snapshots.items()),
+        reason=backup_reason, backup_root=backup_root,
+    ) if snapshots else None
     backup_failed = bool(
         backup_result is not None and any(item.status == "failed" for item in backup_result.items)
     )
     js8_plans_by_action = _js8_multisettings_plans_by_action(plan)
-    external_write_attempted = False
+    native_edits: list[JS8IniEdit] = []
     for action in plan.actions:
         action_type = str(action.action_type or "").strip()
         target = str(action.target or "").strip()
@@ -525,8 +576,14 @@ def apply_guided_external_app_config_plan(
             js8_plan = js8_plans_by_action.get(action.action_id)
             if ini_path and js8_plan is not None:
                 try:
-                    external_write_attempted = True
-                    applied_path = apply_js8call_multisettings_plan(js8_plan, ini_path=Path(ini_path))
+                    key = str(Path(ini_path).expanduser())
+                    if key in snapshot_errors:
+                        raise OSError(snapshot_errors[key])
+                    if key not in snapshots:
+                        raise OSError("The reviewed native snapshot is unavailable.")
+                    edit = apply_js8call_reviewed_plan(js8_plan, ini_path=Path(ini_path), expected=snapshots[key])
+                    native_edits.append(edit)
+                    applied_path = edit.path
                     if not verify_js8call_multisettings_plan(js8_plan, ini_path=Path(applied_path)):
                         raise OSError("JS8Call MultiSettings readback did not match the reviewed write plan.")
                     items.append(
@@ -535,11 +592,13 @@ def apply_guided_external_app_config_plan(
                             app_id=action.app_id,
                             action_type=action_type,
                             target=str(applied_path),
-                            status="applied",
-                            detail="JS8Call MultiSettings profile updated.",
+                            status="applied" if edit.changed else "unchanged",
+                            detail="JS8Call MultiSettings profile updated." if edit.changed else "JS8Call settings already match the reviewed values.",
                         )
                     )
                 except OSError as exc:
+                    if isinstance(exc, JS8IniApplyFailure):
+                        native_edits.append(exc.edit)
                     items.append(
                         GuidedAppConfigApplyItem(
                             action_id=action.action_id,
@@ -563,16 +622,16 @@ def apply_guided_external_app_config_plan(
         )
     restore_result: ConfigRestoreResult | None = None
     if (
-        external_write_attempted
+        any(edit.changed for edit in native_edits)
         and backup_result is not None
         and any(item.status == "failed" for item in items)
     ):
         rolled_back = rollback_guided_external_app_config_apply(
-            GuidedAppConfigApplyResult(items=tuple(items), backup=backup_result)
+            GuidedAppConfigApplyResult(items=tuple(items), backup=backup_result, native_edits=tuple(native_edits))
         )
         items = list(rolled_back.items)
         restore_result = rolled_back.restore
-    return GuidedAppConfigApplyResult(items=tuple(items), backup=backup_result, restore=restore_result)
+    return GuidedAppConfigApplyResult(items=tuple(items), backup=backup_result, restore=restore_result, native_edits=tuple(native_edits))
 
 
 def _guided_plan_external_write_targets(

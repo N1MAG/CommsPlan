@@ -11,6 +11,25 @@ from freqinout.core.mode_utils import normalize_operating_group_mode, normalize_
 
 _NAMESPACE = uuid.UUID("30e3d6ef-e849-4e18-9dc1-78760a34fd0b")
 
+# U.S. 60 m frequency entries under 47 CFR 97.301 and 97.303(h).
+# Effective 13 February 2026: include both channel centers and listed carriers.
+# Numeric membership is not an occupied-spectrum or power authorization.
+_US_60M_CHANNEL_FREQUENCIES_HZ = frozenset({
+    5_330_500, 5_332_000,
+    5_346_500, 5_348_000,
+    5_371_500, 5_373_000,
+    5_403_500, 5_405_000,
+})
+US_60M_FREQUENCY_GUIDANCE = (
+    "For U.S. 60 m, enter a frequency in 5.3515–5.3665 MHz or one of the four "
+    "channels (carrier / center in MHz) 5.3305 / 5.332, 5.3465 / 5.348, "
+    "5.3715 / 5.373, or 5.4035 / 5.405. "
+    "Effective February 13, 2026: the continuous segment has a 9.15 W ERP (15 W EIRP) limit; "
+    "the four discrete channels retain 100 W ERP. Maximum emission bandwidth is 2.8 kHz. "
+    "For discrete-channel USB voice/data, use the carrier (dial) value; CW uses the center. "
+    "Keep the entire emitted signal within the allocation. Frequency selection does not verify power or bandwidth."
+)
+
 
 def normalize_frequency_hz(value: object) -> int | None:
     """Convert decimal MHz to exact positive integer Hz; reject sub-Hz values."""
@@ -21,6 +40,13 @@ def normalize_frequency_hz(value: object) -> int | None:
         return int(hz)
     except (InvalidOperation, ValueError, TypeError):
         return None
+
+
+def is_us_60m_frequency_hz(hz: int | None) -> bool:
+    """Check a frequency entry in Hz. Emission limits are separate."""
+    return hz is not None and (
+        5_351_500 <= hz <= 5_366_500 or hz in _US_60M_CHANNEL_FREQUENCIES_HZ
+    )
 
 
 def canonical_band(value: object) -> str:

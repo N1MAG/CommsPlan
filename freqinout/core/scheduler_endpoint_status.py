@@ -331,7 +331,7 @@ class _EndpointStatusLane:
             completion(snapshot)
         return True
 
-    def invalidate(self) -> None:
+    def invalidate(self, *, retain_display: bool = False) -> None:
         with self._lock:
             self._token += 1
             self._completion = None
@@ -341,8 +341,8 @@ class _EndpointStatusLane:
                 inflight=inflight,
                 invalidated=True,
                 timed_out=False,
-                error_fields=(),
-                display_observation_fields=(),
+                error_fields=self._snapshot.error_fields if retain_display else (),
+                display_observation_fields=self._snapshot.display_observation_fields if retain_display else (),
             )
 
     def publish(
@@ -435,7 +435,7 @@ class _EndpointStatusLane:
             stale=True,
             inflight=True,
             timed_out=False,
-            invalidated=False,
+            invalidated=bool(self._snapshot.invalidated and self._snapshot.display_observation_fields),
             backoff_until_monotonic=self._backoff_until,
         )
 
@@ -805,7 +805,8 @@ class EndpointStatusRegistry:
                     self._polls_timed_out += 1
         return tuple(changed)
 
-    def invalidate(self, endpoint_key: Optional[EndpointKey] = None) -> bool:
+    def invalidate(self, endpoint_key: Optional[EndpointKey] = None, *, retain_display: bool = False) -> bool:
+        """Fence command evidence, optionally retaining same-route display history."""
         with self._lock:
             if endpoint_key is None:
                 lanes: Iterable[_EndpointStatusLane] = tuple(self._lanes.values())
@@ -814,7 +815,7 @@ class EndpointStatusRegistry:
                 lanes = (lane,) if lane is not None else ()
         changed = False
         for lane in lanes:
-            lane.invalidate()
+            lane.invalidate(retain_display=retain_display)
             changed = True
         return changed
 

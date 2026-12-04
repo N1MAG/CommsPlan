@@ -39,6 +39,7 @@ class OpsFocusSuggestion:
     primary_text: str
     secondary_text: str
     score: int
+    exact_match: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -199,6 +200,12 @@ def _tokens(value: object) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _eligible_prepared_items(record: object) -> list[Mapping[str, object]] | None:
+    """Return cached eligible children, or None for a legacy projection."""
+    from freqinout.core.message_traffic_policy import eligible_prepared_items
+    return eligible_prepared_items(record)
+
+
 def _entity_values(record: object) -> tuple[tuple[str, str, str, dict[str, object]], ...]:
     received_ts = float(_value(record, "received_ts", 0.0) or _value(record, "event_ts", 0.0) or 0.0)
     event_ts = float(_value(record, "event_ts", 0.0) or received_ts)
@@ -217,17 +224,22 @@ def _entity_values(record: object) -> tuple[tuple[str, str, str, dict[str, objec
     if group:
         found[("group", group)] = ("group", group, group, {})
 
-    for topic in _tokens(_value(record, "topics_json", _value(record, "topics", ()))):
+    items = _eligible_prepared_items(record)
+    topics = _tokens(_value(record, "topics_json", _value(record, "topics", ()))) if items is None else tuple(
+        topic for item in items for topic in _tokens(item.get("topics", ()))
+    )
+    for topic in topics:
         canonical = topic.strip().lower()
         if canonical:
             found[("topic", canonical)] = ("topic", canonical, topic.strip().title(), {})
 
-    state = str(_value(record, "state_code", "") or "").strip().upper()
-    grid = str(_value(record, "grid", "") or "").strip().upper()
-    if state:
-        found[("geography", f"state:{state}")] = ("geography", f"state:{state}", state, {"type": "state"})
-    if grid:
-        found[("geography", f"grid:{grid}")] = ("geography", f"grid:{grid}", grid, {"type": "grid"})
+    locations = [(_value(record, "state_code", ""), _value(record, "grid", ""))] if items is None else [(i.get("state", ""), i.get("grid", "")) for i in items]
+    for state_value, grid_value in locations:
+        state, grid = str(state_value or "").strip().upper(), str(grid_value or "").strip().upper()
+        if state:
+            found[("geography", f"state:{state}")] = ("geography", f"state:{state}", state, {"type": "state"})
+        if grid:
+            found[("geography", f"grid:{grid}")] = ("geography", f"grid:{grid}", grid, {"type": "grid"})
 
     source = str(_value(record, "source_family", "") or "").strip().lower()
     source_label = str(_value(record, "source_label", "") or source).strip()
@@ -241,7 +253,7 @@ def _entity_values(record: object) -> tuple[tuple[str, str, str, dict[str, objec
     for mapping in (entities, intelligence):
         if not isinstance(mapping, Mapping):
             continue
-        for key in ("event", "incident", "storyline", "event_name", "incident_name"):
+        for key in (("event", "incident", "storyline", "event_name", "incident_name") if items is None or items else ()):
             for label in _tokens(mapping.get(key, ())):
                 canonical = label.strip().lower()
                 if canonical:
@@ -280,8 +292,13 @@ def index_message_for_ops_focus(
         or _value(record, "body_preview", "")
         or ""
     ).strip()[:280]
+    items = _eligible_prepared_items(record)
+    if items is not None:
+        summary = " · ".join(_safe_text(item.get("text", "")).strip() for item in items if item.get("text"))[:280]
+        if not items:
+            actionable = 0
 
-    conn.execute("DELETE FROM ops_focus_message_entities WHERE message_id=?", (message_id,))
+    remove_message_from_ops_focus(conn, message_id)
     entities = list(_entity_values(record))
     resolved_entities: list[tuple[str, str, str, dict[str, object]]] = []
     for kind, canonical_id, display_label, metadata in entities:
@@ -321,39 +338,6 @@ def index_message_for_ops_focus(
             ),
         )
         if deleted:
-            previous = conn.execute(
-                """
-                SELECT p.received_ts, p.event_ts, p.message_id, p.status,
-                       p.source_family, p.group_name,
-                       COALESCE(NULLIF(p.summary,''),NULLIF(p.subject,''),p.body_preview,'')
-                  FROM ops_focus_message_entities b
-                  JOIN message_projection p ON p.message_id=b.message_id
-                 WHERE b.kind=? AND b.canonical_id=? AND b.deleted=0 AND p.deleted=0
-                 ORDER BY b.received_ts DESC, b.message_id DESC LIMIT 1
-                """,
-                (kind, canonical_id),
-            ).fetchone()
-            if previous:
-                conn.execute(
-                    """
-                    UPDATE ops_focus_entities
-                       SET latest_received_ts=?, latest_event_ts=?, latest_message_id=?,
-                           latest_status=?, latest_source=?, latest_group=?, latest_summary=?,
-                           metadata_json=?, updated_ts=?
-                     WHERE kind=? AND canonical_id=?
-                    """,
-                    tuple(previous)
-                    + (json.dumps(metadata, sort_keys=True), time.time(), kind, canonical_id),
-                )
-            else:
-                conn.execute(
-                    """
-                    DELETE FROM ops_focus_entities
-                     WHERE kind=? AND canonical_id=? AND latest_message_id=?
-                       AND metadata_json LIKE '%"reference_kind": "message"%'
-                    """,
-                    (kind, canonical_id, message_id),
-                )
             continue
         conn.execute(
             """
@@ -421,11 +405,10 @@ def remove_message_from_ops_focus(conn: sqlite3.Connection, message_id: object) 
         previous = conn.execute(
             """
             SELECT p.received_ts, p.event_ts, p.message_id, p.status,
-                   p.source_family, p.group_name,
-                   COALESCE(NULLIF(p.summary,''),NULLIF(p.subject,''),p.body_preview,'')
+                   p.source_family, p.group_name, p.summary, p.subject, p.body_preview, p.intelligence_json
               FROM ops_focus_message_entities b
               JOIN message_projection p ON p.message_id=b.message_id
-             WHERE b.kind=? AND b.canonical_id=? AND b.deleted=0 AND p.deleted=0
+             WHERE b.kind=? AND b.canonical_id=? AND b.deleted=0 AND b.archived=0 AND p.deleted=0 AND p.archived=0 AND p.inbox_visible=1
              ORDER BY b.received_ts DESC, b.message_id DESC LIMIT 1
             """,
             (kind, canonical_id),
@@ -436,6 +419,8 @@ def remove_message_from_ops_focus(conn: sqlite3.Connection, message_id: object) 
                 (kind, canonical_id, key),
             )
             continue
+        eligible = _eligible_prepared_items({"intelligence_json": previous[9]})
+        previous_summary = (" · ".join(str(i.get("text", "")) for i in eligible)[:280] if eligible is not None else (previous[6] or previous[7] or previous[8] or ""))
         conn.execute(
             """
             UPDATE ops_focus_entities
@@ -444,8 +429,27 @@ def remove_message_from_ops_focus(conn: sqlite3.Connection, message_id: object) 
                    updated_ts=?
              WHERE kind=? AND canonical_id=? AND latest_message_id=?
             """,
-            tuple(previous) + (time.time(), kind, canonical_id, key),
+            tuple(previous[:6]) + (previous_summary, time.time(), kind, canonical_id, key),
         )
+
+
+def remove_observation_from_ops_focus(conn: sqlite3.Connection, observation_id: object) -> None:
+    """Retire only latest entries owned by this observation; retain message facts."""
+    key = _safe_text(observation_id).strip()
+    if not key or not _ops_focus_schema_ready(conn):
+        return
+    affected = conn.execute("SELECT kind,canonical_id FROM ops_focus_entities WHERE latest_message_id=? AND json_extract(metadata_json,'$.reference_kind')='observation'", (key,)).fetchall()
+    for kind, canonical_id in affected:
+        conn.execute("DELETE FROM ops_focus_entities WHERE kind=? AND canonical_id=? AND latest_message_id=?", (kind, canonical_id, key))
+        if not _table_exists(conn,'message_projection'):
+            continue
+        cursor = conn.execute("""SELECT p.* FROM ops_focus_message_entities b JOIN message_projection p ON p.message_id=b.message_id
+            WHERE b.kind=? AND b.canonical_id=? AND b.deleted=0 AND b.archived=0 AND p.deleted=0 AND p.archived=0 AND p.inbox_visible=1
+            ORDER BY b.received_ts DESC,b.message_id DESC LIMIT 1""", (kind, canonical_id))
+        row = cursor.fetchone()
+        if row is not None:
+            record = dict(row) if isinstance(row, sqlite3.Row) else dict(zip((c[0] for c in cursor.description), row))
+            index_message_for_ops_focus(conn, record)
 
 
 def index_observation_for_ops_focus(conn: sqlite3.Connection, record: object) -> None:
@@ -624,25 +628,28 @@ def backfill_ops_focus_index(conn: sqlite3.Connection, *, batch_size: int = 500)
     return len(rows), complete
 
 
-def _operator_suggestions(conn: sqlite3.Connection, query: str) -> list[OpsFocusSuggestion]:
+def _operator_suggestions(conn: sqlite3.Connection, query: str, *, read_only: bool = False) -> list[OpsFocusSuggestion]:
     if not _table_exists(conn, "operator_callsign_history"):
+        if read_only:
+            return []
         ensure_operator_identity_schema(conn, backfill_operator_rows=False)
     q = query.upper()
+    pattern = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     alias_rows = conn.execute(
         """
         SELECT h.callsign, h.operator_id, i.current_callsign,
                h.effective_from, h.effective_to
           FROM operator_callsign_history h
           JOIN operator_identities i ON i.operator_id=h.operator_id
-         WHERE h.callsign LIKE ? COLLATE NOCASE
-            OR i.current_callsign LIKE ? COLLATE NOCASE
+         WHERE h.callsign LIKE ? ESCAPE '\\' COLLATE NOCASE
+            OR i.current_callsign LIKE ? ESCAPE '\\' COLLATE NOCASE
          ORDER BY CASE WHEN h.callsign=? COLLATE NOCASE OR i.current_callsign=? COLLATE NOCASE THEN 0
-                       WHEN h.callsign LIKE ? COLLATE NOCASE OR i.current_callsign LIKE ? COLLATE NOCASE THEN 1
+                       WHEN h.callsign LIKE ? ESCAPE '\\' COLLATE NOCASE OR i.current_callsign LIKE ? ESCAPE '\\' COLLATE NOCASE THEN 1
                        ELSE 2 END,
                   h.effective_from DESC
          LIMIT 32
         """,
-        (f"%{q}%", f"%{q}%", q, q, f"{q}%", f"{q}%"),
+        (f"%{pattern}%", f"%{pattern}%", q, q, f"{pattern}%", f"{pattern}%"),
     ).fetchall()
     operator_ids = tuple(dict.fromkeys(str(row[1]) for row in alias_rows))
     metadata: dict[str, tuple[object, ...]] = {}
@@ -694,6 +701,7 @@ def _operator_suggestions(conn: sqlite3.Connection, query: str) -> list[OpsFocus
                 primary_text=current_callsign,
                 secondary_text=secondary,
                 score=1000 if exact else 900 if prefix else 700,
+                exact_match=exact,
             )
         )
     return result
@@ -727,6 +735,36 @@ def _epoch(value: object) -> float:
         return 0.0
 
 
+def _message_live_predicate(conn: sqlite3.Connection, alias: str, *, allow_archived=False) -> str:
+    visible = f"{alias}.deleted=0 AND {alias}.inbox_visible=1" + ('' if allow_archived else f" AND {alias}.archived=0")
+    if not _table_exists(conn, 'message_intelligence_parents'):
+        return visible
+    return visible + f""" AND (NOT EXISTS(SELECT 1 FROM message_intelligence_parents ip WHERE ip.parent_id={alias}.message_id)
+        OR EXISTS(SELECT 1 FROM message_intelligence_parents ip JOIN message_intelligence_items i ON i.parent_id=ip.parent_id
+          LEFT JOIN intelligence_item_context_overrides ov ON ov.revision=(SELECT MAX(revision) FROM intelligence_item_context_overrides WHERE item_id=i.item_id)
+          WHERE ip.parent_id={alias}.message_id AND ip.body_complete=1
+          AND COALESCE(ov.kind,i.context_kind) IN ('real','unknown')
+          AND CASE WHEN ov.kind IS NOT NULL THEN ov.kind!='unknown' ELSE i.context_conflicted=0 END))"""
+
+
+def _observation_live_predicate(conn: sqlite3.Connection, alias: str) -> str:
+    from freqinout.core.intelligence_receipt_context import observation_visibility_predicate
+    safe = f"CASE WHEN json_valid({alias}.provenance_json) THEN {alias}.provenance_json ELSE '{{}}' END"
+    return (f"{alias}.exercise_flag=0 AND COALESCE(json_extract({safe},'$.traffic_context.kind'),'unknown') IN ('real','unknown') "
+            f"AND COALESCE(json_extract({safe},'$.traffic_context.conflicted'),0)=0 AND "
+            + observation_visibility_predicate(conn, alias, traffic_mode='normal'))
+
+
+def _focus_live_predicate(conn: sqlite3.Connection, alias: str, *, allow_archived=False) -> str:
+    safe = f"CASE WHEN json_valid({alias}.metadata_json) THEN {alias}.metadata_json ELSE '{{}}' END"
+    kind = f"json_extract({safe},'$.reference_kind')"
+    message = (f"EXISTS(SELECT 1 FROM message_projection p WHERE p.message_id={alias}.latest_message_id AND {_message_live_predicate(conn,'p',allow_archived=allow_archived)})"
+               if _table_exists(conn,'message_projection') else '0')
+    observation = (f"EXISTS(SELECT 1 FROM observation_projection o WHERE o.observation_id={alias}.latest_message_id AND {_observation_live_predicate(conn,'o')})"
+                   if _table_exists(conn,'observation_projection') else '0')
+    return f"(CASE {kind} WHEN 'message' THEN {message} WHEN 'observation' THEN {observation} ELSE 1 END)"
+
+
 def _callsign_latest_evidence(
     conn: sqlite3.Connection,
     callsigns: Sequence[str],
@@ -746,8 +784,10 @@ def _callsign_latest_evidence(
             SELECT source_family, observation_id, received_utc, event_utc,
                    status, COALESCE(NULLIF(summary,''),NULLIF(subject,''),''),
                    COALESCE(NULLIF(to_target,''),''), state, grid
-              FROM observation_projection
+              FROM observation_projection o
              WHERE UPPER(from_call) IN ({marks})
+               AND instr(source_ref,'#item:')=0
+               AND {_observation_live_predicate(conn,'o')}
              ORDER BY COALESCE(NULLIF(received_utc,''),event_utc,'') DESC
              LIMIT 24
             """,
@@ -781,12 +821,17 @@ def _callsign_latest_evidence(
     if _table_exists(conn, "sitrep_latest_by_callsign"):
         sitrep_columns = _table_columns(conn, "sitrep_latest_by_callsign")
         source_expr = "source_last" if "source_last" in sitrep_columns else "'sitrep'"
+        # A canonical receipt is the visibility/context authority; its raw
+        # fusion copy must not bypass hidden or corrected item state.
+        linked_guard = ("AND NOT EXISTS (SELECT 1 FROM intelligence_receipt_links r WHERE r.source_ref='sitrep_events:'||sitrep_latest_by_callsign.latest_event_id)"
+                        if 'latest_event_id' in sitrep_columns and _table_exists(conn,'intelligence_receipt_links') else '')
         row = conn.execute(
             f"""
             SELECT latest_event_ts, effective_status, latest_report_group,
                    {source_expr}, COALESCE(NULLIF(latest_brevity_summary,''),NULLIF(latest_remarks_text,''),''), callsign
               FROM sitrep_latest_by_callsign
              WHERE UPPER(callsign) IN ({marks})
+               {linked_guard}
              ORDER BY latest_event_ts DESC LIMIT 1
             """,
             clean,
@@ -806,28 +851,32 @@ def search_focus_suggestions(
     *,
     limit: int = 8,
     extra_entities: Sequence[tuple[str, str, str]] = (),
+    read_only: bool = False,
 ) -> tuple[OpsFocusSuggestion, ...]:
     """Return bounded categorized suggestions from compact identity/entity indexes."""
     text = str(query or "").strip()
     if not text:
         return ()
-    if not _ops_focus_schema_ready(conn):
+    ready = _ops_focus_schema_ready(conn)
+    if not ready and not read_only:
         ensure_ops_focus_schema(conn)
-    suggestions = _operator_suggestions(conn, text) if len(text) >= 2 else []
+        ready = True
+    suggestions = _operator_suggestions(conn, text, read_only=read_only) if len(text) >= 2 else []
     lower = text.lower()
+    pattern = lower.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     rows = conn.execute(
-        """
+        f"""
         SELECT kind, canonical_id, display_label, latest_received_ts, latest_source
-          FROM ops_focus_entities
-         WHERE search_text LIKE ? COLLATE NOCASE
-            OR search_text LIKE ? COLLATE NOCASE
+          FROM ops_focus_entities e
+         WHERE (search_text LIKE ? ESCAPE '\\' COLLATE NOCASE
+            OR search_text LIKE ? ESCAPE '\\' COLLATE NOCASE) AND {_focus_live_predicate(conn,'e')}
          ORDER BY CASE WHEN search_text=? COLLATE NOCASE THEN 0
-                       WHEN search_text LIKE ? COLLATE NOCASE THEN 1 ELSE 2 END,
+                       WHEN search_text LIKE ? ESCAPE '\\' COLLATE NOCASE THEN 1 ELSE 2 END,
                   latest_received_ts DESC
          LIMIT ?
         """,
-        (f"{lower}%", f"% {lower}%", lower, f"{lower}%", max(8, int(limit) * 2)),
-    ).fetchall()
+        (f"{pattern}%", f"% {pattern}%", lower, f"{pattern}%", max(8, int(limit) * 2)),
+    ).fetchall() if ready else []
     for kind, canonical_id, label, latest_ts, source in rows:
         if str(kind) == "callsign" and any(
             item.focus.canonical_id == str(canonical_id) for item in suggestions
@@ -843,6 +892,7 @@ def search_focus_suggestions(
                 primary_text=str(label),
                 secondary_text=secondary,
                 score=950 if exact else 850 if prefix else 650,
+                exact_match=exact,
             )
         )
     for kind, canonical_id, label in extra_entities:
@@ -857,6 +907,7 @@ def search_focus_suggestions(
                 primary_text=label,
                 secondary_text=f"{kind.title()} · configured",
                 score=925 if lower in {canonical_id.lower(), label.lower()} else 825,
+                exact_match=lower in {canonical_id.lower(), label.lower()},
             )
         )
     if CALLSIGN_SHAPE_RE.fullmatch(text.upper()) and not any(
@@ -869,6 +920,7 @@ def search_focus_suggestions(
                 primary_text=call,
                 secondary_text="Callsign · not in operator roster",
                 score=500,
+                exact_match=True,
             )
         )
     if GRID_RE.fullmatch(text.upper()):
@@ -879,6 +931,7 @@ def search_focus_suggestions(
                 primary_text=grid,
                 secondary_text="Geography · Maidenhead grid",
                 score=760,
+                exact_match=True,
             )
         )
     if BAND_RE.fullmatch(text.upper()):
@@ -889,6 +942,7 @@ def search_focus_suggestions(
                 primary_text=band,
                 secondary_text="Band · RF focus",
                 score=740,
+                exact_match=True,
             )
         )
     deduped: dict[tuple[str, str], OpsFocusSuggestion] = {}
@@ -911,16 +965,28 @@ def build_focus_snapshot(
     group_filter: str = "",
     source_filter: str = "",
     now: float | None = None,
+    read_only: bool = False,
+    exclude_receipts: bool = False,
+    source_families: tuple[str, ...] = (),
+    entity_ids: tuple[str, ...] = (),
 ) -> OpsFocusSnapshot:
     if not _ops_focus_schema_ready(conn):
+        if read_only:
+            raise sqlite3.OperationalError("The operational context index is not ready yet")
         ensure_ops_focus_schema(conn)
+    receipt_predicate = "1"
+    if exclude_receipts and _table_exists(conn, "message_projection"):
+        from .intelligence_receipts import receipt_free_scope
+        receipt_predicate = receipt_free_scope(conn)
     now_ts = float(now if now is not None else time.time())
     canonical_id = focus.canonical_id
     operator_id = focus.operator_id
     aliases: tuple[str, ...] = ()
     identity_data: dict[str, object] = {}
     if focus.kind == "callsign":
-        identity = resolve_operator_identity(conn, focus.display_label)
+        if read_only and not all(_table_exists(conn, name) for name in ("operator_identities", "operator_callsign_history")):
+            raise sqlite3.OperationalError("The operator identity index is not ready yet")
+        identity = resolve_operator_identity(conn, focus.display_label, schema_ready=read_only)
         if identity is None and operator_id:
             row = conn.execute(
                 "SELECT current_callsign FROM operator_identities WHERE operator_id=?",
@@ -956,17 +1022,25 @@ def build_focus_snapshot(
                     "last_seen": row[6],
                 }
 
-    clauses = ["kind=?", "canonical_id=?", "deleted=0", "archived=0"]
-    params: list[object] = [focus.kind, canonical_id]
+    entity_keys = entity_ids or (canonical_id,)
+    canonical_match = "canonical_id IN (" + ",".join("?" for _ in entity_keys) + ")"
+    clauses = ["kind=?", canonical_match, "deleted=0", "archived=0"]
+    params: list[object] = [focus.kind, *entity_keys]
     if age_seconds > 0:
         clauses.append("received_ts>=?")
         params.append(now_ts - int(age_seconds))
     if group_filter:
         clauses.append("UPPER(group_name)=?")
         params.append(normalize_group_name(group_filter))
-    if source_filter:
+    if source_families:
+        clauses.append("LOWER(source_family) IN (" + ",".join("?" for _ in source_families) + ")")
+        params.extend(source_families)
+    elif source_filter:
         clauses.append("LOWER(source_family)=?")
         params.append(str(source_filter).strip().lower())
+    live_bridge = (f"EXISTS(SELECT 1 FROM message_projection p WHERE p.message_id=ops_focus_message_entities.message_id AND {_message_live_predicate(conn,'p')} AND {receipt_predicate})"
+                   if _table_exists(conn, 'message_projection') else '0')
+    clauses.append(live_bridge)
     current = conn.execute(
         f"""
         SELECT COUNT(*),
@@ -984,14 +1058,20 @@ def build_focus_snapshot(
     current_latest = float(current[3] or 0.0)
 
     latest = conn.execute(
-        """
+        f"""
         SELECT latest_received_ts, latest_event_ts, latest_message_id,
                latest_status, latest_source, latest_group, latest_summary,
                metadata_json
-          FROM ops_focus_entities WHERE kind=? AND canonical_id=?
+          FROM ops_focus_entities e WHERE kind=? AND {canonical_match} AND {_focus_live_predicate(conn,'e',allow_archived=True)} ORDER BY latest_received_ts DESC LIMIT 1
         """,
-        (focus.kind, canonical_id),
+        (focus.kind, *entity_keys),
     ).fetchone()
+    if latest is not None and exclude_receipts:
+        retained = conn.execute("SELECT 1 FROM message_projection p WHERE p.message_id=? AND " + receipt_predicate,
+                                (str(latest[2] or ""),)).fetchone()
+        # Observation references are independently visibility-checked above.
+        if retained is None and conn.execute("SELECT 1 FROM message_projection WHERE message_id=?", (str(latest[2] or ""),)).fetchone():
+            latest = None
     if latest is not None:
         latest_metadata = _json_value(latest[7] if len(latest) > 7 else "{}", {})
         latest_ref_kind = str(
@@ -1009,18 +1089,18 @@ def build_focus_snapshot(
                 latest = None
     if latest is None and _table_exists(conn, "message_projection"):
         latest = conn.execute(
-            """
+            f"""
             SELECT p.received_ts, p.event_ts, p.message_id, p.status,
                    p.source_family, p.group_name,
-                   COALESCE(NULLIF(p.summary,''),NULLIF(p.subject,''),p.body_preview,''),
-                   '{"reference_kind":"message"}'
+                   CASE WHEN json_type(CASE WHEN json_valid(p.intelligence_json) THEN p.intelligence_json ELSE '{{}}' END,'$.items_v1') IS NOT NULL THEN 'Review message items' ELSE COALESCE(NULLIF(p.summary,''),NULLIF(p.subject,''),p.body_preview,'') END,
+                   '{{"reference_kind":"message"}}'
               FROM ops_focus_message_entities b
               JOIN message_projection p ON p.message_id=b.message_id
-             WHERE b.kind=? AND b.canonical_id=? AND b.deleted=0 AND p.deleted=0
+             WHERE b.kind=? AND b.{canonical_match} AND b.deleted=0 AND {_message_live_predicate(conn,'p',allow_archived=True)} AND {receipt_predicate}
              ORDER BY b.received_ts DESC, b.message_id DESC
              LIMIT 1
             """,
-            (focus.kind, canonical_id),
+            (focus.kind, *entity_keys),
         ).fetchone()
     if latest is None and focus.kind == "callsign" and _table_exists(conn, "message_projection"):
         probe_calls = aliases or (canonical_callsign(focus.display_label),)
@@ -1031,10 +1111,10 @@ def build_focus_snapshot(
                 f"""
                 SELECT COALESCE(NULLIF(received_ts,0),event_ts,0), event_ts,
                        message_id, status, source_family, group_name,
-                       COALESCE(NULLIF(summary,''),NULLIF(subject,''),body_preview,''),
-                       '{"reference_kind":"message"}'
-                  FROM message_projection
-                 WHERE deleted=0
+                       CASE WHEN json_type(CASE WHEN json_valid(p.intelligence_json) THEN p.intelligence_json ELSE '{{}}' END,'$.items_v1') IS NOT NULL THEN 'Review message items' ELSE COALESCE(NULLIF(summary,''),NULLIF(subject,''),body_preview,'') END,
+                       '{{"reference_kind":"message"}}'
+                  FROM message_projection p
+                 WHERE {_message_live_predicate(conn,'p',allow_archived=True)} AND {receipt_predicate}
                    AND (UPPER(from_call) IN ({placeholders}) OR UPPER(to_call) IN ({placeholders}))
                  ORDER BY COALESCE(NULLIF(received_ts,0),event_ts,0) DESC
                  LIMIT 1
@@ -1054,15 +1134,15 @@ def build_focus_snapshot(
         ):
             latest = observed
     source_rows = conn.execute(
-        """
+        f"""
         SELECT source_family, COUNT(*)
           FROM ops_focus_message_entities
-         WHERE kind=? AND canonical_id=? AND deleted=0
+         WHERE kind=? AND {canonical_match} AND deleted=0 AND archived=0 AND {live_bridge}
          GROUP BY source_family
          ORDER BY COUNT(*) DESC, source_family
          LIMIT 8
         """,
-        (focus.kind, canonical_id),
+        (focus.kind, *entity_keys),
     ).fetchall()
     retained_source_summary = tuple(
         f"{str(row[0] or 'unknown')} {int(row[1] or 0)}" for row in source_rows
@@ -1071,13 +1151,16 @@ def build_focus_snapshot(
     missing: list[str] = []
     if latest:
         mismatches: list[str] = []
+        archived = conn.execute('SELECT archived FROM message_projection WHERE message_id=?',(str(latest[2] or ''),)).fetchone() if _table_exists(conn, 'message_projection') else None
+        if archived and archived[0]:
+            mismatches.append('Archived retained evidence; excluded from current activity')
         if group_filter and normalize_group_name(latest[5]) != normalize_group_name(group_filter):
             mismatches.append(f"last known group is {latest[5] or 'unassigned'}")
-        if source_filter and str(latest[4] or "").lower() != str(source_filter).lower():
+        if source_filter and str(latest[4] or "").lower() not in (source_families or (str(source_filter).lower(),)):
             mismatches.append(f"last known source is {latest[4] or 'unknown'}")
         boundary = conn.execute(
-            "SELECT MIN(received_ts) FROM ops_focus_message_entities WHERE kind=? AND canonical_id=?",
-            (focus.kind, canonical_id),
+            f"SELECT MIN(received_ts) FROM ops_focus_message_entities WHERE kind=? AND {canonical_match}",
+            (focus.kind, *entity_keys),
         ).fetchone()
         raw_reference_metadata = latest[7] if len(latest) > 7 else "{}"
         metadata = _json_value(raw_reference_metadata, {})

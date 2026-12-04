@@ -8,15 +8,16 @@ canonical resource stores; schema ownership remains with application startup.
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from PySide6.QtCore import Qt, QTimer, Signal, QEvent
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
     QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QSizePolicy, QAbstractButton,
+    QVBoxLayout, QWidget, QSizePolicy, QAbstractButton, QAbstractSpinBox, QLayout,
 )
 
 from freqinout.core.known_operating_groups import net_resources_db_path
@@ -32,7 +33,8 @@ from freqinout.core.local_net_store import LocalNetStore, MAX_LOCAL_NET_SCHEDULE
 from freqinout.core.operating_group_identity import operating_group_options
 from freqinout.core.resource_catalog_models import FrequencyResource
 from freqinout.core.resource_catalog_store import ResourceCatalogStore, STATION_MANUAL_SOURCE_KEY
-from freqinout.gui.resource_picker import choose_frequency_resource, frequency_where_text, session_when_text
+from freqinout.gui.resource_record_rows import ResourceRecord
+from freqinout.gui.resource_picker import choose_frequency_resource, frequency_caption_text, frequency_where_text, session_when_text
 from freqinout.gui.help_registry import resolve_help_host
 from freqinout.gui.theme import (
     label_style, resolve_theme, button_style, font_derived_widget_height,
@@ -75,10 +77,17 @@ class LocalNetEditorDialog(QDialog):
 
     def __init__(self, local_store: LocalNetStore, catalog: ResourceCatalogStore, settings: object,
                  schedule: LocalNetSchedule | None = None, parent: QWidget | None = None,
-                 *, draft_snapshot: dict[str, object] | None = None) -> None:
+                 *, draft_snapshot: dict[str, object] | None = None, prepared=None) -> None:
         super().__init__(parent)
         self.local_store, self.catalog, self.settings = local_store, catalog, settings
         self.schedule = schedule
+        self._expected_schedule = schedule
+        self._prepared = prepared
+        self._catalog_view = prepared if prepared is not None else catalog
+        self._commit_worker = None
+        if prepared is not None:
+            from freqinout.gui.source_save_worker import SourceSaveWorker
+            self._commit_worker = SourceSaveWorker(self, isolated=True)
         self._selected_frequency: FrequencyResource | None = None
         self.setWindowTitle("Edit Local Net" if schedule else "Add Local Net")
         # Resolve local entry once; timing and geometry consume the loaded draft.
@@ -123,6 +132,7 @@ class LocalNetEditorDialog(QDialog):
         def action_row(*controls):
             holder = QWidget(body)
             row = QHBoxLayout(holder)
+            row.setSizeConstraint(QLayout.SetMinimumSize)
             row.setContentsMargins(0, 0, 0, 0)
             for control in controls:
                 row.addWidget(control)
@@ -133,7 +143,8 @@ class LocalNetEditorDialog(QDialog):
         self.name_edit = QLineEdit(net_box)
         self.name_edit.setPlaceholderText("Net name")
         self.service_combo = QComboBox(net_box)
-        self.service_combo.addItems(["AMATEUR", "GMRS"])
+        self.service_combo.addItems(["AMATEUR", "GMRS", "MESH"])
+        self.service_combo.setToolTip("AMATEUR includes VHF/UHF nets. MESH activities can use channel and task details in the participation notes.")
         self.service_combo.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
         self.group_combo = QComboBox(net_box)
         self.group_combo.addItem("Community / Unassigned", (None, None))
@@ -167,8 +178,9 @@ class LocalNetEditorDialog(QDialog):
         self.session_combo.setMinimumContentsLength(18)
         self.session_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.session_combo.addItem("Custom local reminder", None)
-        sessions = self.catalog.list_sessions(active=True, limit=200)
-        entries = self.catalog.net_entries_by_keys(session.net_entry_key for session in sessions)
+        sessions = prepared.sessions if prepared is not None else self.catalog.list_sessions(active=True, limit=200)
+        entries = ({row.net_entry_key: row for row in prepared.entries} if prepared is not None
+                   else self.catalog.net_entries_by_keys(session.net_entry_key for session in sessions))
         for session in sessions:
             entry = entries.get(session.net_entry_key)
             name = entry.name if entry is not None else session.net_entry_key
@@ -314,6 +326,8 @@ class LocalNetEditorDialog(QDialog):
             self._restore_draft_snapshot(draft_snapshot)
         self._sync_time_basis()
         self._update_recurrence_fields()
+        for label in (self.preview, self.frequency_label, self.warning):
+            label.setTextFormat(Qt.PlainText)
         self._preview()
         self.apply_theme()
 
@@ -362,10 +376,21 @@ class LocalNetEditorDialog(QDialog):
         self._editor_body.setMaximumWidth(self.fontMetrics().horizontalAdvance("M" * 76))
         self.preview.setMaximumWidth(self.fontMetrics().horizontalAdvance("M" * 76))
         for widget in self.findChildren(QWidget):
+            if isinstance(widget, QLineEdit) and isinstance(widget.parentWidget(), QAbstractSpinBox):
+                # The spin box owns its inner editor's frame geometry.
+                widget.setMinimumHeight(0)
+                continue
             if isinstance(widget, (QLineEdit, QComboBox, QSpinBox, QAbstractButton)):
                 widget.setMinimumHeight(font_derived_widget_height(widget))
                 if isinstance(widget, QComboBox):
                     fit_combo_box_to_contents(widget)
+        # Forms cache row size hints; refresh them after child font guards.
+        layouts = self.findChildren(QLayout)
+        for layout in layouts:
+            layout.invalidate()
+        for layout in reversed(layouts):
+            layout.activate()
+        self._editor_body.updateGeometry()
 
     def apply_theme(self) -> None:
         theme = resolve_theme(self.settings or {})
@@ -380,6 +405,8 @@ class LocalNetEditorDialog(QDialog):
         """Capture incomplete form state without requiring schedule validation."""
         group_key, group_name = self.group_combo.currentData()
         return {
+            "base_schedule": self.schedule,
+            "expected_schedule": self._expected_schedule,
             "name": self.name_edit.text(),
             "service": self.service_combo.currentText(),
             "session_key": self.session_combo.currentData(),
@@ -409,6 +436,9 @@ class LocalNetEditorDialog(QDialog):
         }
 
     def _restore_draft_snapshot(self, snapshot: dict[str, object]) -> None:
+        base = snapshot.get('base_schedule')
+        if isinstance(base, LocalNetSchedule):
+            self.schedule = base
         def text(widget: QLineEdit, name: str) -> None:
             widget.setText(str(snapshot.get(name) or ""))
 
@@ -421,7 +451,7 @@ class LocalNetEditorDialog(QDialog):
                     group_index = index; break
         self.group_combo.setCurrentIndex(max(0, group_index))
         frequency_key = str(snapshot.get("frequency_key") or "")
-        self._selected_frequency = self.catalog.get_frequency(frequency_key) if frequency_key else None
+        self._selected_frequency = self._catalog_view.get_frequency(frequency_key) if frequency_key else None
         self._set_frequency_label()
         self.recurrence.setCurrentText(str(snapshot.get("recurrence") or "weekly"))
         weekdays = set(snapshot.get("weekdays") or ()); month_weeks = set(snapshot.get("month_weeks") or ())
@@ -449,7 +479,7 @@ class LocalNetEditorDialog(QDialog):
             directory_session_ids=(str(snapshot["session_key"]),) if snapshot.get("session_key") else (),
             frequency_resource_id=str(snapshot.get("frequency_key") or "") or None,
             group_id=str(snapshot.get("group_key") or "") or None,
-            local_net_schedule_id=self.schedule.local_net_schedule_key if self.schedule else None,
+            local_net_schedule_id=self._expected_schedule.local_net_schedule_key if self._expected_schedule else None,
             draft_snapshot=snapshot,
         )
         self.handoff_requested.emit(intent)
@@ -470,7 +500,7 @@ class LocalNetEditorDialog(QDialog):
         for index in range(self.group_combo.count()):
             if self.group_combo.itemData(index)[0] == row.operating_group_key: self.group_combo.setCurrentIndex(index); break
         if row.frequency_resource_key:
-            self._selected_frequency = self.catalog.get_frequency(row.frequency_resource_key); self._set_frequency_label()
+            self._selected_frequency = self._catalog_view.get_frequency(row.frequency_resource_key); self._set_frequency_label()
         self.details_toggle.setChecked(bool(row.effective_start_date or row.effective_end_date or row.exception_dates or row.sop_id or row.participation_notes))
         self.directory_toggle.setChecked(bool(row.net_session_key))
         if row.net_session_key:
@@ -478,19 +508,23 @@ class LocalNetEditorDialog(QDialog):
             if index >= 0: self.session_combo.setCurrentIndex(index)
 
     def _set_frequency_label(self) -> None:
-        self.frequency_label.setText(f"{self._selected_frequency.label} · {frequency_where_text(self._selected_frequency)}" if self._selected_frequency else "No frequency resource selected")
+        self.frequency_label.setText(
+            frequency_caption_text(self._selected_frequency) if self._selected_frequency else "No frequency resource selected"
+        )
 
     def _use_directory_session(self) -> None:
         key = self.session_combo.currentData()
         if not key: return
         try:
             group_key, group_name = self.group_combo.currentData()
-            draft = schedule_from_directory_session(self.catalog, key, schedule_key=self.schedule.local_net_schedule_key if self.schedule else None, operating_group_key=group_key, operating_group_name=group_name)
+            draft = schedule_from_directory_session(self._catalog_view, key, schedule_key=self.schedule.local_net_schedule_key if self.schedule else None, operating_group_key=group_key, operating_group_name=group_name)
             self.schedule = draft; self._load(draft)
         except Exception as exc: QMessageBox.warning(self, "Net meeting", str(exc))
 
     def _choose_frequency(self) -> None:
-        selected = choose_frequency_resource(self.catalog, self, service=self.service_combo.currentText())
+        selected = choose_frequency_resource(self.catalog, self, service=self.service_combo.currentText(),
+            async_reads=self._prepared is not None,
+            profile_identity=self._prepared.profile_identity if self._prepared is not None else None)
         if selected: self._selected_frequency = selected; self._set_frequency_label(); self._preview()
 
     def _create_frequency(self) -> None:
@@ -501,8 +535,13 @@ class LocalNetEditorDialog(QDialog):
                 raise ValueError("Repeater resources require both receive and transmit Hz.")
             transmit_hz = int(transmit_text) if transmit_text else receive_hz
             # This is an explicit user action, not construction-time setup.
-            self.catalog.ensure_station_source(STATION_MANUAL_SOURCE_KEY)
             resource = FrequencyResource(frequency_resource_key=f"frequency_local_net_{uuid.uuid4()}", source_key=STATION_MANUAL_SOURCE_KEY, resource_kind=kind, service=self.service_combo.currentText(), label=f"Local Net {receive_hz:,} Hz", receive_hz=receive_hz, transmit_hz=transmit_hz)
+            if self._prepared is not None:
+                from freqinout.core.local_net_workspace_service import create_local_net_frequency
+                self._submit_commit(create_local_net_frequency,
+                    (str(self.catalog.db_path), self._prepared.profile_identity, resource), self._on_frequency_created)
+                return
+            self.catalog.ensure_station_source(STATION_MANUAL_SOURCE_KEY)
             self._selected_frequency = self.catalog.create_frequency(resource); self._set_frequency_label(); self._preview()
         except Exception as exc: QMessageBox.warning(self, "Create resource", str(exc))
 
@@ -539,191 +578,442 @@ class LocalNetEditorDialog(QDialog):
         if not self._confirm_timezone():
             self.timezone_edit.setFocus()
             return
-        try: self.result_schedule = self.local_store.save_schedule(self._draft()); self.accept()
+        try:
+            draft = self._draft()
+            if self._prepared is not None:
+                from freqinout.core.local_net_workspace_service import save_local_net_draft
+                self._submit_commit(save_local_net_draft,
+                    (str(self.local_store.db_path), self._prepared.profile_identity, draft, self._expected_schedule, self._prepared),
+                    self._on_saved)
+                return
+            self.result_schedule = self.local_store.save_schedule(draft)
+            self.accept()
         except Exception as exc: QMessageBox.warning(self, "Save Local Net", str(exc))
+
+    def _submit_commit(self, function, args, callback):
+        if self._commit_worker.busy:
+            return
+        self._editor_body.setEnabled(False)
+        self.buttons.setEnabled(False)
+        self.preview.setText('Saving… Please wait; your draft remains open.')
+        self._commit_worker.submit(function, args, callback)
+
+    def _commit_finished(self, error):
+        self._editor_body.setEnabled(True)
+        self.buttons.setEnabled(True)
+        if error is not None:
+            self.preview.setText(f'Not saved: {error}')
+            return False
+        return True
+
+    def _on_saved(self, result, error):
+        if self._commit_finished(error):
+            self.result_schedule = result
+            self.accept()
+
+    def _on_frequency_created(self, result, error):
+        if self._commit_finished(error):
+            self._selected_frequency = result
+            self._set_frequency_label()
+            self._preview()
+
+    def reject(self):
+        if self._commit_worker is not None and self._commit_worker.busy:
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._commit_worker is not None and self._commit_worker.busy:
+            event.ignore()
+            return
+        super().closeEvent(event)
 
 
 class LocalNetsTab(QWidget):
-    """Bounded Local Nets list, overview, and explicit reminder actions."""
+    """Bounded cached presentation; detached workers own reads and actions."""
     open_resources_requested = Signal(object)
     open_settings_requested = Signal(object)
     navigation_requested = Signal(object)
+    snapshot_published = Signal()
     MAX_ROWS = 200
 
-    def __init__(self, parent: QWidget | None = None, *, settings: object | None = None, db_path: object | None = None) -> None:
-        super().__init__(parent); self.settings = settings; path = db_path or net_resources_db_path(); self.store = LocalNetStore(path); self.catalog = ResourceCatalogStore(path); self._rows: tuple[LocalNetSchedule, ...] = (); self._rendered_by_key: dict[str, tuple[object, object]] = {}; self._pending_editor_intent: NavigationIntent | None = None
-        self._build_ui(); self.refresh()
+    def __init__(self, parent=None, *, settings=None, db_path=None):
+        super().__init__(parent)
+        from freqinout.gui.source_save_worker import SourceSaveWorker
+        self.settings = settings
+        path = db_path or net_resources_db_path()
+        self.store, self.catalog = LocalNetStore(path), ResourceCatalogStore(path)
+        self._rows = ()
+        self._rendered_by_key = {}
+        self._published_occurrences = {}
+        self._snapshot = None
+        self._snapshot_generation = None
+        self._pending_editor_intent = None
+        self._generation = 0
+        self._pending_read = None
+        self._requested_focus_key = ''
+        self._closed = False
+        self._tab_active = True
+        self._activation_generation = 0
+        self._deferred_editor_request = None
+        self._snapshot_worker = SourceSaveWorker(self, isolated=True)
+        self._action_worker = SourceSaveWorker(self, isolated=True)
+        self._editor_worker = SourceSaveWorker(self, isolated=True)
+        self._boundary_timer = QTimer(self)
+        self._boundary_timer.setSingleShot(True)
+        self._boundary_timer.timeout.connect(self.refresh)
+        self._build_ui()
+        self.refresh()
 
-    def _open_context_help(self) -> None:
-        """Open the Local Nets operator guide without coupling this tab to MainWindow."""
+    def _open_context_help(self):
         host = resolve_help_host(self)
-        if host is not None and hasattr(host, "open_context_help"):
-            try:
-                host.open_context_help("tab.local-nets")
-            except Exception:
-                pass
+        if host is not None and hasattr(host, 'open_context_help'):
+            host.open_context_help('tab.local-nets')
 
-    def _build_ui(self) -> None:
-        layout = QVBoxLayout(self); layout.setContentsMargins(10, 10, 10, 10); layout.setSpacing(8)
-        header = QHBoxLayout()
-        title = QLabel("Local Nets"); title.setStyleSheet(label_style("text", resolve_theme(self.settings or {}), weight=700)); header.addWidget(title)
-        header.addStretch(1)
-        self.help_btn = QPushButton("Help", self); self.help_btn.setToolTip("Open Local Nets help."); self.help_btn.setAccessibleName("Open Local Nets help")
-        self.help_btn.clicked.connect(self._open_context_help); header.addWidget(self.help_btn)
-        layout.addLayout(header)
-        copy = QLabel(REMINDER_COPY); copy.setWordWrap(True); layout.addWidget(copy)
-        self.summary_label = QLabel(""); self.summary_label.setWordWrap(True); self.summary_label.setObjectName("localNetsSummary"); layout.addWidget(self.summary_label)
-        filters = QWidget(self); grid = QGridLayout(filters); grid.setContentsMargins(0, 0, 0, 0)
-        self.search = QLineEdit(filters); self.search.setPlaceholderText("Search local net, group, or frequency"); self.search.setAccessibleName("Search Local Nets")
-        self.group_filter = QComboBox(filters); self.group_filter.addItem("All groups", None); self.group_filter.addItem("Community / Unassigned", "__unassigned__")
-        for key, name in _groups(self.settings): self.group_filter.addItem(name, key)
-        self.service_filter = QComboBox(filters); self.service_filter.addItems(["All services", "AMATEUR", "GMRS"])
-        self.enabled_filter = QComboBox(filters); self.enabled_filter.addItems(["All", "Enabled", "Paused"])
-        self.review_filter = QCheckBox("Needs review", filters); self.review_filter.setAccessibleName("Show Local Nets needing review")
-        self.refresh_btn = QPushButton("Refresh", filters); self.refresh_btn.setAccessibleName("Refresh Local Nets")
-        grid.addWidget(self.search, 0, 0, 1, 2); grid.addWidget(self.group_filter, 0, 2); grid.addWidget(self.service_filter, 1, 0); grid.addWidget(self.enabled_filter, 1, 1); grid.addWidget(self.review_filter, 1, 2); grid.addWidget(self.refresh_btn, 1, 3)
-        layout.addWidget(filters)
-        self.table = QTableWidget(0, 5, self); self.table.setObjectName("localNetsTable"); self.table.setAccessibleName("Local Net reminders"); self.table.setHorizontalHeaderLabels(["Net", "Group", "Where", "Next", "Status"]); self.table.setSelectionBehavior(QAbstractItemView.SelectRows); self.table.setSelectionMode(QAbstractItemView.SingleSelection); self.table.setEditTriggers(QAbstractItemView.NoEditTriggers); self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch); layout.addWidget(self.table, 1)
-        self.detail_label = QLabel("Select a Local Net to review its reminder details.", self); self.detail_label.setObjectName("localNetReadOnlyDetail"); self.detail_label.setWordWrap(True); layout.addWidget(self.detail_label)
-        actions = QHBoxLayout(); self.add_btn = QPushButton("Add Local Net", self); self.edit_btn = QPushButton("Edit", self); self.enable_btn = QPushButton("Pause", self); self.dismiss_btn = QPushButton("Dismiss This Occurrence", self); self.resources_btn = QPushButton("Resources", self); self.settings_btn = QPushButton("Settings", self)
-        for button in (self.add_btn,self.edit_btn,self.enable_btn,self.dismiss_btn,self.resources_btn,self.settings_btn): actions.addWidget(button)
-        layout.addLayout(actions); self.status = QLabel(""); self.status.setWordWrap(True); layout.addWidget(self.status)
-        self.refresh_btn.clicked.connect(self.refresh); self.search.returnPressed.connect(self.refresh); self.group_filter.currentIndexChanged.connect(self.refresh); self.service_filter.currentIndexChanged.connect(self.refresh); self.enabled_filter.currentIndexChanged.connect(self.refresh); self.review_filter.toggled.connect(self.refresh); self.table.itemSelectionChanged.connect(self._selection_changed); self.add_btn.clicked.connect(self._add); self.edit_btn.clicked.connect(self._edit); self.enable_btn.clicked.connect(self._toggle); self.dismiss_btn.clicked.connect(self._dismiss); self.resources_btn.clicked.connect(lambda: self.open_resources_requested.emit("frequency_catalog")); self.settings_btn.clicked.connect(lambda: self.open_settings_requested.emit("operating_groups")); self._selection_changed()
-
-    def refresh(self, *_args: object) -> None:
-        enabled = {"Enabled": True, "Paused": False}.get(self.enabled_filter.currentText()); group = self.group_filter.currentData(); rows = self.store.list_schedules(search=self.search.text(), operating_group_key=None if group == "__unassigned__" else group, service=None if self.service_filter.currentText() == "All services" else self.service_filter.currentText(), enabled=enabled, needs_review=True if self.review_filter.isChecked() else None, limit=self.MAX_ROWS)
-        if group == "__unassigned__": rows = tuple(row for row in rows if not row.operating_group_key)
-        self._rows = rows; summary = self.store.summary(horizon_days=30)
-        frequencies = self.catalog.frequencies_by_keys(
-            row.frequency_resource_key for row in rows if row.frequency_resource_key
-        )
-        all_schedules = self.store.list_schedules(limit=MAX_LOCAL_NET_SCHEDULES)
-        statuses = resource_statuses(self.catalog, all_schedules)
-        rendered: list[tuple[LocalNetSchedule, object, object, object]] = []
-        for row in rows:
-            frequency = frequencies.get(row.frequency_resource_key or "")
-            state = statuses[row.local_net_schedule_key]
-            rendered.append((row, summary.by_schedule.get(row.local_net_schedule_key), frequency, state))
-        self._rendered_by_key = {
-            row.local_net_schedule_key: (frequency, state)
-            for row, _occurrence, frequency, state in rendered
-        }
-        catalog_attention = sum(
-            state.state in {"missing", "retired", "update_available"}
-            for state in statuses.values()
-        )
-        attention = catalog_attention
-        self.summary_label.setText(f"Now: {_summary_occurrence(summary.now)}   |   Next: {_summary_occurrence(summary.next)}   |   Today: {summary.today_count}   |   Upcoming: {summary.upcoming_count}   |   Attention: {attention} ({catalog_attention} catalog review)")
-        self.table.setRowCount(len(rows))
-        for i, (row, occurrence, frequency, state) in enumerate(rendered):
-            values = (row.name, row.operating_group_name or "Community / Unassigned", frequency_where_text(frequency) if frequency else "Frequency not selected", _when(occurrence), ("Paused · " if not row.enabled else "") + state.state.replace("_", " "))
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(value); item.setData(Qt.UserRole, row) if col == 0 else None; self.table.setItem(i, col, item)
-        self.status.setText(f"Showing {len(rows)} bounded Local Net reminders (maximum {self.MAX_ROWS}).")
+    def _build_ui(self):
+        from freqinout.gui.local_net_workspace_widgets import LocalNetsWorkspace
+        self.workspace = LocalNetsWorkspace(self, theme=resolve_theme(self.settings or {}), groups=_groups(self.settings))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.workspace)
+        for name in ('help_btn', 'add_btn', 'summary_label', 'reminder_rows', 'detail_label', 'status',
+                     'search', 'group_filter', 'service_filter', 'enabled_filter', 'review_filter',
+                     'refresh_btn', 'resources_btn', 'settings_btn', 'edit_btn', 'enable_btn',
+                     'dismiss_btn', 'source_details_btn'):
+            setattr(self, name, getattr(self.workspace, name))
+        self.help_btn.clicked.connect(self._open_context_help)
+        self.refresh_btn.clicked.connect(self.refresh)
+        self.search.returnPressed.connect(self.refresh)
+        self.group_filter.currentIndexChanged.connect(self.refresh)
+        self.service_filter.currentIndexChanged.connect(self.refresh)
+        self.enabled_filter.currentIndexChanged.connect(self.refresh)
+        self.review_filter.toggled.connect(self.refresh)
+        self.reminder_rows.currentChanged.connect(self._selection_changed)
+        self.add_btn.clicked.connect(self._add)
+        self.edit_btn.clicked.connect(self._edit)
+        self.enable_btn.clicked.connect(self._toggle)
+        self.dismiss_btn.clicked.connect(self._dismiss)
+        self.source_details_btn.clicked.connect(self._show_source_details)
+        self.resources_btn.clicked.connect(lambda: self.open_resources_requested.emit('frequency_catalog'))
+        self.settings_btn.clicked.connect(lambda: self.open_settings_requested.emit('operating_groups'))
         self._selection_changed()
 
-    def on_tab_activated(self) -> None:
-        """Refresh once on navigation; Local Nets intentionally owns no timer."""
-        self.refresh()
-        if self._pending_editor_intent is not None:
-            QTimer.singleShot(0, self._resume_pending_editor)
+    def apply_theme(self):
+        self.workspace.apply_theme(resolve_theme(self.settings or {}))
 
-    def _selected(self) -> LocalNetSchedule | None:
-        selected = self.table.selectedItems(); return self.table.item(selected[0].row(), 0).data(Qt.UserRole) if selected else None
-    def _selection_changed(self) -> None:
-        row = self._selected(); self.edit_btn.setEnabled(row is not None); self.enable_btn.setEnabled(row is not None); self.dismiss_btn.setEnabled(self._dismissible_occurrence(row) is not None); self.enable_btn.setText("Enable" if row and not row.enabled else "Pause"); self._show_readonly_detail(row)
+    def _query(self):
+        from freqinout.core.local_net_workspace_service import LocalWorkspaceQuery
+        return LocalWorkspaceQuery(self.search.text(), self.group_filter.currentData(),
+            None if self.service_filter.currentText() == 'All services' else self.service_filter.currentText(),
+            {'Enabled': True, 'Paused': False}.get(self.enabled_filter.currentText()),
+            self.review_filter.isChecked(), self._requested_focus_key)
 
-    def _show_readonly_detail(self, row: LocalNetSchedule | None) -> None:
+    def refresh(self, *_args):
+        if self._closed or not self._tab_active:
+            return
+        self._generation += 1
+        self._pending_read = (self._generation, self._query())
+        self.status.setText('Refreshing local reminders… Current results remain available.' if self._snapshot else 'Loading local reminders…')
+        self._selection_changed()
+        self._start_read()
+
+    def _start_read(self):
+        if self._closed or not self._tab_active or self._snapshot_worker.busy or self._action_worker.busy or self._pending_read is None:
+            return
+        from freqinout.core.local_net_workspace_service import prepare_local_net_workspace
+        generation, query = self._pending_read
+        self._pending_read = None
+        self._snapshot_worker.submit(prepare_local_net_workspace, (str(self.store.db_path), query),
+            lambda result, error: self._on_snapshot(generation, result, error))
+
+    def _on_snapshot(self, generation, result, error):
+        if self._closed:
+            return
+        if generation == self._generation:
+            if error is not None:
+                self.status.setText(f'Could not refresh local reminders: {error}. Current results remain available; use Refresh to retry.')
+            else:
+                self._publish_snapshot(result)
+        self._start_read()
+        self._selection_changed()
+
+    def _publish_snapshot(self, snapshot):
+        wanted = snapshot.query.focus_key or self.reminder_rows.current_key()
+        self._snapshot = snapshot
+        self._snapshot_generation = self._generation
+        self._rows = tuple(item.schedule for item in snapshot.rows)
+        self._rendered_by_key = {item.schedule.local_net_schedule_key: (item.frequency, item.resource_status) for item in snapshot.rows}
+        self._published_occurrences = dict(snapshot.summary.by_schedule)
+        summary = snapshot.summary
+        self.summary_label.setText(f'Now: {_summary_occurrence(summary.now)}  ·  Next: {_summary_occurrence(summary.next)}'
+            f'  ·  Today: {summary.today_count}  ·  Needs review: {snapshot.attention}')
+        records = []
+        for item in snapshot.rows:
+            row, state = item.schedule, item.resource_status
+            where = frequency_where_text(item.frequency) if item.frequency else 'Choose frequency'
+            if item.frequency and item.frequency.mode:
+                where += ' · ' + item.frequency.mode
+            human = {'current': 'Enabled', 'missing': 'Needs review', 'retired': 'Needs review',
+                     'update_available': 'Update available'}.get(state.state, 'Needs review')
+            if not row.enabled:
+                human = 'Paused' + (' · Needs review' if state.state != 'current' else '')
+            records.append(ResourceRecord(row.local_net_schedule_key, (row.name, where, _when(item.occurrence), human), row))
+        with QSignalBlocker(self.reminder_rows):
+            self.reminder_rows.set_rows(records, current_key=wanted)
+        if snapshot.query.focus_key:
+            self._requested_focus_key = ''
+            self.search.setText(snapshot.query.search)
+            if self.reminder_rows.record(wanted) is not None:
+                self.reminder_rows.set_current_key(wanted)
+        self.status.setText(f'Showing {len(self._rows)} local reminders (maximum {self.MAX_ROWS}).')
+        self._selection_changed()
+        self._schedule_boundary()
+        self.snapshot_published.emit()
+
+    def _schedule_boundary(self):
+        self._boundary_timer.stop()
+        if not self._tab_active or self._snapshot is None or self._closed:
+            return
+        now = datetime.now(timezone.utc)
+        boundaries = [point for item in self._snapshot.rows for occurrence in item.candidates
+            for point in (occurrence.start_utc - timedelta(minutes=item.schedule.reminder_minutes), occurrence.start_utc, occurrence.end_utc)
+            if point > now]
+        if boundaries:
+            delay = max(100, min(2_147_483_647, int((min(boundaries) - now).total_seconds() * 1000) + 100))
+            self._boundary_timer.start(delay)
+
+    def _selected(self):
+        record = self.reminder_rows.record(self.reminder_rows.current_key())
+        return record.payload if record is not None else None
+
+    def _read_pending(self):
+        return self._snapshot_worker.busy or self._pending_read is not None
+
+    def is_source_ready_for_focus(self) -> bool:
+        """Check whether the published rows match the current Local Nets filters."""
+        snapshot = self._snapshot
+        if (
+            self._closed or not self._tab_active or snapshot is None
+            or self._snapshot_generation != self._generation or self._read_pending()
+        ):
+            return False
+        return replace(snapshot.query, focus_key='') == replace(self._query(), focus_key='')
+
+    def _selection_changed(self, *_args):
+        row = self._selected()
+        busy = self._read_pending() or self._action_worker.busy or self._editor_worker.busy
+        self.add_btn.setEnabled(not self._action_worker.busy and not self._editor_worker.busy)
+        self.edit_btn.setEnabled(row is not None and not busy)
+        self.enable_btn.setEnabled(row is not None and not busy)
+        self.source_details_btn.setEnabled(row is not None)
+        self.dismiss_btn.setEnabled(not busy and self._dismissible_occurrence(row) is not None)
+        self.enable_btn.setText('Enable' if row and not row.enabled else 'Pause')
+        self._show_readonly_detail(row)
+
+    def _dismissible_occurrence(self, row):
+        if row is None or not row.enabled or self._snapshot is None:
+            return None
+        item = next((item for item in self._snapshot.rows if item.schedule.local_net_schedule_key == row.local_net_schedule_key), None)
+        now = datetime.now(timezone.utc)
+        return next((o for o in item.candidates if not o.dismissed
+            and o.start_utc - timedelta(minutes=row.reminder_minutes) <= now < o.end_utc), None) if item else None
+
+    def _show_readonly_detail(self, row):
         if row is None:
-            self.detail_label.setText("Select a Local Net to review its reminder details.")
+            self.workspace.set_selected_details()
+            self.detail_label.setText('Select a Local Net to review its reminder details.')
             return
         frequency, state = self._rendered_by_key.get(row.local_net_schedule_key, (None, None))
-        where = frequency_where_text(frequency) if frequency is not None else "Frequency not selected"
-        health = getattr(state, "message", "Resource status unavailable")
-        sop = f"SOP {row.sop_id} available for manual review" if row.sop_id else "No SOP linked"
-        self.detail_label.setText(
-            f"{row.name} · {row.operating_group_name or 'Community / Unassigned'} · "
-            f"{row.service} · {where}\n{health} · {sop}. {REMINDER_COPY}."
-        )
+        where = frequency_caption_text(frequency) if frequency else 'Choose a frequency resource'
+        if frequency:
+            where += ' · ' + frequency.mode if frequency.mode else ''
+        health = getattr(state, 'message', 'Resource status unavailable')
+        due = self._dismissible_occurrence(row)
+        reason = 'Dismiss is available while this occurrence is due or active.' if due is None else 'This reminder is due now.'
+        if not row.enabled:
+            reason = 'Paused. Enable this reminder to resume future reminders.'
+        if self._read_pending() or self._action_worker.busy or self._editor_worker.busy:
+            reason = 'Refreshing, preparing the editor or saving; current details remain available.'
+        when = f'{row.recurrence.replace("_", " ").title()} at {row.local_start_time} {row.timezone_name} · {row.duration_minutes} min · Remind {row.reminder_minutes} min early'
+        if row.sop_id:
+            reason += f' SOP {row.sop_id} is available for manual review.'
+        if row.participation_notes:
+            reason += ' ' + row.participation_notes
+        self.detail_label.setText(f'{row.name} · {where}\n{health} · {reason} · {REMINDER_COPY}.')
+        self.workspace.set_selected_details(name=row.name, group=f'{row.operating_group_name or "Community / Unassigned"} · {row.service}',
+            where=where, when=when, why=health + ' ' + reason)
+        self.dismiss_btn.setToolTip(reason)
 
-    def focus_schedule(self, schedule_id: object, occurrence_id: object | None = None) -> bool:
-        """Open a stable schedule selection in the read-only detail surface."""
-        row = self.store.get_schedule(str(schedule_id or ""))
-        if row is None:
-            return False
-        self.search.setText(row.name)
-        self.group_filter.setCurrentIndex(0); self.service_filter.setCurrentIndex(0); self.enabled_filter.setCurrentIndex(0); self.review_filter.setChecked(False)
-        self.refresh()
-        for index, candidate in enumerate(self._rows):
-            if candidate.local_net_schedule_key == row.local_net_schedule_key:
-                self.table.selectRow(index); self.table.scrollToItem(self.table.item(index, 0)); return True
-        return False
-    def _add(self) -> None:
-        self._run_editor()
-    def _edit(self) -> None:
+    def _show_source_details(self):
         row = self._selected()
-        if row:
+        if row is None:
+            return
+        frequency, state = self._rendered_by_key.get(row.local_net_schedule_key, (None, None))
+        box = QMessageBox(self)
+        box.setWindowTitle('Local Net source details')
+        box.setTextFormat(Qt.PlainText)
+        box.setText(f'{row.name}\nGroup: {row.operating_group_name or "Community / Unassigned"}\n'
+            f'Frequency resource: {frequency.label if frequency else "Not available"}\n'
+            f'{getattr(state, "message", "Resource status unavailable")}\n'
+            f'Time zone: {row.timezone_name}\nAccepted source and resource references remain unchanged.')
+        box.exec()
+
+    def focus_cached_schedule(self, schedule_id):
+        if self.reminder_rows.record(schedule_id) is None:
+            return False
+        self._plan_canvas_focus_key = schedule_id
+        self.reminder_rows.set_current_key(schedule_id)
+        self._selection_changed()
+        return True
+
+    def focus_schedule(self, schedule_id, occurrence_id=None):
+        key = str(schedule_id or '')
+        if not key:
+            return False
+        if self._snapshot is not None and not any(r.local_net_schedule_key == key for r in self._snapshot.all_schedules):
+            return False
+        for combo in (self.group_filter, self.service_filter, self.enabled_filter):
+            blocked = combo.blockSignals(True); combo.setCurrentIndex(0); combo.blockSignals(blocked)
+        blocked = self.review_filter.blockSignals(True); self.review_filter.setChecked(False); self.review_filter.blockSignals(blocked)
+        self.search.clear()
+        self._requested_focus_key = key
+        self.refresh()
+        return True  # The exact identity is resolved by the pending worker, not a GUI read.
+
+    def on_tab_activated(self):
+        self._tab_active = True
+        self._activation_generation += 1
+        canvas_key = getattr(self, '_plan_canvas_focus_key', None)
+        self._plan_canvas_focus_key = None
+        if canvas_key:
+            self._requested_focus_key = str(canvas_key)
+        self.refresh()
+        if self._pending_editor_intent is not None or self._deferred_editor_request is not None:
+            QTimer.singleShot(0, self._resume_pending_editor)
+
+    def set_tab_active(self, active):
+        self._tab_active = bool(active)
+        if not active:
+            self._activation_generation += 1
+            self._generation += 1
+            self._pending_read = None
+            self._boundary_timer.stop()
+        else:
+            self._schedule_boundary()
+
+    def _add(self):
+        self._run_editor()
+
+    def _edit(self):
+        row = self._selected()
+        if row is not None:
             self._run_editor(row)
 
-    def _run_editor(
-        self,
-        row: LocalNetSchedule | None = None,
-        draft_snapshot: dict[str, object] | None = None,
-    ) -> None:
-        dialog = LocalNetEditorDialog(
-            self.store, self.catalog, self.settings, row, self,
-            draft_snapshot=draft_snapshot,
-        )
+    def _run_editor(self, row=None, draft_snapshot=None, *, schedule_key=''):
+        if self._closed or not self._tab_active or self._editor_worker.busy or self._action_worker.busy:
+            return
+        from freqinout.core.local_net_workspace_service import prepare_local_net_editor
+        draft = dict(draft_snapshot or {})
+        expected = draft.get('expected_schedule', row)
+        if expected is not None and not isinstance(expected, LocalNetSchedule):
+            expected = row
+        key = schedule_key or (row.local_net_schedule_key if row else '')
+        request = (row, draft, key)
+        activation = self._activation_generation
+        self.status.setText('Preparing Local Net editor…')
+        self._editor_worker.submit(prepare_local_net_editor,
+            (str(self.store.db_path), key, expected, str(draft.get('frequency_key') or ''),
+             str(draft.get('session_key') or '')),
+            lambda result, error: self._on_editor_prepared(activation, request, result, error))
+        self._selection_changed()
+
+    def _on_editor_prepared(self, activation, request, prepared, error):
+        if self._closed:
+            return
+        if not self._tab_active or activation != self._activation_generation:
+            self._deferred_editor_request = request
+            if self._tab_active:
+                QTimer.singleShot(0, self._resume_pending_editor)
+            return
+        self._selection_changed()
+        if error is not None:
+            self.status.setText(f'Could not open Local Net editor: {error}')
+            self._deferred_editor_request = request
+            return
+        self._deferred_editor_request = None
+        # Preparation finished. Cancel/hand-off should not leave its progress
+        # message behind on the retained workspace.
+        self.status.clear()
+        dialog = LocalNetEditorDialog(self.store, self.catalog, self.settings, prepared.schedule, self,
+            draft_snapshot=request[1], prepared=prepared)
         dialog.handoff_requested.connect(self._remember_editor_handoff)
-        if dialog.exec() == QDialog.Accepted:
+        outcome = dialog.exec()
+        if outcome != LocalNetEditorDialog.HANDOFF_RESULT:
             self._pending_editor_intent = None
+        if outcome == QDialog.Accepted:
+            self.refresh()
+        dialog.deleteLater()
+
+    def _remember_editor_handoff(self, intent):
+        if isinstance(intent, NavigationIntent):
+            self._pending_editor_intent = intent
+            self.navigation_requested.emit(intent)
+
+    def _resume_pending_editor(self):
+        if self._closed or not self._tab_active or self._editor_worker.busy:
+            return
+        intent = self._pending_editor_intent
+        if intent is not None:
+            self._run_editor(draft_snapshot=dict(intent.draft_snapshot),
+                schedule_key=str(intent.local_net_schedule_id or ''))
+        elif self._deferred_editor_request is not None:
+            row, draft, key = self._deferred_editor_request
+            self._run_editor(row, draft, schedule_key=key)
+
+    def _toggle(self):
+        self._start_action('toggle')
+
+    def _dismiss(self):
+        self._start_action('dismiss')
+
+    def _start_action(self, operation):
+        if self._closed or not self._tab_active or self._snapshot is None or self._read_pending() or self._action_worker.busy:
+            return
+        row = self._selected()
+        if row is None:
+            return
+        occurrence = self._dismissible_occurrence(row) if operation == 'dismiss' else None
+        if operation == 'dismiss' and occurrence is None:
+            return
+        from freqinout.core.local_net_workspace_service import perform_local_net_action
+        self._generation += 1
+        self.status.setText('Saving reminder change…')
+        self._action_worker.submit(perform_local_net_action,
+            (str(self.store.db_path), self._snapshot.profile_identity, operation, row, occurrence), self._on_action)
+        self._selection_changed()
+
+    def _on_action(self, _result, error):
+        if self._closed:
+            return
+        if error is not None:
+            self.status.setText(f'Reminder was not changed: {error}')
+            self._selection_changed()
+            self._start_read()
+        else:
             self.refresh()
 
-    def _remember_editor_handoff(self, intent: object) -> None:
-        if not isinstance(intent, NavigationIntent):
-            return
-        self._pending_editor_intent = intent
-        self.navigation_requested.emit(intent)
+    def shutdown(self):
+        self._closed = True
+        self._generation += 1
+        self._pending_read = None
+        self._boundary_timer.stop()
+        self._snapshot_worker.close()
+        self._action_worker.close()
+        self._editor_worker.close()
 
-    def _resume_pending_editor(self) -> None:
-        intent = self._pending_editor_intent
-        if intent is None:
-            return
-        self._pending_editor_intent = None
-        row = self.store.get_schedule(intent.local_net_schedule_id) if intent.local_net_schedule_id else None
-        self._run_editor(row, dict(intent.draft_snapshot))
-    def _toggle(self) -> None:
-        row = self._selected()
-        if row:
-            try: self.store.set_enabled(row.local_net_schedule_key, not row.enabled); self.refresh()
-            except Exception as exc: QMessageBox.warning(self, "Local Nets", str(exc))
-    def _dismiss(self) -> None:
-        row = self._selected()
-        if not row: return
-        occurrence = self._dismissible_occurrence(row)
-        if occurrence:
-            try: self.store.dismiss_occurrence(occurrence); self.refresh()
-            except Exception as exc: QMessageBox.warning(self, "Dismiss reminder", str(exc))
-
-    def _dismissible_occurrence(self, row: LocalNetSchedule | None):
-        """Only allow dismissal while this reminder is due or active."""
-        if row is None or not row.enabled:
-            return None
-        now = datetime.now(timezone.utc)
-        try:
-            candidates = self.store.occurrences_for_schedule(
-                row,
-                now - timedelta(minutes=row.reminder_minutes), horizon_days=2,
-                limit=10, include_dismissed=False,
-            )
-        except Exception:
-            return None
-        for item in candidates:
-            if item.local_net_schedule_key != row.local_net_schedule_key:
-                continue
-            if item.start_utc - timedelta(minutes=row.reminder_minutes) <= now < item.end_utc:
-                return item
-        return None
+    def closeEvent(self, event):
+        self.shutdown()
+        super().closeEvent(event)
 
 
 __all__ = ["LocalNetsTab", "LocalNetEditorDialog", "REMINDER_COPY"]

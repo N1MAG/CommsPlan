@@ -366,6 +366,7 @@ class OutlookRules:
                 recurrence,
                 month_weeks,
                 row.get("biweekly_offset_weeks", 0),
+                recurrence_day_offset=row.get('_net_source_day_offset', 0),
             )
             if when_utc is None:
                 continue
@@ -396,11 +397,19 @@ class OutlookRules:
                     comparison['day_utc'] = source_row.get('day_utc')
                 if net_source_identity(comparison) != net_source_identity(source_row):
                     action, action_kind = 'Review schedule', 'open_net'
+                if row.get('_outlook_prepare_source') is False:
+                    action, action_kind = '', ''
+                    source_label += ' · named source; review in Plan Builder'
+            continuing = bool(row.get('_net_source_continuity') and row.get('_net_source_day_offset'))
+            if continuing:
+                when += ' · continues'
+                action, action_kind = '', ''
             rows_out.append(
                 {
                     "when_text": when,
                     "when_utc": when_utc,
                     "type": "NET",
+                    "continuation": continuing,
                     "schedule_source": source_label,
                     "group": net_name or grp,
                     "band_freq": f"{band} {freq_txt}".strip(),
@@ -427,6 +436,7 @@ class OutlookRules:
         recurrence_value: str = "Weekly",
         month_weeks_value: str = "",
         biweekly_offset_weeks: object = 0,
+        recurrence_day_offset: int = 0,
     ) -> Optional[dt.datetime]:
         hm = self._parse_hhmm(hhmm)
         if not hm:
@@ -440,7 +450,8 @@ class OutlookRules:
             candidate = day_dt.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
             if candidate < start_utc or candidate > end_utc:
                 continue
-            if self._row_applies_on_date(day_norm, candidate, recurrence, month_weeks, biweekly_offset_weeks):
+            if self._row_applies_on_date(day_norm, candidate, recurrence, month_weeks, biweekly_offset_weeks,
+                                         recurrence_day_offset=recurrence_day_offset):
                 return candidate
             if not include_day:
                 break
@@ -490,16 +501,18 @@ class OutlookRules:
         recurrence: str,
         month_weeks: List[int],
         biweekly_offset_weeks: object = 0,
+        recurrence_day_offset: int = 0,
     ) -> bool:
         if recurrence == "DAILY":
             return True
         if not self._day_matches(day_norm, candidate_utc):
             return False
+        recurrence_date = candidate_utc.date() - dt.timedelta(days=int(recurrence_day_offset))
         if recurrence == "BI-WEEKLY":
-            return biweekly_week_is_eligible({"biweekly_offset_weeks": biweekly_offset_weeks}, candidate_utc.date())
+            return biweekly_week_is_eligible({"biweekly_offset_weeks": biweekly_offset_weeks}, recurrence_date)
         if recurrence == "PERIODIC":
             weeks = month_weeks or [1]
-            return self._month_week_index(candidate_utc.date()) in weeks
+            return self._month_week_index(recurrence_date) in weeks
         return True
 
 

@@ -10,6 +10,7 @@ from freqinout.core.schedule_targeting import schedule_targets_may_overlap
 UTC = dt.timezone.utc
 DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 DAY_INDEX = {name.upper(): index for index, name in enumerate(DAY_NAMES)}
+DAY_ALIASES = {alias: name.upper() for name in DAY_NAMES for alias in (name.upper(), name[:3].upper())}
 
 
 class DailyScheduleResolutionError(ValueError):
@@ -220,9 +221,8 @@ def _normalize_day(value: Any) -> str:
     text = str(value or "ALL").strip().upper()
     if text in {"", "ALL", "DAILY", "EVERYDAY"}:
         return "ALL"
-    for name in DAY_NAMES:
-        if text in {name.upper(), name[:3].upper()}:
-            return name.upper()
+    if text in DAY_ALIASES:
+        return DAY_ALIASES[text]
     raise DailyScheduleResolutionError(f"Invalid Daily schedule weekday: {value!r}")
 
 

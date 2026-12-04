@@ -37,16 +37,17 @@ REPOSITORY_ID = 1117899300
 BASELINES = {
     "2.0.4": {"commit": HISTORICAL_COMMIT, "release_id": RELEASE_ID,
               "pins": PINS, "sizes": SIZES, "product": "FreqInOut"},
-    "2.0.9": {
-        "commit": "7cbe6b150e0426c4babee6fec2c8588363568383",
-        "release_id": 429619701, "product": "CommsPlan",
+    "2.0.11": {
+        "commit": "e9845e5fa11d7d6fec64060c6b16e833e3350717",
+        "release_id": 437944992, "product": "CommsPlan",
         "pins": {
-            "windows": ("CommsPlan-2.0.9-windows-x86_64-setup-unsigned.exe", "b4fe4c5d1a36234beeaaa5128d3012f6f02a929f08ec4a022fb2f019162b978e", 693893865),
-            "linux": ("CommsPlan-2.0.9-linux-amd64.deb", "97c62aafd1da343fa351477d31a2a914844e8db50635fe24ae4189013f185cf5", 693893869),
-            "macos-arm64": ("CommsPlan-2.0.9-macos-arm64-unsigned.dmg", "98ddeaae1930ef41251cae3e5d40f67742ebae25d5463fcf2e0aabef1c06cd4a", 693893864),
-            "macos-x86_64": ("CommsPlan-2.0.9-macos-x86_64-unsigned.dmg", "85a6b4460872a2f2f98888cb4b2d603c6dfc127a12f0d307781aa43277bfbbc1", 693893870),
+            "windows": ("CommsPlan-2.0.11-windows-x86_64-setup-unsigned.exe", "8387f5f875c37374eb76917aba1835cfa4423e4ddc4df3dd49d9451b034bbbcb", 722427873),
+            "linux": ("CommsPlan-2.0.11-linux-amd64.deb", "2c9f395b0e45c3c7a35b8e9121879fcc21a932c84ee62ac29167d5330e993fc2", 722427878),
+            "macos-arm64": ("CommsPlan-2.0.11-macos-arm64-unsigned.dmg", "776dd0abacd404a3623b16ba209156db8f284d195407a41ba76e026f81151b61", 722427877),
+            "macos-x86_64": ("CommsPlan-2.0.11-macos-x86_64-unsigned.dmg", "70a3b1b45a8b36f7ba3e2318ddf77fc8a4d17d6ae1249bb1b36dd034384e6c4b", 722427876),
         },
-        "sizes": {693893865: 130452568, 693893869: 293182980, 693893864: 211544927, 693893870: 230579488},
+        "sizes": {722427873: 130715222, 722427878: 293392962,
+                  722427877: 211476689, 722427876: 232257354},
     },
 }
 PROTECTED = {"freqinout.db": ("device_profiles", "js8_instances", "fast_light_configs"),
@@ -183,15 +184,17 @@ def stop_test_process(proc, profile):
 
 
 def active_application(executable, profile, work, label):
-    station_log = profile/"freqinout.log"
-    offset = station_log.stat().st_size if station_log.exists() else 0
+    offsets = {
+        path: path.stat().st_size if path.exists() else 0
+        for path in (profile/"commsplan.log", profile/"freqinout.log")
+    }
     env = dict(os.environ,FREQINOUT_CONFIG_DIR=str(profile),FREQINOUT_ALLOW_EXTERNAL_RUNTIME_ENV="1",QT_QPA_PLATFORM="offscreen",FREQINOUT_HARD_EXIT="0",FREQINOUT_PERF_METRICS="1")
     output = (work/(label+".log")).open("wb")
     proc = subprocess.Popen([str(executable)],env=env,stdout=output,stderr=subprocess.STDOUT)
     output.close()
     deadline = time.monotonic()+120
     while proc.poll() is None and time.monotonic()<deadline:
-        if station_log.exists() and b" started." in station_log.read_bytes()[offset:]:
+        if any(path.exists() and b" started." in path.read_bytes()[offset:] for path, offset in offsets.items()):
             if int((profile/"freqinout.lock").read_text().splitlines()[0]) != proc.pid:
                 stop_test_process(proc,profile)
                 raise RuntimeError("Active test application did not own its profile lock")

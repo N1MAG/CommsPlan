@@ -38,6 +38,7 @@ def upsert_legacy_resource(
     resource_id: int | None = None,
     update_existing: bool = True,
     synchronize: bool = True,
+    match_source_type: bool = False,
 ) -> int:
     available = {str(row[1]) for row in conn.execute("PRAGMA table_info(net_resources)")}
     columns = tuple(name for name in LEGACY_COLUMNS if name in available)
@@ -56,6 +57,7 @@ def upsert_legacy_resource(
     rid = int(resource_id or 0)
     if rid <= 0:
         tuning_clause = " AND COALESCE(NULLIF(TRIM(fldigi_tuning_json),''),'{}')=?" if "fldigi_tuning_json" in columns else ""
+        source_clause = " AND LOWER(TRIM(source_type))=LOWER(TRIM(?))" if match_source_type else ""
         existing = conn.execute(
             f"""SELECT id FROM net_resources
             WHERE TRIM(resource_set)=TRIM(?)
@@ -69,11 +71,13 @@ def upsert_legacy_resource(
               AND TRIM(start_utc)=TRIM(?) AND TRIM(end_utc)=TRIM(?)
               AND UPPER(TRIM(COALESCE(net_name,'')))=UPPER(TRIM(?))
               {tuning_clause}
+              {source_clause}
             ORDER BY id LIMIT 1""",
             (resource_set, values["day_utc"], values["recurrence"], values["month_weeks"],
              values["group_name"], values["band"], values["mode"], values["frequency"],
              values["start_utc"], values["end_utc"], values["net_name"],
-             *([values["fldigi_tuning_json"]] if tuning_clause else [])),
+             *([values["fldigi_tuning_json"]] if tuning_clause else []),
+             *([source_type] if source_clause else [])),
         ).fetchone()
         if existing:
             rid = int(existing[0])
@@ -145,18 +149,18 @@ def dedupe_legacy_resources(
     *,
     synchronize: bool = True,
 ) -> int:
-    tuning_column = ",fldigi_tuning_json" if "fldigi_tuning_json" in {
-        str(row[1]) for row in conn.execute("PRAGMA table_info(net_resources)")
-    } else ""
+    available = {str(row[1]) for row in conn.execute("PRAGMA table_info(net_resources)")}
+    # Provenance, comments, check-in and modem choices distinguish resources.
+    # Only exact copies may be removed, never merely matching day/time slots.
+    columns = tuple(name for name in LEGACY_COLUMNS if name in available and name != "updated_utc")
     rows = conn.execute(
-        f"""SELECT id,resource_set,day_utc,recurrence,month_weeks,group_name,band,mode,
-                  frequency,start_utc,end_utc,net_name{tuning_column},updated_utc
-           FROM net_resources ORDER BY COALESCE(updated_utc,'') DESC,id DESC"""
+        f"SELECT id,{','.join(columns)},updated_utc FROM net_resources "
+        "ORDER BY COALESCE(updated_utc,'') DESC,id DESC"
     ).fetchall()
     seen: set[tuple[str, ...]] = set()
     remove: list[int] = []
     for row in rows:
-        key = tuple(str(value or "").strip().casefold() for value in row[1:-1])
+        key = tuple(row[1:-1])
         if key in seen:
             remove.append(int(row[0]))
         else:
@@ -190,8 +194,8 @@ def replace_nonstation_set(
     return inserted, removed
 
 
-def finalize_legacy_resource_projection(conn: sqlite3.Connection) -> None:
-    synchronize_legacy_rows_in_connection(conn)
+def finalize_legacy_resource_projection(conn: sqlite3.Connection, *, changed_resource_ids: tuple[int, ...] | None = None) -> None:
+    synchronize_legacy_rows_in_connection(conn, changed_resource_ids=changed_resource_ids)
 
 
 __all__ = [

@@ -3,19 +3,23 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+from decimal import Decimal
+from dataclasses import dataclass
 import re
 import socket
 import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
+
+from PySide6.QtCore import QCoreApplication, QThread
 
 from freqinout.core.settings_manager import SettingsManager
 from freqinout.core.software_status_service import SoftwareStatusService
-from freqinout.core.varac_log_parser import parse_varac_event_timestamp
+from freqinout.core.varac_log_parser import parse_varac_event_timestamp, observe_varac_timestamp_locale
 from freqinout.core.dependency_health import get_dependency_health_registry
-from freqinout.radio_interface.js8_api_client import JS8ApiClientRegistry, JS8ApiEndpoint
+from freqinout.radio_interface.js8_api_client import JS8ApiClientRegistry, JS8ApiCommandHeld, JS8ApiEndpoint
 from freqinout.radio_interface.js8_rx_hub import (
     JS8RxHub,
     ensure_js8net_started,
@@ -85,8 +89,16 @@ class JS8StatusClient:
           - On any failure, assume not busy (but log at debug level).
         """
         try:
-            hub = JS8RxHub.instance(self.host, self._get_port())
-            if not hub.start(self.host, self._get_port()):
+            app = QCoreApplication.instance()
+            if app is None or QThread.currentThread() != app.thread():
+                hub = JS8RxHub.existing(self.host, self._get_port())
+                if hub is None:
+                    return False
+            else:
+                hub = JS8RxHub.instance(self.host, self._get_port())
+                if not hub.start(self.host, self._get_port()):
+                    return False
+            if not hub.is_valid():
                 return False
             now_ts = time.time()
             if hub.ptt_active():
@@ -98,6 +110,16 @@ class JS8StatusClient:
         except Exception as e:
             log.debug("JS8Call status query failed (assuming not busy): %s", e)
             return False
+
+
+@dataclass(frozen=True)
+class JS8FrequencyObservation:
+    frequency_hz: int
+    offset_hz: int
+    endpoint: tuple[str, int]
+    radio_id: int
+    checked_monotonic: float
+    is_current: Callable[[], bool]
 
 
 class JS8ControlClient(JS8StatusClient):
@@ -132,6 +154,12 @@ class JS8ControlClient(JS8StatusClient):
             return bool(self._software_status.program_is_running("JS8Call"))
         except Exception:
             return False
+
+    @staticmethod
+    def _owns_native_route(client) -> bool:
+        pending = getattr(client, "tx_coordination_pending", None)
+        route = getattr(client, "tx_coordination_route", None)
+        return route is not None or (pending is not None and pending())
 
     def _ensure_net(self) -> bool:
         if js8net is None:
@@ -202,22 +230,42 @@ class JS8ControlClient(JS8StatusClient):
                 return None
         return None
 
-    def set_frequency(self, dial_hz: int, offset_hz: Optional[int] = None) -> bool:
+    def set_frequency_guarded(self, dial_hz: int, offset_hz: Optional[int], before_write) -> bool:
+        return self.set_frequency(dial_hz, offset_hz, before_write=before_write)
+
+    def set_frequency(self, dial_hz: int, offset_hz: Optional[int] = None, *, before_write=None) -> bool:
         """
         Set JS8Call dial (and optional audio offset) using the endpoint-scoped native API.
         """
         dial_hz = int(dial_hz)
         off = int(offset_hz) if offset_hz is not None else 0
+        client = None
+        coordinated = False
         try:
             client = self._native_client()
+            pending = getattr(client, "tx_coordination_pending", None)
+            if pending is not None and pending():
+                return False
+            route = getattr(client, "tx_coordination_route", None)
+            coordinated = route is not None and route.coordinator.requires_command_refresh
             if client.start():
-                client.send("RIG.SET_FREQ", params={"DIAL": dial_hz, "OFFSET": off})
+                kwargs = {"before_write": before_write} if before_write is not None else {}
+                client.send("RIG.SET_FREQ", params={"DIAL": dial_hz, "OFFSET": off}, **kwargs)
                 log.info("JS8ControlClient set dial=%d Hz%s via native API", dial_hz, "" if offset_hz is None else f" offset={off} Hz")
                 return True
+        except JS8ApiCommandHeld:
+            return False
         except Exception as exc:
             log.debug("JS8ControlClient native set_frequency failed; trying js8net fallback: %s", exc)
+        if coordinated or getattr(client, "tx_coordination_route", None) is not None:
+            return False
         try:
             if not self._ensure_net():
+                return False
+            pending = getattr(client, "tx_coordination_pending", None)
+            if pending is not None and pending():
+                return False
+            if before_write is not None and not before_write():
                 return False
             js8net.set_freq(dial_hz, off)
             log.info("JS8ControlClient set dial=%d Hz%s", dial_hz, "" if offset_hz is None else f" offset={off} Hz")
@@ -226,10 +274,59 @@ class JS8ControlClient(JS8StatusClient):
             log.error("JS8ControlClient failed to set frequency: %s", e)
             return False
 
+    def observe_frequency_target(self, radio_id: int, coordinator, resources) -> Optional[JS8FrequencyObservation]:
+        """One released read-only API request on an already-owned connection.
+
+        Never start/reconnect an application, create a socket or use js8net.
+        A fresh RIG.FREQ report is observational evidence, not TX clearance.
+        """
+        from freqinout.core.tx_coordination import TxMode, TxParticipant
+        endpoint = JS8ApiEndpoint(self.host, self._get_port()).normalized()
+        client = JS8ApiClientRegistry.peek(endpoint)
+        if client is None:
+            return None
+        session = client.connection_session
+        route = client.tx_coordination_route
+        def current():
+            return bool(session is not None and client.connection_session is session
+                and JS8ApiClientRegistry.peek(endpoint) is client
+                and (self.host, self._get_port()) == endpoint.key
+                and client.tx_coordination_route is route and route is not None
+                and route.coordinator is coordinator
+                and frozenset(route.resources) == frozenset(resources)
+                and route.participant == TxParticipant(TxMode.JS8, f"{endpoint.host}:{endpoint.port}")
+                and not SoftwareStatusService.cached_endpoint_identity_conflict(*endpoint.key))
+        if not current():
+            return None
+        started = time.monotonic()
+        try:
+            response = client.request("RIG.GET_FREQ", expect_types=("RIG.FREQ",), timeout_s=0.8, require_id=True, before_write=current)
+            finished = time.monotonic()
+            stamp = response.received_monotonic
+            if (not current() or response.connection_session is not session or response.malformed
+                    or response.type != "RIG.FREQ" or not started <= stamp <= finished
+                    or not 0 <= finished - started <= 1.0):
+                return None
+            def integer(key):
+                value = response.params.get(key)
+                if isinstance(value, bool) or value is None:
+                    raise ValueError("Missing numeric observation")
+                number = Decimal(str(value))
+                if not number.is_finite() or not 0 <= number <= 100_000_000_000 or number != number.to_integral_value():
+                    raise ValueError("Invalid numeric observation")
+                return int(number)
+            dial, offset = integer("DIAL"), integer("OFFSET")
+            if dial <= 0 or offset < 0:
+                return None
+            return JS8FrequencyObservation(dial, offset, endpoint.key, radio_id, finished, current)
+        except Exception:
+            return None
+
     def get_frequency(self) -> Optional[int]:
         """
         Return current JS8Call dial frequency in Hz, or None on failure.
         """
+        client = None
         try:
             client = self._native_client()
             if client.start():
@@ -239,6 +336,10 @@ class JS8ControlClient(JS8StatusClient):
                     return freq
         except Exception as exc:
             log.debug("JS8ControlClient native get_frequency failed; trying js8net fallback: %s", exc)
+        # A legacy fallback opens a competing native TCP connection.
+        # Wait for the native client through attach, operation and drain.
+        if self._owns_native_route(client):
+            return None
         try:
             if not self._ensure_net():
                 return None
@@ -255,6 +356,7 @@ class JS8ControlClient(JS8StatusClient):
         """
         Return current JS8Call audio offset in Hz, or None on failure.
         """
+        client = None
         try:
             client = self._native_client()
             if client.start():
@@ -264,6 +366,9 @@ class JS8ControlClient(JS8StatusClient):
                     return offset
         except Exception as exc:
             log.debug("JS8ControlClient native get_offset failed; trying js8net fallback: %s", exc)
+        # A legacy fallback opens a competing native TCP connection.
+        if self._owns_native_route(client):
+            return None
         try:
             if not self._ensure_net():
                 return None
@@ -289,10 +394,21 @@ class JS8ControlClient(JS8StatusClient):
             log.error("JS8ControlClient failed to set offset: %s", e)
             return False
 
+    def set_offset_guarded(self, offset_hz: int, preflight, before_write) -> bool:
+        dial = self.get_frequency()
+        return dial is not None and preflight() is None and self.set_frequency_guarded(dial, offset_hz, before_write)
+
     def stop(self):
         # js8net is process-global and shared by the receive hub, scheduler,
         # and JS8 Net Control. Individual clients must not close it.
         self._net_started = False
+
+
+def varac_connection_in_progress(status: dict) -> bool:
+    return status.get("process_running") is not False and (
+        status.get("connection_active") is True or status.get("connection_attempt_active") is True
+        or status.get("reason") in {"connected", "disconnecting"}
+    )
 
 
 class VarACStatusClient:
@@ -303,11 +419,29 @@ class VarACStatusClient:
     _DB_TRANSFER_ACTIVE_STALE_S = 300.0
     _DB_TRANSFER_SCAN_LIMIT = 64
     _TRANSIENT_EVENT_STALE_S = 300.0
+    _STATUS_CACHE_MAX_BYTES = 65536
+    _STATUS_CACHE_MAX_EVENTS = 512
+    # Conservative whole-event candidates for the state-changing branches
+    # below. Matching entries still take the complete existing parser path.
+    _STATUS_TIMESTAMP_MARKERS = (
+        "STARTING VARAC", "WAITING FOR FREQUENCY TO CLEAR",
+        "INCOMING CONNECTION REQUEST", "NO LUCK.", "QSO SUMMARY:",
+        "DISCONNECTING ", "LOGGING QSO TO DB:", "CONNECTING ",
+        "CONNECTED TO ", "DISCONNECTED FROM ",
+        "FILE SENT. WAITING FOR CONFIRMATION OF RECEIPT",
+        "RECEIVING FILE TRANSFER DATA", "SENDFILE HEADER RECEIVED",
+        "INCOMING FILE PACKET", "CONVERTING FILE", "WRITING FILE TO DISK",
+        "FILE SUCCESSFULLY RECEIVED", "FILE SUCCESSFULLY SENT",
+        " - BROADCAST - ",
+    )
+    _STATUS_TIMESTAMP_PATTERN = re.compile("|".join(re.escape(marker) for marker in _STATUS_TIMESTAMP_MARKERS))
+    _status_default_timestamp_parser = staticmethod(parse_varac_event_timestamp)
 
     def __init__(self, settings: Optional[object] = None) -> None:
         self.settings = settings if settings is not None else SettingsManager()
         self._software_status = SoftwareStatusService(self.settings)
         self._last_status: Dict[str, object] = {}
+        self._status_events_cache = None
         self._last_db_transfer_status: Dict[str, object] = {
             "busy": False,
             "reason": None,
@@ -342,12 +476,44 @@ class VarACStatusClient:
                     events.append(cleaned)
         return events
 
+    _status_default_splitter = _split_events
+
+    def _status_log_events(self, text: str):
+        """Reuse bounded pure preprocessing; all live status evaluation follows."""
+        splitter = self._split_events
+        trusted = (type(text) is str and getattr(splitter, "__func__", None)
+                   is VarACStatusClient._status_default_splitter)
+        cached = getattr(self, "_status_events_cache", None)
+        if trusted and cached is not None and cached[0] == text:
+            return cached[1]
+        raw_events = splitter(text)
+        if (not trusted or len(text) > self._STATUS_CACHE_MAX_BYTES
+                or len(raw_events) > self._STATUS_CACHE_MAX_EVENTS
+                or len(text.encode("utf-8", errors="surrogatepass")) > self._STATUS_CACHE_MAX_BYTES):
+            # Oversized/custom sources retain every split event and evaluate
+            # uppercase lazily; these bounds never truncate examined traffic.
+            return ((raw, raw.upper()) for raw in raw_events)
+        events = tuple((raw, raw.upper()) for raw in raw_events)
+        self._status_events_cache = (text, events)
+        return events
+
+    _status_default_log_events = _status_log_events
+
     def _evaluate_status(self, text: str) -> Dict[str, object]:
         now_local = datetime.datetime.now(datetime.timezone.utc).astimezone()
-        events = self._split_events(text)
+        events = self._status_log_events(text)
         callsign = self._operator_callsign()
+        prefilter_timestamps = (
+            type(text) is str
+            and getattr(self._split_events, "__func__", None) is VarACStatusClient._status_default_splitter
+            and getattr(self._status_log_events, "__func__", None) is VarACStatusClient._status_default_log_events
+            and parse_varac_event_timestamp is VarACStatusClient._status_default_timestamp_parser
+        )
         last_connecting: Optional[datetime.datetime] = None
         last_connected: Optional[datetime.datetime] = None
+        connected_peer = ""
+        connection_active: bool | None = None
+        connection_event_at: Optional[datetime.datetime] = None
         last_disconnected: Optional[datetime.datetime] = None
         last_session_terminal: Optional[datetime.datetime] = None
         last_incoming: Optional[datetime.datetime] = None
@@ -370,17 +536,27 @@ class VarACStatusClient:
             except Exception:
                 return False
 
-        for raw in events:
-            upper = raw.upper()
+        for raw, upper in events:
+            if prefilter_timestamps and VarACStatusClient._STATUS_TIMESTAMP_PATTERN.search(upper) is None:
+                if len(raw) >= 19:
+                    # The result is unused, but ambiguous timestamps still
+                    # participate in the shared date-format preference cache.
+                    observe_varac_timestamp_locale(raw[:19])
+                continue
             ts_val: Optional[datetime.datetime] = (
                 parse_varac_event_timestamp(raw[:19]) if len(raw) >= 19 else None
             )
+            event = upper.partition(" - ")[2] if ts_val is not None else upper
 
             if "STARTING VARAC" in upper:
                 # Reset QSO state for a new app session so stale events in the
                 # tail from previous sessions do not pin busy=True.
                 last_connecting = None
                 last_connected = None
+                last_session_terminal = None
+                connected_peer = ""
+                connection_active = None
+                connection_event_at = None
                 last_disconnected = None
                 last_incoming = None
                 last_no_luck = None
@@ -418,15 +594,25 @@ class VarACStatusClient:
             if "LOGGING QSO TO DB:" in upper:
                 last_session_terminal = ts_val or now_local
                 continue
-            if "CONNECTING " in upper:
+            if event.startswith("CONNECTING "):
                 last_connecting = ts_val or now_local
                 continue
-            if "CONNECTED TO" in upper:
+            if event.startswith("CONNECTED TO "):
                 last_connected = ts_val or now_local
+                if connection_event_at is None or last_connected >= connection_event_at:
+                    connected_peer = event.removeprefix("CONNECTED TO ").strip().partition(" ")[0]
+                    connection_active = True
+                    connection_event_at = last_connected
                 continue
-            if "DISCONNECTED FROM" in upper:
+            if event.startswith("DISCONNECTED FROM "):
                 last_disconnected = ts_val or now_local
                 last_session_terminal = ts_val or now_local
+                disconnected_peer = event.removeprefix("DISCONNECTED FROM ").strip().partition(" ")[0]
+                if (disconnected_peer and (not connected_peer or disconnected_peer == connected_peer)
+                        and (connection_event_at is None or last_disconnected >= connection_event_at)):
+                    connected_peer = disconnected_peer
+                    connection_active = False
+                    connection_event_at = last_disconnected
                 continue
             if "FILE SENT. WAITING FOR CONFIRMATION OF RECEIPT" in upper:
                 last_file_wait = ts_val or now_local
@@ -516,6 +702,10 @@ class VarACStatusClient:
 
         return {
             "busy": busy,
+            "connection_active": connection_active,
+            "connection_attempt_active": connecting_active,
+            "connection_peer": connected_peer,
+            "connection_event_time": connection_event_at.timestamp() if connection_event_at else 0.0,
             "waiting_for_frequency": waiting_for_frequency,
             "reason": reason,
         }
@@ -635,12 +825,18 @@ class VarACStatusClient:
                 "source_available": False,
                 "source_checked_monotonic": 0.0,
             }
+            raw = str(self.settings.get("varac_db_path", "") or "").strip()
+            intended = Path(raw).expanduser() if raw else None
+            if intended is not None and intended.suffix.lower() != ".db":
+                intended = intended / "VarAC.db"
+            self._db_source_observed_path = str(db_path or intended or "")
             self._last_db_transfer_path = ""
             self._last_db_transfer_poll_monotonic = time.monotonic()
             return dict(self._last_db_transfer_status)
 
         now_mono = time.monotonic()
         path_key = str(db_path)
+        self._db_source_observed_path = path_key
         if (
             self._last_db_transfer_path == path_key
             and (now_mono - self._last_db_transfer_poll_monotonic) < self._DB_TRANSFER_POLL_INTERVAL_S
@@ -801,7 +997,7 @@ class VarACStatusClient:
         return self._software_status.cached_varac_process_state(
             str(target), str(self.settings.get("varac_ini_path", "") or ""))
 
-    def get_status(self, *, include_db_transfer: bool = True) -> Dict[str, object]:
+    def get_status(self, *, include_db_transfer: bool = True, require_log: bool = False) -> Dict[str, object]:
         log_paths = self._resolve_log_paths()
         status = {"busy": False, "waiting_for_frequency": False, "reason": None}
         readable = False
@@ -811,7 +1007,7 @@ class VarACStatusClient:
                 # Read tails from available VarAC logs. Main and traffic logs carry
                 # different event types depending on VarAC version/settings.
                 reads = [self._read_tail_checked(p) for p in log_paths]
-                readable = any(ok for _, ok in reads)
+                readable = any(ok and (not require_log or bool(text.strip())) for text, ok in reads)
                 if readable:
                     read_stamp = time.monotonic()
                 text = "\n".join(text for text, ok in reads if ok and text)
@@ -823,17 +1019,33 @@ class VarACStatusClient:
             status["busy"] = True
             if not bool(status.get("waiting_for_frequency")):
                 status["reason"] = db_status.get("reason") or status.get("reason")
+        if include_db_transfer:
+            # Diagnostic evidence from the existing worker's RO connection/query;
+            # log readability alone cannot establish database availability.
+            status.update(db_source_available=db_status.get("source_available"),
+                          db_source_path=getattr(self, "_db_source_observed_path", self._last_db_transfer_path),
+                          db_checked_monotonic=self._last_db_transfer_poll_monotonic)
         status["db_transfer_busy"] = bool(db_status.get("busy"))
         status["db_transfer_active"] = bool(db_status.get("transfer_active"))
         status["db_transfer_cooldown"] = bool(db_status.get("cooldown_active"))
-        if db_status.get("source_available"):
+        if db_status.get("source_available") and not require_log:
             readable = True
             read_stamp = max(read_stamp, float(db_status.get("source_checked_monotonic") or 0.0))
         process = self._reader_process_state()
+        connection = status.get("connection_active")
+        previous_peer = self._last_status.get("connection_peer")
+        previous_event_time = self._last_status.get("connection_event_time", 0.0)
+        if (self._last_status.get("connection_active") is True and process.get("running") is not False
+                and (connection is None or status.get("connection_event_time", 0.0) < previous_event_time
+                     or connection is False and status.get("connection_peer") != previous_peer)):
+            # Losing or rotating a log cannot prove that its link closed.
+            status.update(connection_active=True, connection_peer=previous_peer,
+                          connection_event_time=previous_event_time)
         # Availability is tied to explicitly configured sources only.
         configured = bool(self.settings.get("varac_path", "") or self.settings.get("varac_db_path", ""))
         status.update(process_running=process["running"],
                       process_checked_monotonic=process["checked_monotonic"],
+                      process_identity=process.get("identity"),
                       reader_available=bool(configured and readable),
                       reader_checked_monotonic=read_stamp if configured else 0.0)
         self._last_status = status

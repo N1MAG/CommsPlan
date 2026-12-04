@@ -1,0 +1,3921 @@
+{
+  "version": 1,
+  "status": "reviewed_offline_reference",
+  "coverage_note": "Selected regional facts are available for 50 of 51 target jurisdictions. Whole-state and local examples coexist. No selected fact for WY. The three picker territories have no normalized regional facts.",
+  "geographic_audit": [
+    {
+      "code": "AL",
+      "name": "Alabama",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "AK",
+      "name": "Alaska",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "AZ",
+      "name": "Arizona",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "AR",
+      "name": "Arkansas",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "CA",
+      "name": "California",
+      "target": true,
+      "verified_points": 3,
+      "verified_ranges": 2,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "CO",
+      "name": "Colorado",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 3,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "CT",
+      "name": "Connecticut",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "DE",
+      "name": "Delaware",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 4,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "DC",
+      "name": "District of Columbia",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 4,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "FL",
+      "name": "Florida",
+      "target": true,
+      "verified_points": 3,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "GA",
+      "name": "Georgia",
+      "target": true,
+      "verified_points": 3,
+      "verified_ranges": 0,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "HI",
+      "name": "Hawaii",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "ID",
+      "name": "Idaho",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "IL",
+      "name": "Illinois",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 2,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "IN",
+      "name": "Indiana",
+      "target": true,
+      "verified_points": 0,
+      "verified_ranges": 2,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "IA",
+      "name": "Iowa",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "KS",
+      "name": "Kansas",
+      "target": true,
+      "verified_points": 0,
+      "verified_ranges": 2,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "KY",
+      "name": "Kentucky",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "LA",
+      "name": "Louisiana",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "ME",
+      "name": "Maine",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "MD",
+      "name": "Maryland",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 4,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "MA",
+      "name": "Massachusetts",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "MI",
+      "name": "Michigan",
+      "target": true,
+      "verified_points": 0,
+      "verified_ranges": 2,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "MN",
+      "name": "Minnesota",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "MS",
+      "name": "Mississippi",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "MO",
+      "name": "Missouri",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "MT",
+      "name": "Montana",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "NE",
+      "name": "Nebraska",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "NV",
+      "name": "Nevada",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 1,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "NH",
+      "name": "New Hampshire",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "NJ",
+      "name": "New Jersey",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "NM",
+      "name": "New Mexico",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "NY",
+      "name": "New York",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "NC",
+      "name": "North Carolina",
+      "target": true,
+      "verified_points": 3,
+      "verified_ranges": 0,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "ND",
+      "name": "North Dakota",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "OH",
+      "name": "Ohio",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "OK",
+      "name": "Oklahoma",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "OR",
+      "name": "Oregon",
+      "target": true,
+      "verified_points": 2,
+      "verified_ranges": 2,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "PA",
+      "name": "Pennsylvania",
+      "target": true,
+      "verified_points": 0,
+      "verified_ranges": 1,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "RI",
+      "name": "Rhode Island",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "SC",
+      "name": "South Carolina",
+      "target": true,
+      "verified_points": 3,
+      "verified_ranges": 0,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "SD",
+      "name": "South Dakota",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "TN",
+      "name": "Tennessee",
+      "target": true,
+      "verified_points": 3,
+      "verified_ranges": 0,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "TX",
+      "name": "Texas",
+      "target": true,
+      "verified_points": 0,
+      "verified_ranges": 5,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "UT",
+      "name": "Utah",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 1,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "VT",
+      "name": "Vermont",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 0,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "VA",
+      "name": "Virginia",
+      "target": true,
+      "verified_points": 3,
+      "verified_ranges": 4,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "WA",
+      "name": "Washington",
+      "target": true,
+      "verified_points": 6,
+      "verified_ranges": 3,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "WV",
+      "name": "West Virginia",
+      "target": true,
+      "verified_points": 3,
+      "verified_ranges": 4,
+      "verified_reference_extent": "partial_only"
+    },
+    {
+      "code": "WI",
+      "name": "Wisconsin",
+      "target": true,
+      "verified_points": 1,
+      "verified_ranges": 2,
+      "verified_reference_extent": "includes_whole_jurisdiction"
+    },
+    {
+      "code": "WY",
+      "name": "Wyoming",
+      "target": true,
+      "verified_points": 0,
+      "verified_ranges": 0,
+      "verified_reference_extent": "no_verified_regional_facts"
+    },
+    {
+      "code": "PR",
+      "name": "Puerto Rico",
+      "target": false,
+      "verified_points": 0,
+      "verified_ranges": 0,
+      "verified_reference_extent": "no_verified_regional_facts"
+    },
+    {
+      "code": "VI",
+      "name": "U.S. Virgin Islands",
+      "target": false,
+      "verified_points": 0,
+      "verified_ranges": 0,
+      "verified_reference_extent": "no_verified_regional_facts"
+    },
+    {
+      "code": "GU",
+      "name": "Guam",
+      "target": false,
+      "verified_points": 0,
+      "verified_ranges": 0,
+      "verified_reference_extent": "no_verified_regional_facts"
+    }
+  ],
+  "sources": [
+    {
+      "key": "ccarc-2m",
+      "label": "Colorado Council of Amateur Radio Clubs 2m plan",
+      "url": "https://coordination.ccarc.net/cgi-bin/ccarc/fcpub?BAND=144&OPT=FUP",
+      "checked": "2026-12-01",
+      "revision": "C (approved 2022-04-23)",
+      "coverage_urls": [
+        "https://www.ccarc.net/frequency-use-plans/"
+      ]
+    },
+    {
+      "key": "ccarc-70cm",
+      "label": "Colorado Council of Amateur Radio Clubs 70cm plan",
+      "url": "https://coordination.ccarc.net/cgi-bin/ccarc/fcpub?BAND=440&OPT=FUP",
+      "checked": "2026-12-01",
+      "revision": "F (approved 2022-04-23)",
+      "coverage_urls": [
+        "https://www.ccarc.net/frequency-use-plans/"
+      ]
+    },
+    {
+      "key": "tasma-2m",
+      "label": "Two Meter Area Spectrum Management Association 2m plan",
+      "url": "https://www.tasma.org/wp-content/uploads/2025/08/Band-Plan_02Aug2025docx.pdf",
+      "checked": "2026-12-01",
+      "revision": "2025-08-02",
+      "coverage_urls": [
+        "https://www.tasma.org/coordination/tasma-coordination-area/"
+      ]
+    },
+    {
+      "key": "txvhffm-2m",
+      "label": "Texas VHF-FM Society 2m plan",
+      "url": "https://www.txvhffm.org/coordination/bandplan.php",
+      "checked": "2026-12-01",
+      "revision": "Revised 2011-08-06; last updated 2012-01-15",
+      "coverage_urls": [
+        "https://www.txvhffm.org/"
+      ]
+    },
+    {
+      "key": "txvhffm-70cm",
+      "label": "Texas VHF-FM Society 70cm plan",
+      "url": "https://www.txvhffm.org/coordination/bandplan.php",
+      "checked": "2026-12-01",
+      "revision": "Last updated 2007-06-03",
+      "coverage_urls": [
+        "https://www.txvhffm.org/"
+      ]
+    },
+    {
+      "key": "wwara-2m",
+      "label": "Western Washington Amateur Relay Association 2m plan",
+      "url": "https://www.wwara.org/wp-content/uploads/2024/02/WWARA-2m-Band-Plan-20240225Publish-1.pdf",
+      "checked": "2026-12-01",
+      "revision": "Narrowband changes approved April 2023; PDF revision label Unknown",
+      "coverage_urls": [
+        "https://www.wwara.org/documents/wwara-coordination-policies/"
+      ]
+    },
+    {
+      "key": "wwara-70cm",
+      "label": "Western Washington Amateur Relay Association 70cm plan",
+      "url": "https://www.wwara.org/wp-content/uploads/2020/11/WWARA-70cm-Band-20201123.pdf",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": [
+        "https://www.wwara.org/documents/wwara-coordination-policies/",
+        "https://www.wwara.org/documents/70cmbandplan/"
+      ]
+    },
+    {
+      "key": "orrc-vhf-uhf",
+      "label": "Oregon Region Relay Council VHF/UHF plans",
+      "url": "https://www.orrc.org/docs/docOrrcPolicyProc.pdf",
+      "checked": "2026-12-01",
+      "revision": "2008-06-08 printed 2m/1.25m/70cm appendix pages",
+      "coverage_urls": [
+        "https://www.orrc.org/docs/docOrrcByLaws.pdf#page=1",
+        "https://www.orrc.org/"
+      ]
+    },
+    {
+      "key": "ccarc-fl-simplex",
+      "label": "Citrus County Amateur Radio Club frequencies",
+      "url": "https://www.citrusham.org/citrusham/freq.htm",
+      "checked": "2026-12-01",
+      "revision": "04/10/25 (publisher page update as printed)",
+      "coverage_urls": [
+        "https://www.citrusham.org/citrusham/freq.htm"
+      ]
+    },
+    {
+      "key": "lcares-2023",
+      "label": "Lake County ARES frequency plan",
+      "url": "https://k4fc.org/wp-content/uploads/2023/01/Frequencyplan-01-2023.pdf",
+      "checked": "2026-12-01",
+      "revision": "Effective January 2023 (publisher link)",
+      "coverage_urls": [
+        "https://k4fc.org/lara-repeaters"
+      ]
+    },
+    {
+      "key": "ilra-band-plan",
+      "label": "Illinois Repeater Association band plan",
+      "url": "https://www.ilra.net/Band-Plan-2006.html",
+      "checked": "2026-12-01",
+      "revision": "2006-07-23",
+      "coverage_urls": [
+        "https://ilra.net/index.html",
+        "https://ilra.net/coordpp.html"
+      ]
+    },
+    {
+      "key": "war-wisconsin",
+      "label": "Wisconsin Association of Repeaters band plan",
+      "url": "https://wi-repeaters.org/forms/WAR-Bandplan-Revised-2019.pdf",
+      "checked": "2026-12-01",
+      "revision": "December 2018",
+      "coverage_urls": [
+        "https://wi-repeaters.org/forms/WAR-Bandplan-Revised-2019.pdf#page=1",
+        "https://wi-ra.org/wp-content/themes/wra-child/assets/docs/wisconsin-band-plan.pdf#page=1"
+      ]
+    },
+    {
+      "key": "tmarc-band-plan",
+      "label": "The Mid-Atlantic Repeater Council band plans",
+      "url": "https://www.tmarc.org/docs/bandplan.html",
+      "checked": "2026-12-01",
+      "revision": "Last listed revision 2021-06-24 (220 MHz correction); 2020-07-10 and 2019-03-31 substantive revisions",
+      "coverage_urls": [
+        "https://www.tmarc.org/",
+        "https://tmarc.org/docs/TMARC_By-Laws.pdf#page=1"
+      ]
+    },
+    {
+      "key": "arc-al-fm-simplex",
+      "label": "Alabama Repeater Council FM simplex frequencies",
+      "url": "https://www.alabamarepeatercouncil.org/other/fmsimplex/",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "mara-ak-local",
+      "label": "Matanuska Amateur Radio Association local operating page",
+      "url": "https://kl7jfu.com/nets/",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": [
+        "https://kl7jfu.com/wp-content/uploads/2024/09/MARA-October-2024.pdf#page=11"
+      ]
+    },
+    {
+      "key": "cochise-races-az",
+      "label": "Cochise County RACES operating frequencies",
+      "url": "https://k7rdg.org/RACESManual/Appendix%2007%20Frequencies.pdf#page=1",
+      "checked": "2026-12-01",
+      "revision": "As of 2026-01-03",
+      "coverage_urls": []
+    },
+    {
+      "key": "w5ola-ar-simplex",
+      "label": "Two Rivers Amateur Radio Group local simplex plan",
+      "url": "https://w5ola.org/helpful-info/tactical-simplex-frequencies/",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "ct-ares-region3",
+      "label": "Connecticut ARES Region 3 radio communication plan",
+      "url": "https://www.ctares-region3.org/app/download/971020847/Region%2B3%2BARES%2B-%2BICS%2B205%2B-%2BJune%2B2023%2B.pdf#page=2",
+      "checked": "2026-12-01",
+      "revision": "Prepared 2023-06-01",
+      "coverage_urls": []
+    },
+    {
+      "key": "sera-2m-fup",
+      "label": "Southeastern Repeater Association 2m frequency-use plan",
+      "url": "https://sera.org/wp-content/uploads/2016/11/sera-fup-144.pdf#page=1",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": [
+        "https://sera.org/wp-content/uploads/2024/07/SERA-CPG-Rev-06-09-2024.pdf#page=1",
+        "https://sera.org/home/sera-districts/"
+      ]
+    },
+    {
+      "key": "gwinnett-ares-ga",
+      "label": "Gwinnett County ARES frequency list",
+      "url": "https://gwinnettares.org/about-gwinnett-ares/frequencies/",
+      "checked": "2026-12-01",
+      "revision": "Updated 2025-03-25",
+      "coverage_urls": []
+    },
+    {
+      "key": "earc-oahu-simplex",
+      "label": "Emergency Amateur Radio Club Oahu simplex plan",
+      "url": "https://www.qsl.net/earc/simplex.html",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "idaho-ares-guide",
+      "label": "Idaho ARES member guidebook",
+      "url": "https://www.idahoares.info/_downloads/guides/ARES%20Member%20Guidebook.pdf#page=26",
+      "checked": "2026-12-01",
+      "revision": "2016-10-04, chapter 4",
+      "coverage_urls": []
+    },
+    {
+      "key": "irc-in-band-plan",
+      "label": "Indiana Repeater Council band plan",
+      "url": "https://www.ircinc.org/?page_id=390",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "dmraa-polkiowa",
+      "label": "Des Moines Radio Amateur Association frequency guide",
+      "url": "https://dmraa.com/wp-content/uploads/2022/05/DMRAA-Freq-Guide-June-2022-1.pdf#page=1",
+      "checked": "2026-12-01",
+      "revision": "June 2022 edition, updated 2022-05-26",
+      "coverage_urls": []
+    },
+    {
+      "key": "krc-ks-2m",
+      "label": "Kansas Repeater Council 2m band plan",
+      "url": "https://kansasrepeater.org/2-meter-band-plan/",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "lcarc-la-band-plan",
+      "label": "Louisiana Council of Amateur Radio Clubs band plan",
+      "url": "https://www.lacouncil.net/band-plan/",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "maine-ares-appendix",
+      "label": "Maine ARES emergency simplex assignments",
+      "url": "https://www.qsl.net/maineares/aresplan.pdf#page=19",
+      "checked": "2026-12-01",
+      "revision": "Revision 5, 2010-09-16",
+      "coverage_urls": []
+    },
+    {
+      "key": "ema-arrl-simplex",
+      "label": "ARRL Eastern Massachusetts simplex guide",
+      "url": "https://ema.arrl.org/simplex-frequencies-available-for-use-in-ema/",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "marc-mi-band-plan",
+      "label": "Michigan Area Repeater Council band plans",
+      "url": "https://www.miarc.com/bandplan.html",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "mrc-mn-fm-simplex",
+      "label": "Minnesota Repeater Council FM simplex guide",
+      "url": "https://www.mrc.gen.mn.us/010902/FMSIMP.htm",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "ares-mo-section-plan",
+      "label": "Missouri Section ARES communications handbook",
+      "url": "https://ares-mo.org/wp-content/uploads/2024/10/Missouri-Section-Communications-Plan-and-Handbook.pdf#page=15",
+      "checked": "2026-12-01",
+      "revision": "Released October 2024",
+      "coverage_urls": []
+    },
+    {
+      "key": "ccarc-mt-ares",
+      "label": "Capital City Amateur Radio Club county frequency plan",
+      "url": "https://www.n7rb.org/ares",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "ne-arrl-lincoln-op",
+      "label": "ARRL Nebraska Section Lincoln-area simplex listing",
+      "url": "https://www.arrlne.org/nets",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "snrc-nv-band-plan",
+      "label": "Southern Nevada Repeater Council band plan",
+      "url": "https://snrc.us/band-plan/",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "gmares-nh-frequency-plan",
+      "label": "Greater Manchester ARES communications plan",
+      "url": "https://nhradio.org/gmares/communications-plan/frequencies.html",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "nparc-nj-club-frequency",
+      "label": "New Providence Amateur Radio Club operating frequency",
+      "url": "https://www.nparc.org/clubinfo.html",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "hdarc-nm-local",
+      "label": "High Desert Amateur Radio Club local frequencies",
+      "url": "https://www.nm5hd.org/resources/local-repeaters",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "rara-ny-vhf",
+      "label": "Rochester Amateur Radio Association operating page",
+      "url": "https://www.rochesterham.org/operating.htm",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "k4ogb-nc-simplex",
+      "label": "Stanly County Amateur Radio Club simplex activity page",
+      "url": "https://k4ogb.org/Net%20Info.htm",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "jarc-nd-local",
+      "label": "Jamestown Amateur Radio Club local simplex activity",
+      "url": "https://jarcnd.com/",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "union-ares-oh-217a",
+      "label": "Union County ARES communications resource worksheet",
+      "url": "https://ares.unioncountyohio.us/sites/default/files/2025-02/UCARES_Form_217a.pdf#page=1",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "central-ok-ares-simplex",
+      "label": "Central Oklahoma ARES operating frequencies",
+      "url": "https://www.qsl.net/centralokares/opsfreqs.htm",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "wprc-pa-spectrum",
+      "label": "Western Pennsylvania Repeater Council spectrum plan",
+      "url": "https://www.wprcinfo.org/spectrum.htm",
+      "checked": "2026-12-01",
+      "revision": "Amended 2024-03-01",
+      "coverage_urls": [
+        "https://www.wprcinfo.org/",
+        "https://www.wprcinfo.org/coord.htm"
+      ]
+    },
+    {
+      "key": "westerly-ri-amateur",
+      "label": "Westerly Amateur Radio Team municipal reference",
+      "url": "https://westerlyri.gov/592/Westerly-Amateur-Radio-Team",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "sc-ares-tactical",
+      "label": "South Carolina ARES/RACES tactical communications guide",
+      "url": "https://ares-sc.org/wp-content/uploads/2024/08/SC-ARES-Tactical-plan-V4.7e.pdf#page=8",
+      "checked": "2026-12-01",
+      "revision": "Version 4.7e",
+      "coverage_urls": []
+    },
+    {
+      "key": "parc-sd-emergency",
+      "label": "Pierre Amateur Radio Club coordinated emergency plan",
+      "url": "https://sdhams.com/parc-emergency-plan/",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "wcarc-tn-frequencies",
+      "label": "White County Amateur Radio Club frequencies",
+      "url": "https://whitecountyarc.org/frequencies/",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "uvhfs-ut-band-plan",
+      "label": "Utah VHF Society band plans",
+      "url": "https://utahvhfs.org/bandplan1.html",
+      "checked": "2026-12-01",
+      "revision": "Unknown",
+      "coverage_urls": []
+    },
+    {
+      "key": "ranv-vt-club-news",
+      "label": "Radio Amateurs of Northern Vermont newsletter",
+      "url": "https://www.ranv.org/news/ranv2603.pdf#page=5",
+      "checked": "2026-12-01",
+      "revision": "March 2026 issue",
+      "coverage_urls": []
+    }
+  ],
+  "frequencies": [
+    {
+      "key": "ccarc-2m-146400000-146595000",
+      "source_key": "ccarc-2m",
+      "label": "Colorado 2m channelized voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "CO"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Channelized voice simplex",
+      "frequency_semantics": "published_channelized_span",
+      "source_locator": "Colorado 144 MHz frequency-use table",
+      "coverage": "Colorado",
+      "geography": [
+        {
+          "region_code": "CO",
+          "extent": "whole_jurisdiction",
+          "area": "Colorado"
+        }
+      ],
+      "notes": "Coverage includes Colorado. Publisher revision C (approved 2022-04-23). The range describes the publisher's channelized segment. The publisher does not coordinate its channelized simplex entries.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 146400000,
+      "upper_hz": 146595000
+    },
+    {
+      "key": "ccarc-2m-147405000-147585000",
+      "source_key": "ccarc-2m",
+      "label": "Colorado 2m channelized voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "CO"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Channelized voice simplex",
+      "frequency_semantics": "published_channelized_span",
+      "source_locator": "Colorado 144 MHz frequency-use table",
+      "coverage": "Colorado",
+      "geography": [
+        {
+          "region_code": "CO",
+          "extent": "whole_jurisdiction",
+          "area": "Colorado"
+        }
+      ],
+      "notes": "Coverage includes Colorado. Publisher revision C (approved 2022-04-23). The range describes the publisher's channelized segment. The publisher does not coordinate its channelized simplex entries.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 147405000,
+      "upper_hz": 147585000
+    },
+    {
+      "key": "ccarc-70cm-440700000-441275000",
+      "source_key": "ccarc-70cm",
+      "label": "Colorado 70cm channelized mixed-mode simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "CO"
+      ],
+      "band": "70CM",
+      "mode": "FM/C4FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Channelized mixed-mode simplex",
+      "frequency_semantics": "published_channel_dial_span",
+      "source_locator": "Colorado 440 MHz frequency-use table",
+      "coverage": "Colorado",
+      "geography": [
+        {
+          "region_code": "CO",
+          "extent": "whole_jurisdiction",
+          "area": "Colorado"
+        }
+      ],
+      "notes": "Coverage includes Colorado. Publisher revision F (approved 2022-04-23). The table gives the span of channel dial frequencies. The source segment lists wide or narrow analog FM and C4FM.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 440700000,
+      "upper_hz": 441275000
+    },
+    {
+      "key": "ccarc-70cm-446250000",
+      "source_key": "ccarc-70cm",
+      "label": "Colorado 70cm listed mixed-mode simplex point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "CO"
+      ],
+      "band": "70CM",
+      "mode": "FM/C4FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed mixed-mode simplex point",
+      "frequency_semantics": "listed_dial_frequency",
+      "source_locator": "440SMPLX frequency table",
+      "coverage": "Colorado",
+      "geography": [
+        {
+          "region_code": "CO",
+          "extent": "whole_jurisdiction",
+          "area": "Colorado"
+        }
+      ],
+      "notes": "Coverage includes Colorado. Publisher revision F (approved 2022-04-23). This is an explicitly listed dial frequency. Regional simplex allocation without CCARC coordination. The source segment lists wide or narrow analog FM and C4FM.",
+      "resource_kind": "simplex",
+      "frequency_hz": 446250000
+    },
+    {
+      "key": "ccarc-70cm-446000000",
+      "source_key": "ccarc-70cm",
+      "label": "Colorado 70cm national calling point in a local mixed-mode simplex table",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "CO"
+      ],
+      "band": "70CM",
+      "mode": "FM/C4FM",
+      "application": "",
+      "purpose": "Calling",
+      "collection": "regional",
+      "meaning": "National calling point in a local mixed-mode simplex table",
+      "frequency_semantics": "listed_dial_frequency",
+      "source_locator": "440SMPLX frequency table",
+      "coverage": "Colorado",
+      "geography": [
+        {
+          "region_code": "CO",
+          "extent": "whole_jurisdiction",
+          "area": "Colorado"
+        }
+      ],
+      "notes": "Coverage includes Colorado. Publisher revision F (approved 2022-04-23). This is an explicitly listed dial frequency. Supplementary provenance for the existing national point. The local parent segment explicitly lists multiple modes. The source segment lists wide or narrow analog FM and C4FM.",
+      "resource_kind": "simplex",
+      "frequency_hz": 446000000,
+      "corroborates_key": "arrl-70cm-fm-simplex"
+    },
+    {
+      "key": "tasma-2m-144310000-144375000",
+      "source_key": "tasma-2m",
+      "label": "Southern California 2m unchannelized simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "CA"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Unchannelized simplex",
+      "frequency_semantics": "published_unchannelized_bounds",
+      "source_locator": "PDF pages 1 and 3, BASICS/simplex table",
+      "coverage": "TASMA Southern California coordination area (published boundary) (partial coverage)",
+      "geography": [
+        {
+          "region_code": "CA",
+          "extent": "partial_jurisdiction",
+          "area": "TASMA Southern California coordination area (published boundary)"
+        }
+      ],
+      "notes": "Coverage includes TASMA Southern California coordination area (published boundary) (partial coverage). Publisher revision 2025-08-02. The published span is unchannelized.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 144310000,
+      "upper_hz": 144375000
+    },
+    {
+      "key": "tasma-2m-144405000-144490000",
+      "source_key": "tasma-2m",
+      "label": "Southern California 2m unchannelized simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "CA"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Unchannelized simplex",
+      "frequency_semantics": "published_unchannelized_bounds",
+      "source_locator": "PDF pages 1 and 3, BASICS/simplex table",
+      "coverage": "TASMA Southern California coordination area (published boundary) (partial coverage)",
+      "geography": [
+        {
+          "region_code": "CA",
+          "extent": "partial_jurisdiction",
+          "area": "TASMA Southern California coordination area (published boundary)"
+        }
+      ],
+      "notes": "Coverage includes TASMA Southern California coordination area (published boundary) (partial coverage). Publisher revision 2025-08-02. The published span is unchannelized.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 144405000,
+      "upper_hz": 144490000
+    },
+    {
+      "key": "tasma-2m-145555000",
+      "source_key": "tasma-2m",
+      "label": "Southern California 2m listed simplex point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "CA"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "PDF page 1, itinerant simplex list",
+      "coverage": "TASMA Southern California coordination area (published boundary) (partial coverage)",
+      "geography": [
+        {
+          "region_code": "CA",
+          "extent": "partial_jurisdiction",
+          "area": "TASMA Southern California coordination area (published boundary)"
+        }
+      ],
+      "notes": "Coverage includes TASMA Southern California coordination area (published boundary) (partial coverage). Publisher revision 2025-08-02. This frequency has an explicit simplex listing. TASMA lists these separately from auxiliary and repeater uses.",
+      "resource_kind": "simplex",
+      "frequency_hz": 145555000
+    },
+    {
+      "key": "tasma-2m-146445000",
+      "source_key": "tasma-2m",
+      "label": "Southern California 2m listed simplex point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "CA"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "PDF page 1, itinerant simplex list",
+      "coverage": "TASMA Southern California coordination area (published boundary) (partial coverage)",
+      "geography": [
+        {
+          "region_code": "CA",
+          "extent": "partial_jurisdiction",
+          "area": "TASMA Southern California coordination area (published boundary)"
+        }
+      ],
+      "notes": "Coverage includes TASMA Southern California coordination area (published boundary) (partial coverage). Publisher revision 2025-08-02. This frequency has an explicit simplex listing. TASMA lists these separately from auxiliary and repeater uses.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146445000
+    },
+    {
+      "key": "tasma-2m-146520000",
+      "source_key": "tasma-2m",
+      "label": "Southern California 2m calling point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "CA"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Calling",
+      "collection": "regional",
+      "meaning": "Calling point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "PDF page 1, itinerant simplex list",
+      "coverage": "TASMA Southern California coordination area (published boundary) (partial coverage)",
+      "geography": [
+        {
+          "region_code": "CA",
+          "extent": "partial_jurisdiction",
+          "area": "TASMA Southern California coordination area (published boundary)"
+        }
+      ],
+      "notes": "Coverage includes TASMA Southern California coordination area (published boundary) (partial coverage). Publisher revision 2025-08-02. This frequency has an explicit simplex listing. TASMA lists these separately from auxiliary and repeater uses.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146520000,
+      "corroborates_key": "arrl-2m-fm-calling"
+    },
+    {
+      "key": "txvhffm-2m-145500000-145800000",
+      "source_key": "txvhffm-2m",
+      "label": "Texas 2m simplex and experimental use",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "TX"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Simplex and experimental use",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "148 MHz Band Plan",
+      "coverage": "Texas",
+      "geography": [
+        {
+          "region_code": "TX",
+          "extent": "whole_jurisdiction",
+          "area": "Texas"
+        }
+      ],
+      "notes": "Coverage includes Texas. Publisher revision Revised 2011-08-06; last updated 2012-01-15. The table provides the segment bounds. The row does not specify modulation or an inclusive edge rule. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 145500000,
+      "upper_hz": 145800000
+    },
+    {
+      "key": "txvhffm-2m-146400000-146600000",
+      "source_key": "txvhffm-2m",
+      "label": "Texas 2m simplex segment",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "TX"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Simplex segment",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "148 MHz Band Plan",
+      "coverage": "Texas",
+      "geography": [
+        {
+          "region_code": "TX",
+          "extent": "whole_jurisdiction",
+          "area": "Texas"
+        }
+      ],
+      "notes": "Coverage includes Texas. Publisher revision Revised 2011-08-06; last updated 2012-01-15. The table provides the segment bounds. The row does not specify modulation or an inclusive edge rule. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 146400000,
+      "upper_hz": 146600000
+    },
+    {
+      "key": "txvhffm-2m-147400000-147600000",
+      "source_key": "txvhffm-2m",
+      "label": "Texas 2m simplex segment",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "TX"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Simplex segment",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "148 MHz Band Plan",
+      "coverage": "Texas",
+      "geography": [
+        {
+          "region_code": "TX",
+          "extent": "whole_jurisdiction",
+          "area": "Texas"
+        }
+      ],
+      "notes": "Coverage includes Texas. Publisher revision Revised 2011-08-06; last updated 2012-01-15. The table provides the segment bounds. The row does not specify modulation or an inclusive edge rule. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 147400000,
+      "upper_hz": 147600000
+    },
+    {
+      "key": "txvhffm-70cm-441025000-441075000",
+      "source_key": "txvhffm-70cm",
+      "label": "Texas 70cm narrowband voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "TX"
+      ],
+      "band": "70CM",
+      "mode": "NBFM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Narrowband voice simplex",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "440 to 450 MHz Band Plan, simplex and note 1",
+      "coverage": "Texas",
+      "geography": [
+        {
+          "region_code": "TX",
+          "extent": "whole_jurisdiction",
+          "area": "Texas"
+        }
+      ],
+      "notes": "Coverage includes Texas. Publisher revision Last updated 2007-06-03. The table provides the segment bounds. Publisher specifies 25 kHz spacing for NBFM unless noted.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 441025000,
+      "upper_hz": 441075000
+    },
+    {
+      "key": "txvhffm-70cm-446025000-446075000",
+      "source_key": "txvhffm-70cm",
+      "label": "Texas 70cm narrowband voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "TX"
+      ],
+      "band": "70CM",
+      "mode": "NBFM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Narrowband voice simplex",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "440 to 450 MHz Band Plan, simplex and note 1",
+      "coverage": "Texas",
+      "geography": [
+        {
+          "region_code": "TX",
+          "extent": "whole_jurisdiction",
+          "area": "Texas"
+        }
+      ],
+      "notes": "Coverage includes Texas. Publisher revision Last updated 2007-06-03. The table provides the segment bounds. Publisher specifies 25 kHz spacing for NBFM unless noted.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 446025000,
+      "upper_hz": 446075000
+    },
+    {
+      "key": "wwara-2m-146520000-146580000",
+      "source_key": "wwara-2m",
+      "label": "Western Washington 2m simplex segment with specific listed points",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "WA"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Simplex segment with specific listed points",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "PDF page 4, FM simplex section",
+      "coverage": "WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary (partial coverage)",
+      "geography": [
+        {
+          "region_code": "WA",
+          "extent": "partial_jurisdiction",
+          "area": "WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary"
+        }
+      ],
+      "notes": "Coverage includes WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary (partial coverage). Publisher revision Narrowband changes approved April 2023; PDF revision label Unknown. The table provides the segment bounds. The publisher identifies April 2023 as the narrowband change approval month. The PDF revision is unknown. The same table lists 146.520, 146.540, 146.560 and 146.580 MHz. Preserve its point-versus-span distinction.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 146520000,
+      "upper_hz": 146580000
+    },
+    {
+      "key": "wwara-2m-146540000",
+      "source_key": "wwara-2m",
+      "label": "Western Washington 2m listed simplex point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "WA"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "PDF page 4, FM simplex section",
+      "coverage": "WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary (partial coverage)",
+      "geography": [
+        {
+          "region_code": "WA",
+          "extent": "partial_jurisdiction",
+          "area": "WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary"
+        }
+      ],
+      "notes": "Coverage includes WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary (partial coverage). Publisher revision Narrowband changes approved April 2023; PDF revision label Unknown. This frequency has an explicit simplex listing. The publisher identifies April 2023 as the narrowband change approval month. The PDF revision is unknown.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146540000
+    },
+    {
+      "key": "wwara-2m-146560000",
+      "source_key": "wwara-2m",
+      "label": "Western Washington 2m listed simplex point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "WA"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "PDF page 4, FM simplex section",
+      "coverage": "WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary (partial coverage)",
+      "geography": [
+        {
+          "region_code": "WA",
+          "extent": "partial_jurisdiction",
+          "area": "WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary"
+        }
+      ],
+      "notes": "Coverage includes WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary (partial coverage). Publisher revision Narrowband changes approved April 2023; PDF revision label Unknown. This frequency has an explicit simplex listing. The publisher identifies April 2023 as the narrowband change approval month. The PDF revision is unknown.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146560000
+    },
+    {
+      "key": "wwara-70cm-446000000",
+      "source_key": "wwara-70cm",
+      "label": "Western Washington 70cm national simplex calling point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "WA"
+      ],
+      "band": "70CM",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Calling",
+      "collection": "regional",
+      "meaning": "National simplex calling point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "PDF page 33, band segment/use row",
+      "coverage": "WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary (partial coverage)",
+      "geography": [
+        {
+          "region_code": "WA",
+          "extent": "partial_jurisdiction",
+          "area": "WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary"
+        }
+      ],
+      "notes": "Coverage includes WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary (partial coverage). Publisher revision Unknown. This frequency has an explicit simplex listing. The publisher presents an older plan in a newer format. The revision date is unknown.",
+      "resource_kind": "simplex",
+      "frequency_hz": 446000000,
+      "corroborates_key": "arrl-70cm-fm-simplex"
+    },
+    {
+      "key": "wwara-70cm-445825000",
+      "source_key": "wwara-70cm",
+      "label": "Western Washington 70cm shared public-service simplex point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "WA"
+      ],
+      "band": "70CM",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Shared public-service simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "PDF pages 32–33, use annotation",
+      "coverage": "WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary (partial coverage)",
+      "geography": [
+        {
+          "region_code": "WA",
+          "extent": "partial_jurisdiction",
+          "area": "WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary"
+        }
+      ],
+      "notes": "Coverage includes WWARA Western Washington coordination area, west of Cascade crest and within the published southern boundary (partial coverage). Publisher revision Unknown. This frequency has an explicit simplex listing. The publisher presents an older plan in a newer format. The revision date is unknown. The table is a frequency-use chart and lists W/N capability. The selected row does not name an emission mode. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "simplex",
+      "frequency_hz": 445825000
+    },
+    {
+      "key": "orrc-vhf-uhf-146420000-146600000",
+      "source_key": "orrc-vhf-uhf",
+      "label": "ORRC 2m open-use segment",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "OR",
+        "WA"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Open-use segment",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "PDF page 9, 2m appendix",
+      "coverage": "Oregon. Southwest Washington within the published ORRC boundary (partial coverage)",
+      "geography": [
+        {
+          "region_code": "OR",
+          "extent": "whole_jurisdiction",
+          "area": "Oregon"
+        },
+        {
+          "region_code": "WA",
+          "extent": "partial_jurisdiction",
+          "area": "Southwest Washington within the published ORRC boundary"
+        }
+      ],
+      "notes": "Coverage includes Oregon. Southwest Washington within the published ORRC boundary (partial coverage). Publisher revision 2008-06-08 printed 2m/1.25m/70cm appendix pages. The table provides the segment bounds. This dated appendix records the plan as published. Check with ORRC for any updates. Open use is the publisher's category. Retain the range and keep modulation unspecified. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 146420000,
+      "upper_hz": 146600000
+    },
+    {
+      "key": "orrc-vhf-uhf-147400000-147580000",
+      "source_key": "orrc-vhf-uhf",
+      "label": "ORRC 2m open-use segment",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "OR",
+        "WA"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Open-use segment",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "PDF page 9, 2m appendix",
+      "coverage": "Oregon. Southwest Washington within the published ORRC boundary (partial coverage)",
+      "geography": [
+        {
+          "region_code": "OR",
+          "extent": "whole_jurisdiction",
+          "area": "Oregon"
+        },
+        {
+          "region_code": "WA",
+          "extent": "partial_jurisdiction",
+          "area": "Southwest Washington within the published ORRC boundary"
+        }
+      ],
+      "notes": "Coverage includes Oregon. Southwest Washington within the published ORRC boundary (partial coverage). Publisher revision 2008-06-08 printed 2m/1.25m/70cm appendix pages. The table provides the segment bounds. This dated appendix records the plan as published. Check with ORRC for any updates. Open use is the publisher's category. Retain the range and keep modulation unspecified. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 147400000,
+      "upper_hz": 147580000
+    },
+    {
+      "key": "orrc-vhf-uhf-223420000",
+      "source_key": "orrc-vhf-uhf",
+      "label": "ORRC 1.25m listed shared simplex point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "OR",
+        "WA"
+      ],
+      "band": "1.25M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed shared simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "PDF page 10, 1.25m appendix",
+      "coverage": "Oregon. Southwest Washington within the published ORRC boundary (partial coverage)",
+      "geography": [
+        {
+          "region_code": "OR",
+          "extent": "whole_jurisdiction",
+          "area": "Oregon"
+        },
+        {
+          "region_code": "WA",
+          "extent": "partial_jurisdiction",
+          "area": "Southwest Washington within the published ORRC boundary"
+        }
+      ],
+      "notes": "Coverage includes Oregon. Southwest Washington within the published ORRC boundary (partial coverage). Publisher revision 2008-06-08 printed 2m/1.25m/70cm appendix pages. This frequency has an explicit simplex listing. This dated appendix records the plan as published. Check with ORRC for any updates. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "simplex",
+      "frequency_hz": 223420000
+    },
+    {
+      "key": "orrc-vhf-uhf-441550000",
+      "source_key": "orrc-vhf-uhf",
+      "label": "ORRC 70cm listed voice simplex point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "OR",
+        "WA"
+      ],
+      "band": "70CM",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed voice simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "PDF page 10, 70cm appendix",
+      "coverage": "Oregon. Southwest Washington within the published ORRC boundary (partial coverage)",
+      "geography": [
+        {
+          "region_code": "OR",
+          "extent": "whole_jurisdiction",
+          "area": "Oregon"
+        },
+        {
+          "region_code": "WA",
+          "extent": "partial_jurisdiction",
+          "area": "Southwest Washington within the published ORRC boundary"
+        }
+      ],
+      "notes": "Coverage includes Oregon. Southwest Washington within the published ORRC boundary (partial coverage). Publisher revision 2008-06-08 printed 2m/1.25m/70cm appendix pages. This frequency has an explicit simplex listing. This dated appendix records the plan as published. Check with ORRC for any updates.",
+      "resource_kind": "simplex",
+      "frequency_hz": 441550000
+    },
+    {
+      "key": "ccarc-fl-simplex-146480000",
+      "source_key": "ccarc-fl-simplex",
+      "label": "Citrus County 2m local simplex group backup",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "FL"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local simplex group backup",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Local Favorite Frequencies table",
+      "coverage": "Citrus County club area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "FL",
+          "extent": "partial_jurisdiction",
+          "area": "Citrus County club area"
+        }
+      ],
+      "notes": "Coverage includes Citrus County club area (partial coverage). Publisher revision 04/10/25 (publisher page update as printed). This frequency has an explicit simplex listing. Publisher Area column says All in its local table. Geographic scope remains Citrus County club area.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146480000
+    },
+    {
+      "key": "ccarc-fl-simplex-147410000",
+      "source_key": "ccarc-fl-simplex",
+      "label": "Citrus County 2m local simplex point in the northwestern club area",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "FL"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local simplex point in the northwestern club area",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Local Favorite Frequencies table",
+      "coverage": "Northwestern Citrus County club area, north of Highway 44 per publisher (partial coverage)",
+      "geography": [
+        {
+          "region_code": "FL",
+          "extent": "partial_jurisdiction",
+          "area": "Northwestern Citrus County club area, north of Highway 44 per publisher"
+        }
+      ],
+      "notes": "Coverage includes Northwestern Citrus County club area, north of Highway 44 per publisher (partial coverage). Publisher revision 04/10/25 (publisher page update as printed). This frequency has an explicit simplex listing. The club lists this in its northwest area and describes it as unsuitable south of Highway 44.",
+      "resource_kind": "simplex",
+      "frequency_hz": 147410000
+    },
+    {
+      "key": "lcares-2023-147420000",
+      "source_key": "lcares-2023",
+      "label": "Lake County 2m county primary simplex and EOC remote-base reference",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "FL"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County primary simplex and EOC remote-base reference",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "PDF page 1, VHF simplex table and access footnote",
+      "coverage": "Lake County ARES area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "FL",
+          "extent": "partial_jurisdiction",
+          "area": "Lake County ARES area"
+        }
+      ],
+      "notes": "Coverage includes Lake County ARES area (partial coverage). Publisher revision Effective January 2023 (publisher link). This frequency has an explicit simplex listing. Publisher lists 103.5 Hz transmit tone for EOC remote-base access and links that base as needed. Preserve this local usage as a display note. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "simplex",
+      "frequency_hz": 147420000
+    },
+    {
+      "key": "ilra-band-plan-146400000-146595000",
+      "source_key": "ilra-band-plan",
+      "label": "Illinois 2m voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "IL"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Voice simplex",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "2 Meter / 144–148 MHz summary",
+      "coverage": "Illinois",
+      "geography": [
+        {
+          "region_code": "IL",
+          "extent": "whole_jurisdiction",
+          "area": "Illinois"
+        }
+      ],
+      "notes": "Coverage includes Illinois. Publisher revision 2006-07-23. The table provides the segment bounds. The publisher index links the on-page July 2006 revision. Publisher lists 15 kHz spacing.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 146400000,
+      "upper_hz": 146595000
+    },
+    {
+      "key": "ilra-band-plan-147405000-147585000",
+      "source_key": "ilra-band-plan",
+      "label": "Illinois 2m voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "IL"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Voice simplex",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "2 Meter / 144–148 MHz summary",
+      "coverage": "Illinois",
+      "geography": [
+        {
+          "region_code": "IL",
+          "extent": "whole_jurisdiction",
+          "area": "Illinois"
+        }
+      ],
+      "notes": "Coverage includes Illinois. Publisher revision 2006-07-23. The table provides the segment bounds. The publisher index links the on-page July 2006 revision. Publisher lists 15 kHz spacing.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 147405000,
+      "upper_hz": 147585000
+    },
+    {
+      "key": "ilra-band-plan-446025000",
+      "source_key": "ilra-band-plan",
+      "label": "Illinois 70cm listed shared simplex and packet point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "IL"
+      ],
+      "band": "70CM",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed shared simplex and packet point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "70 cm / 420–450 MHz summary and Voice/Packet list",
+      "coverage": "Illinois",
+      "geography": [
+        {
+          "region_code": "IL",
+          "extent": "whole_jurisdiction",
+          "area": "Illinois"
+        }
+      ],
+      "notes": "Coverage includes Illinois. Publisher revision 2006-07-23. This frequency has an explicit simplex listing. The publisher index links the on-page July 2006 revision. The row has two published uses and does not specify a unique modulation. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "simplex",
+      "frequency_hz": 446025000
+    },
+    {
+      "key": "war-wisconsin-146400000-146595000",
+      "source_key": "war-wisconsin",
+      "label": "Wisconsin 2m voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "WI"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Voice simplex",
+      "frequency_semantics": "first_last_channel_carriers",
+      "source_locator": "PDF page 5, 2m summary and page 8, explicit voice simplex table",
+      "coverage": "Wisconsin",
+      "geography": [
+        {
+          "region_code": "WI",
+          "extent": "whole_jurisdiction",
+          "area": "Wisconsin"
+        }
+      ],
+      "notes": "Coverage includes Wisconsin. Publisher revision December 2018. Endpoints are the first and last published carrier frequencies. The WRA editorial reissue cites the December 2018 technical baseline and leaves adoption and effective dates blank. Publisher mixes 15 and 7.5 kHz spacing and identifies distinct shared non-protected pair uses.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 146400000,
+      "upper_hz": 146595000
+    },
+    {
+      "key": "war-wisconsin-147405000-147585000",
+      "source_key": "war-wisconsin",
+      "label": "Wisconsin 2m voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "WI"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Voice simplex",
+      "frequency_semantics": "first_last_channel_carriers",
+      "source_locator": "PDF page 5, 2m summary and page 8, explicit voice simplex table",
+      "coverage": "Wisconsin",
+      "geography": [
+        {
+          "region_code": "WI",
+          "extent": "whole_jurisdiction",
+          "area": "Wisconsin"
+        }
+      ],
+      "notes": "Coverage includes Wisconsin. Publisher revision December 2018. Endpoints are the first and last published carrier frequencies. The WRA editorial reissue cites the December 2018 technical baseline and leaves adoption and effective dates blank. Publisher mixes 15 and 7.5 kHz spacing and identifies distinct shared non-protected pair uses.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 147405000,
+      "upper_hz": 147585000
+    },
+    {
+      "key": "war-wisconsin-146550000",
+      "source_key": "war-wisconsin",
+      "label": "Wisconsin 2m publisher-highlighted voice simplex point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "WI"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Publisher-highlighted voice simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "PDF page 8, voice simplex list",
+      "coverage": "Wisconsin",
+      "geography": [
+        {
+          "region_code": "WI",
+          "extent": "whole_jurisdiction",
+          "area": "Wisconsin"
+        }
+      ],
+      "notes": "Coverage includes Wisconsin. Publisher revision December 2018. This frequency has an explicit simplex listing. The WRA editorial reissue cites the December 2018 technical baseline and leaves adoption and effective dates blank. A publisher-highlighted choice rather than a formal calling assignment.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146550000
+    },
+    {
+      "key": "tmarc-band-plan-145500000-145760000",
+      "source_key": "tmarc-band-plan",
+      "label": "T-MARC 2m simplex segment",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "DE",
+        "DC",
+        "MD",
+        "VA",
+        "WV"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Simplex segment",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "144.0–148.0 MHz Band Plan",
+      "coverage": "Delaware. District of Columbia. Maryland. Northern Virginia per Article I §2 (38th parallel and Route 33 boundary) (partial coverage). Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties (partial coverage)",
+      "geography": [
+        {
+          "region_code": "DE",
+          "extent": "whole_jurisdiction",
+          "area": "Delaware"
+        },
+        {
+          "region_code": "DC",
+          "extent": "whole_jurisdiction",
+          "area": "District of Columbia"
+        },
+        {
+          "region_code": "MD",
+          "extent": "whole_jurisdiction",
+          "area": "Maryland"
+        },
+        {
+          "region_code": "VA",
+          "extent": "partial_jurisdiction",
+          "area": "Northern Virginia per Article I §2 (38th parallel and Route 33 boundary)"
+        },
+        {
+          "region_code": "WV",
+          "extent": "partial_jurisdiction",
+          "area": "Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties"
+        }
+      ],
+      "notes": "Coverage includes Delaware. District of Columbia. Maryland. Northern Virginia per Article I §2 (38th parallel and Route 33 boundary) (partial coverage). Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties (partial coverage). Publisher revision Last listed revision 2021-06-24 (220 MHz correction); 2020-07-10 and 2019-03-31 substantive revisions. The table provides the segment bounds. The row does not specify modulation. Nearby hotspot allocations are separate. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 145500000,
+      "upper_hz": 145760000
+    },
+    {
+      "key": "tmarc-band-plan-146415000-146595000",
+      "source_key": "tmarc-band-plan",
+      "label": "T-MARC 2m simplex segment",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "DE",
+        "DC",
+        "MD",
+        "VA",
+        "WV"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Simplex segment",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "144.0–148.0 MHz Band Plan",
+      "coverage": "Delaware. District of Columbia. Maryland. Northern Virginia per Article I §2 (38th parallel and Route 33 boundary) (partial coverage). Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties (partial coverage)",
+      "geography": [
+        {
+          "region_code": "DE",
+          "extent": "whole_jurisdiction",
+          "area": "Delaware"
+        },
+        {
+          "region_code": "DC",
+          "extent": "whole_jurisdiction",
+          "area": "District of Columbia"
+        },
+        {
+          "region_code": "MD",
+          "extent": "whole_jurisdiction",
+          "area": "Maryland"
+        },
+        {
+          "region_code": "VA",
+          "extent": "partial_jurisdiction",
+          "area": "Northern Virginia per Article I §2 (38th parallel and Route 33 boundary)"
+        },
+        {
+          "region_code": "WV",
+          "extent": "partial_jurisdiction",
+          "area": "Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties"
+        }
+      ],
+      "notes": "Coverage includes Delaware. District of Columbia. Maryland. Northern Virginia per Article I §2 (38th parallel and Route 33 boundary) (partial coverage). Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties (partial coverage). Publisher revision Last listed revision 2021-06-24 (220 MHz correction); 2020-07-10 and 2019-03-31 substantive revisions. The table provides the segment bounds. The row does not specify modulation. Nearby hotspot allocations are separate. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 146415000,
+      "upper_hz": 146595000
+    },
+    {
+      "key": "tmarc-band-plan-147405000-147585000",
+      "source_key": "tmarc-band-plan",
+      "label": "T-MARC 2m simplex segment",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "DE",
+        "DC",
+        "MD",
+        "VA",
+        "WV"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Simplex segment",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "144.0–148.0 MHz Band Plan",
+      "coverage": "Delaware. District of Columbia. Maryland. Northern Virginia per Article I §2 (38th parallel and Route 33 boundary) (partial coverage). Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties (partial coverage)",
+      "geography": [
+        {
+          "region_code": "DE",
+          "extent": "whole_jurisdiction",
+          "area": "Delaware"
+        },
+        {
+          "region_code": "DC",
+          "extent": "whole_jurisdiction",
+          "area": "District of Columbia"
+        },
+        {
+          "region_code": "MD",
+          "extent": "whole_jurisdiction",
+          "area": "Maryland"
+        },
+        {
+          "region_code": "VA",
+          "extent": "partial_jurisdiction",
+          "area": "Northern Virginia per Article I §2 (38th parallel and Route 33 boundary)"
+        },
+        {
+          "region_code": "WV",
+          "extent": "partial_jurisdiction",
+          "area": "Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties"
+        }
+      ],
+      "notes": "Coverage includes Delaware. District of Columbia. Maryland. Northern Virginia per Article I §2 (38th parallel and Route 33 boundary) (partial coverage). Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties (partial coverage). Publisher revision Last listed revision 2021-06-24 (220 MHz correction); 2020-07-10 and 2019-03-31 substantive revisions. The table provides the segment bounds. The row does not specify modulation. Nearby hotspot allocations are separate. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 147405000,
+      "upper_hz": 147585000
+    },
+    {
+      "key": "tmarc-band-plan-445925000-446075000",
+      "source_key": "tmarc-band-plan",
+      "label": "T-MARC 70cm simplex segment",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "DE",
+        "DC",
+        "MD",
+        "VA",
+        "WV"
+      ],
+      "band": "70CM",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Simplex segment",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "70 cm plan, simplex row",
+      "coverage": "Delaware. District of Columbia. Maryland. Northern Virginia per Article I §2 (38th parallel and Route 33 boundary) (partial coverage). Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties (partial coverage)",
+      "geography": [
+        {
+          "region_code": "DE",
+          "extent": "whole_jurisdiction",
+          "area": "Delaware"
+        },
+        {
+          "region_code": "DC",
+          "extent": "whole_jurisdiction",
+          "area": "District of Columbia"
+        },
+        {
+          "region_code": "MD",
+          "extent": "whole_jurisdiction",
+          "area": "Maryland"
+        },
+        {
+          "region_code": "VA",
+          "extent": "partial_jurisdiction",
+          "area": "Northern Virginia per Article I §2 (38th parallel and Route 33 boundary)"
+        },
+        {
+          "region_code": "WV",
+          "extent": "partial_jurisdiction",
+          "area": "Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties"
+        }
+      ],
+      "notes": "Coverage includes Delaware. District of Columbia. Maryland. Northern Virginia per Article I §2 (38th parallel and Route 33 boundary) (partial coverage). Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties (partial coverage). Publisher revision Last listed revision 2021-06-24 (220 MHz correction); 2020-07-10 and 2019-03-31 substantive revisions. The table provides the segment bounds. The nearby national FM calling point has its own explicit entry. The publisher leaves modulation unspecified for this entry.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 445925000,
+      "upper_hz": 446075000
+    },
+    {
+      "key": "tmarc-band-plan-446000000",
+      "source_key": "tmarc-band-plan",
+      "label": "T-MARC 70cm national simplex calling point",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "DE",
+        "DC",
+        "MD",
+        "VA",
+        "WV"
+      ],
+      "band": "70CM",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Calling",
+      "collection": "regional",
+      "meaning": "National simplex calling point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "70 cm plan, national calling row",
+      "coverage": "Delaware. District of Columbia. Maryland. Northern Virginia per Article I §2 (38th parallel and Route 33 boundary) (partial coverage). Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties (partial coverage)",
+      "geography": [
+        {
+          "region_code": "DE",
+          "extent": "whole_jurisdiction",
+          "area": "Delaware"
+        },
+        {
+          "region_code": "DC",
+          "extent": "whole_jurisdiction",
+          "area": "District of Columbia"
+        },
+        {
+          "region_code": "MD",
+          "extent": "whole_jurisdiction",
+          "area": "Maryland"
+        },
+        {
+          "region_code": "VA",
+          "extent": "partial_jurisdiction",
+          "area": "Northern Virginia per Article I §2 (38th parallel and Route 33 boundary)"
+        },
+        {
+          "region_code": "WV",
+          "extent": "partial_jurisdiction",
+          "area": "Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties"
+        }
+      ],
+      "notes": "Coverage includes Delaware. District of Columbia. Maryland. Northern Virginia per Article I §2 (38th parallel and Route 33 boundary) (partial coverage). Berkeley, Hardy, Hampshire, Jefferson, and Morgan counties (partial coverage). Publisher revision Last listed revision 2021-06-24 (220 MHz correction); 2020-07-10 and 2019-03-31 substantive revisions. This frequency has an explicit simplex listing.",
+      "resource_kind": "simplex",
+      "frequency_hz": 446000000,
+      "corroborates_key": "arrl-70cm-fm-simplex"
+    },
+    {
+      "key": "arc-al-fm-simplex-146440000",
+      "source_key": "arc-al-fm-simplex",
+      "label": "Mobile County 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "AL"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County simplex reference",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "FM simplex table, Mobile County-wide row",
+      "coverage": "Mobile County (partial coverage)",
+      "geography": [
+        {
+          "region_code": "AL",
+          "extent": "partial_jurisdiction",
+          "area": "Mobile County"
+        }
+      ],
+      "notes": "Coverage includes Mobile County (partial coverage). Publisher revision Unknown. The source attributes this point to the Mobile County communications plan, March 2017.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146440000
+    },
+    {
+      "key": "arc-al-fm-simplex-146555000",
+      "source_key": "arc-al-fm-simplex",
+      "label": "Pinson Valley 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "AL"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Club net frequency",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "FM simplex table, Triple Nickel row",
+      "coverage": "Pinson Valley and the central Alabama club area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "AL",
+          "extent": "partial_jurisdiction",
+          "area": "Pinson Valley and the central Alabama club area"
+        }
+      ],
+      "notes": "Coverage includes Pinson Valley and the central Alabama club area (partial coverage). Publisher revision Unknown. The coordinator attributes this choice to the Pinson Valley Amateur Radio Association, September 2019.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146555000
+    },
+    {
+      "key": "mara-ak-local-146430000",
+      "source_key": "mara-ak-local",
+      "label": "Mat-Su Valley 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "AK"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local simplex reference",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Club nets and local simplex chat table, Mat-Su Valley",
+      "coverage": "Mat-Su Valley (partial coverage)",
+      "geography": [
+        {
+          "region_code": "AK",
+          "extent": "partial_jurisdiction",
+          "area": "Mat-Su Valley"
+        }
+      ],
+      "notes": "Coverage includes Mat-Su Valley (partial coverage). Publisher revision Unknown. The club publishes this frequency for Mat-Su conversation and its Old Timers Net.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146430000
+    },
+    {
+      "key": "mara-ak-local-146580000",
+      "source_key": "mara-ak-local",
+      "label": "Trapper Creek and Talkeetna 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "AK"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local simplex reference",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Club nets table, Valley North. October 2024 newsletter page 11, local area list.",
+      "coverage": "Trapper Creek and Talkeetna (partial coverage)",
+      "geography": [
+        {
+          "region_code": "AK",
+          "extent": "partial_jurisdiction",
+          "area": "Trapper Creek and Talkeetna"
+        }
+      ],
+      "notes": "Coverage includes Trapper Creek and Talkeetna (partial coverage). Publisher revision Unknown. This area has its own entry in the club's local guide. The club also identifies this point under Valley North in its VHF-FM table.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146580000
+    },
+    {
+      "key": "cochise-races-az-146560000",
+      "source_key": "cochise-races-az",
+      "label": "Cochise County RACES 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "AZ"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County operating-plan simplex",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Appendix 7 page 1, County EOC net item C",
+      "coverage": "Cochise County RACES area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "AZ",
+          "extent": "partial_jurisdiction",
+          "area": "Cochise County RACES area"
+        }
+      ],
+      "notes": "Coverage includes Cochise County RACES area (partial coverage). Publisher revision As of 2026-01-03. The county EOC plan identifies this row as simplex. ARCA statewide coordination candidates remain under separate review.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146560000
+    },
+    {
+      "key": "w5ola-ar-simplex-146535000",
+      "source_key": "w5ola-ar-simplex",
+      "label": "Yell County club 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "AR"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Club event simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Club tactical simplex frequency table",
+      "coverage": "Yell County Two Rivers Amateur Radio Group area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "AR",
+          "extent": "partial_jurisdiction",
+          "area": "Yell County Two Rivers Amateur Radio Group area"
+        }
+      ],
+      "notes": "Coverage includes Yell County Two Rivers Amateur Radio Group area (partial coverage). Publisher revision Unknown. The club selected this exact value for local event communications. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146535000
+    },
+    {
+      "key": "w5ola-ar-simplex-446050000",
+      "source_key": "w5ola-ar-simplex",
+      "label": "Yell County club 70cm simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "AR"
+      ],
+      "band": "70CM",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Club event simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Club tactical simplex frequency table",
+      "coverage": "Yell County Two Rivers Amateur Radio Group area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "AR",
+          "extent": "partial_jurisdiction",
+          "area": "Yell County Two Rivers Amateur Radio Group area"
+        }
+      ],
+      "notes": "Coverage includes Yell County Two Rivers Amateur Radio Group area (partial coverage). Publisher revision Unknown. The club selected this exact value for local event communications. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 446050000
+    },
+    {
+      "key": "ct-ares-region3-146430000",
+      "source_key": "ct-ares-region3",
+      "label": "Connecticut ARES Region 3 simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "CT"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Regional ARES simplex resource",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Regional 2m resource net, PDF page 2",
+      "coverage": "Connecticut ARES Region 3 (partial coverage)",
+      "geography": [
+        {
+          "region_code": "CT",
+          "extent": "partial_jurisdiction",
+          "area": "Connecticut ARES Region 3"
+        }
+      ],
+      "notes": "Coverage includes Connecticut ARES Region 3 (partial coverage). Publisher revision Prepared 2023-06-01. Published for Region 3 resource operations.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146430000
+    },
+    {
+      "key": "sera-2m-fup-146535000",
+      "source_key": "sera-2m-fup",
+      "label": "SERA 2m voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "GA",
+        "KY",
+        "MS",
+        "NC",
+        "SC",
+        "TN",
+        "VA",
+        "WV"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed voice simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Page 1, FM voice simplex table",
+      "coverage": "Georgia. Kentucky. Mississippi. North Carolina. South Carolina. Tennessee. Virginia south of the line following the 38th parallel from the Atlantic to U.S. Route 33, then Route 33 to the West Virginia boundary (partial coverage). West Virginia excluding Berkeley, Hampshire, Hardy, Jefferson and Morgan counties (partial coverage)",
+      "geography": [
+        {
+          "region_code": "GA",
+          "extent": "whole_jurisdiction",
+          "area": "Georgia"
+        },
+        {
+          "region_code": "KY",
+          "extent": "whole_jurisdiction",
+          "area": "Kentucky"
+        },
+        {
+          "region_code": "MS",
+          "extent": "whole_jurisdiction",
+          "area": "Mississippi"
+        },
+        {
+          "region_code": "NC",
+          "extent": "whole_jurisdiction",
+          "area": "North Carolina"
+        },
+        {
+          "region_code": "SC",
+          "extent": "whole_jurisdiction",
+          "area": "South Carolina"
+        },
+        {
+          "region_code": "TN",
+          "extent": "whole_jurisdiction",
+          "area": "Tennessee"
+        },
+        {
+          "region_code": "VA",
+          "extent": "partial_jurisdiction",
+          "area": "Virginia south of the line following the 38th parallel from the Atlantic to U.S. Route 33, then Route 33 to the West Virginia boundary"
+        },
+        {
+          "region_code": "WV",
+          "extent": "partial_jurisdiction",
+          "area": "West Virginia excluding Berkeley, Hampshire, Hardy, Jefferson and Morgan counties"
+        }
+      ],
+      "notes": "Coverage includes Georgia. Kentucky. Mississippi. North Carolina. South Carolina. Tennessee. Virginia south of the line following the 38th parallel from the Atlantic to U.S. Route 33, then Route 33 to the West Virginia boundary (partial coverage). West Virginia excluding Berkeley, Hampshire, Hardy, Jefferson and Morgan counties (partial coverage). Publisher revision Unknown. SERA's June 2024 coordination policy links this plan and defines the district boundaries. The plan itself has no verified revision date.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146535000
+    },
+    {
+      "key": "sera-2m-fup-147555000",
+      "source_key": "sera-2m-fup",
+      "label": "SERA 2m voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "GA",
+        "KY",
+        "MS",
+        "NC",
+        "SC",
+        "TN",
+        "VA",
+        "WV"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed voice simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Page 1, FM voice simplex table",
+      "coverage": "Georgia. Kentucky. Mississippi. North Carolina. South Carolina. Tennessee. Virginia south of the line following the 38th parallel from the Atlantic to U.S. Route 33, then Route 33 to the West Virginia boundary (partial coverage). West Virginia excluding Berkeley, Hampshire, Hardy, Jefferson and Morgan counties (partial coverage)",
+      "geography": [
+        {
+          "region_code": "GA",
+          "extent": "whole_jurisdiction",
+          "area": "Georgia"
+        },
+        {
+          "region_code": "KY",
+          "extent": "whole_jurisdiction",
+          "area": "Kentucky"
+        },
+        {
+          "region_code": "MS",
+          "extent": "whole_jurisdiction",
+          "area": "Mississippi"
+        },
+        {
+          "region_code": "NC",
+          "extent": "whole_jurisdiction",
+          "area": "North Carolina"
+        },
+        {
+          "region_code": "SC",
+          "extent": "whole_jurisdiction",
+          "area": "South Carolina"
+        },
+        {
+          "region_code": "TN",
+          "extent": "whole_jurisdiction",
+          "area": "Tennessee"
+        },
+        {
+          "region_code": "VA",
+          "extent": "partial_jurisdiction",
+          "area": "Virginia south of the line following the 38th parallel from the Atlantic to U.S. Route 33, then Route 33 to the West Virginia boundary"
+        },
+        {
+          "region_code": "WV",
+          "extent": "partial_jurisdiction",
+          "area": "West Virginia excluding Berkeley, Hampshire, Hardy, Jefferson and Morgan counties"
+        }
+      ],
+      "notes": "Coverage includes Georgia. Kentucky. Mississippi. North Carolina. South Carolina. Tennessee. Virginia south of the line following the 38th parallel from the Atlantic to U.S. Route 33, then Route 33 to the West Virginia boundary (partial coverage). West Virginia excluding Berkeley, Hampshire, Hardy, Jefferson and Morgan counties (partial coverage). Publisher revision Unknown. SERA's June 2024 coordination policy links this plan and defines the district boundaries. The plan itself has no verified revision date.",
+      "resource_kind": "simplex",
+      "frequency_hz": 147555000
+    },
+    {
+      "key": "gwinnett-ares-ga-446100000",
+      "source_key": "gwinnett-ares-ga",
+      "label": "Gwinnett County ARES 70cm simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "GA"
+      ],
+      "band": "70CM",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County ARES simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "ARES local frequencies, first UHF simplex row",
+      "coverage": "Gwinnett County ARES area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "GA",
+          "extent": "partial_jurisdiction",
+          "area": "Gwinnett County ARES area"
+        }
+      ],
+      "notes": "Coverage includes Gwinnett County ARES area (partial coverage). Publisher revision Updated 2025-03-25. Published as the group's first UHF simplex choice. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 446100000
+    },
+    {
+      "key": "earc-oahu-simplex-146550000",
+      "source_key": "earc-oahu-simplex",
+      "label": "West Honolulu 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "HI"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Area simplex reference",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Oahu simplex plan, area 1 west",
+      "coverage": "West Honolulu from the airport to Makiki, Oahu (partial coverage)",
+      "geography": [
+        {
+          "region_code": "HI",
+          "extent": "partial_jurisdiction",
+          "area": "West Honolulu from the airport to Makiki, Oahu"
+        }
+      ],
+      "notes": "Coverage includes West Honolulu from the airport to Makiki, Oahu (partial coverage). Publisher revision Unknown. The island plan identifies this value for West Honolulu. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146550000
+    },
+    {
+      "key": "earc-oahu-simplex-146565000",
+      "source_key": "earc-oahu-simplex",
+      "label": "East Honolulu 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "HI"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Area simplex reference",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Oahu simplex plan, area 1 east",
+      "coverage": "East Honolulu from Makiki to Makapuu Head, Oahu (partial coverage)",
+      "geography": [
+        {
+          "region_code": "HI",
+          "extent": "partial_jurisdiction",
+          "area": "East Honolulu from Makiki to Makapuu Head, Oahu"
+        }
+      ],
+      "notes": "Coverage includes East Honolulu from Makiki to Makapuu Head, Oahu (partial coverage). Publisher revision Unknown. The island plan identifies this value for East Honolulu. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146565000
+    },
+    {
+      "key": "idaho-ares-guide-146410000",
+      "source_key": "idaho-ares-guide",
+      "label": "Ada County ARES 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "ID"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County simplex channel",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Chapter 4, Ada County paired VHF and UHF simplex listing",
+      "coverage": "Ada County, Idaho ARES (partial coverage)",
+      "geography": [
+        {
+          "region_code": "ID",
+          "extent": "partial_jurisdiction",
+          "area": "Ada County, Idaho ARES"
+        }
+      ],
+      "notes": "Coverage includes Ada County, Idaho ARES (partial coverage). Publisher revision 2016-10-04, chapter 4. The guidebook supplies this county point. Verify any updates to the dated guide with the county organization. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146410000
+    },
+    {
+      "key": "idaho-ares-guide-445150000",
+      "source_key": "idaho-ares-guide",
+      "label": "Ada County ARES 70cm simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "ID"
+      ],
+      "band": "70CM",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County simplex channel",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Chapter 4, Ada County paired VHF and UHF simplex listing",
+      "coverage": "Ada County, Idaho ARES (partial coverage)",
+      "geography": [
+        {
+          "region_code": "ID",
+          "extent": "partial_jurisdiction",
+          "area": "Ada County, Idaho ARES"
+        }
+      ],
+      "notes": "Coverage includes Ada County, Idaho ARES (partial coverage). Publisher revision 2016-10-04, chapter 4. The guidebook supplies this county point. Verify any updates to the dated guide with the county organization. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 445150000
+    },
+    {
+      "key": "irc-in-band-plan-146400000-146600000",
+      "source_key": "irc-in-band-plan",
+      "label": "Indiana 2m voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "IN"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Published FM voice simplex allocation",
+      "frequency_semantics": "published_channelized_span",
+      "source_locator": "2m plan, voice simplex rows",
+      "coverage": "Indiana",
+      "geography": [
+        {
+          "region_code": "IN",
+          "extent": "whole_jurisdiction",
+          "area": "Indiana"
+        }
+      ],
+      "notes": "Coverage includes Indiana. Publisher revision Unknown. The publisher lists 15 kHz channel spacing. The row identifies allocation bounds.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 146400000,
+      "upper_hz": 146600000
+    },
+    {
+      "key": "irc-in-band-plan-147400000-147600000",
+      "source_key": "irc-in-band-plan",
+      "label": "Indiana 2m voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "IN"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Published FM voice simplex allocation",
+      "frequency_semantics": "published_channelized_span",
+      "source_locator": "2m plan, voice simplex rows",
+      "coverage": "Indiana",
+      "geography": [
+        {
+          "region_code": "IN",
+          "extent": "whole_jurisdiction",
+          "area": "Indiana"
+        }
+      ],
+      "notes": "Coverage includes Indiana. Publisher revision Unknown. The publisher lists 15 kHz channel spacing. The row identifies allocation bounds.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 147400000,
+      "upper_hz": 147600000
+    },
+    {
+      "key": "dmraa-polkiowa-146490000",
+      "source_key": "dmraa-polkiowa",
+      "label": "Polk County ARES 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "IA"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County ARES simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Page 1, Polk County ARES simplex entries",
+      "coverage": "Polk County ARES area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "IA",
+          "extent": "partial_jurisdiction",
+          "area": "Polk County ARES area"
+        }
+      ],
+      "notes": "Coverage includes Polk County ARES area (partial coverage). Publisher revision June 2022 edition, updated 2022-05-26. Listed as Polk County ARES-1 in the club guide. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146490000
+    },
+    {
+      "key": "dmraa-polkiowa-446175000",
+      "source_key": "dmraa-polkiowa",
+      "label": "Polk County ARES 70cm simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "IA"
+      ],
+      "band": "70CM",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County ARES simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Page 1, Polk County ARES simplex entries",
+      "coverage": "Polk County ARES area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "IA",
+          "extent": "partial_jurisdiction",
+          "area": "Polk County ARES area"
+        }
+      ],
+      "notes": "Coverage includes Polk County ARES area (partial coverage). Publisher revision June 2022 edition, updated 2022-05-26. Listed as Polk County ARES-4 in the club guide. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 446175000
+    },
+    {
+      "key": "krc-ks-2m-146460000-146595000",
+      "source_key": "krc-ks-2m",
+      "label": "Kansas 2m FM simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "KS"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Published FM simplex allocation",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "2m band-plan chart, FM simplex lines",
+      "coverage": "Kansas",
+      "geography": [
+        {
+          "region_code": "KS",
+          "extent": "whole_jurisdiction",
+          "area": "Kansas"
+        }
+      ],
+      "notes": "Coverage includes Kansas. Publisher revision Unknown. The adjacent shared repeater sections have their own entries.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 146460000,
+      "upper_hz": 146595000
+    },
+    {
+      "key": "krc-ks-2m-147465000-147585000",
+      "source_key": "krc-ks-2m",
+      "label": "Kansas 2m FM simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "KS"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Published FM simplex allocation",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "2m band-plan chart, FM simplex lines",
+      "coverage": "Kansas",
+      "geography": [
+        {
+          "region_code": "KS",
+          "extent": "whole_jurisdiction",
+          "area": "Kansas"
+        }
+      ],
+      "notes": "Coverage includes Kansas. Publisher revision Unknown. The adjacent shared repeater sections have their own entries.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 147465000,
+      "upper_hz": 147585000
+    },
+    {
+      "key": "lcarc-la-band-plan-146535000",
+      "source_key": "lcarc-la-band-plan",
+      "label": "Louisiana 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "LA"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "2m channel table, simplex entries",
+      "coverage": "Louisiana",
+      "geography": [
+        {
+          "region_code": "LA",
+          "extent": "whole_jurisdiction",
+          "area": "Louisiana"
+        }
+      ],
+      "notes": "Coverage includes Louisiana. Publisher revision Unknown. The publisher lists an exact simplex frequency in its channel table. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146535000
+    },
+    {
+      "key": "lcarc-la-band-plan-146565000",
+      "source_key": "lcarc-la-band-plan",
+      "label": "Louisiana 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "LA"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "2m channel table, simplex entries",
+      "coverage": "Louisiana",
+      "geography": [
+        {
+          "region_code": "LA",
+          "extent": "whole_jurisdiction",
+          "area": "Louisiana"
+        }
+      ],
+      "notes": "Coverage includes Louisiana. Publisher revision Unknown. The publisher lists an exact simplex frequency in its channel table. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146565000
+    },
+    {
+      "key": "maine-ares-appendix-146415000",
+      "source_key": "maine-ares-appendix",
+      "label": "Cumberland County ARES first 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "ME"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County simplex reference",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Appendix, Cumberland County row",
+      "coverage": "Cumberland County ARES area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "ME",
+          "extent": "partial_jurisdiction",
+          "area": "Cumberland County ARES area"
+        }
+      ],
+      "notes": "Coverage includes Cumberland County ARES area (partial coverage). Publisher revision Revision 5, 2010-09-16. The dated emergency plan identifies this as the first county simplex point. Current use needs local confirmation. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146415000
+    },
+    {
+      "key": "maine-ares-appendix-147525000",
+      "source_key": "maine-ares-appendix",
+      "label": "Cumberland County ARES second 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "ME"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County simplex reference",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Appendix, Cumberland County row",
+      "coverage": "Cumberland County ARES area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "ME",
+          "extent": "partial_jurisdiction",
+          "area": "Cumberland County ARES area"
+        }
+      ],
+      "notes": "Coverage includes Cumberland County ARES area (partial coverage). Publisher revision Revision 5, 2010-09-16. The dated emergency plan identifies this as the second county simplex point. Current use needs local confirmation. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 147525000
+    },
+    {
+      "key": "ema-arrl-simplex-147420000",
+      "source_key": "ema-arrl-simplex",
+      "label": "Eastern Massachusetts ARES simplex calling",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "MA"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Calling",
+      "collection": "regional",
+      "meaning": "Section ARES and served-entity calling",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "FM-mode 2m list, ARES calling row",
+      "coverage": "ARRL Eastern Massachusetts section (partial coverage)",
+      "geography": [
+        {
+          "region_code": "MA",
+          "extent": "partial_jurisdiction",
+          "area": "ARRL Eastern Massachusetts section"
+        }
+      ],
+      "notes": "Coverage includes ARRL Eastern Massachusetts section (partial coverage). Publisher revision Unknown. The regional section lists this as the ARES and served-entity calling point.",
+      "resource_kind": "simplex",
+      "frequency_hz": 147420000
+    },
+    {
+      "key": "ema-arrl-simplex-146550000",
+      "source_key": "ema-arrl-simplex",
+      "label": "Eastern Massachusetts RACES Region 1E simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "MA"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "RACES operating point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "FM-mode 2m list, RACES Region 1E row",
+      "coverage": "RACES Region 1E in the Eastern Massachusetts section (partial coverage)",
+      "geography": [
+        {
+          "region_code": "MA",
+          "extent": "partial_jurisdiction",
+          "area": "RACES Region 1E in the Eastern Massachusetts section"
+        }
+      ],
+      "notes": "Coverage includes RACES Region 1E in the Eastern Massachusetts section (partial coverage). Publisher revision Unknown. The regional list gives a specific RACES designation.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146550000
+    },
+    {
+      "key": "marc-mi-band-plan-51100000-52000000",
+      "source_key": "marc-mi-band-plan",
+      "label": "Michigan 6m FM simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "MI"
+      ],
+      "band": "6M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Published FM simplex allocation",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "6m plan, FM simplex row",
+      "coverage": "Michigan",
+      "geography": [
+        {
+          "region_code": "MI",
+          "extent": "whole_jurisdiction",
+          "area": "Michigan"
+        }
+      ],
+      "notes": "Coverage includes Michigan. Publisher revision Unknown. The surrounding frequency-use rows remain separate.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 51100000,
+      "upper_hz": 52000000
+    },
+    {
+      "key": "marc-mi-band-plan-147420000-147570000",
+      "source_key": "marc-mi-band-plan",
+      "label": "Michigan 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "MI"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Published simplex allocation",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "2m plan, higher simplex segment",
+      "coverage": "Michigan",
+      "geography": [
+        {
+          "region_code": "MI",
+          "extent": "whole_jurisdiction",
+          "area": "Michigan"
+        }
+      ],
+      "notes": "Coverage includes Michigan. Publisher revision Unknown. The plan separately notes local reuse near the lower simplex segment. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 147420000,
+      "upper_hz": 147570000
+    },
+    {
+      "key": "mrc-mn-fm-simplex-146550000",
+      "source_key": "mrc-mn-fm-simplex",
+      "label": "Minnesota 2m voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "MN"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed FM voice simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "2m section, voice FM simplex lists",
+      "coverage": "Minnesota",
+      "geography": [
+        {
+          "region_code": "MN",
+          "extent": "whole_jurisdiction",
+          "area": "Minnesota"
+        }
+      ],
+      "notes": "Coverage includes Minnesota. Publisher revision Unknown. This value has its own listing in the council's 15 kHz voice matrix.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146550000
+    },
+    {
+      "key": "mrc-mn-fm-simplex-147525000",
+      "source_key": "mrc-mn-fm-simplex",
+      "label": "Minnesota 2m voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "MN"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed FM voice simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "2m section, voice FM simplex lists",
+      "coverage": "Minnesota",
+      "geography": [
+        {
+          "region_code": "MN",
+          "extent": "whole_jurisdiction",
+          "area": "Minnesota"
+        }
+      ],
+      "notes": "Coverage includes Minnesota. Publisher revision Unknown. This value has its own listing in the council's 15 kHz voice matrix.",
+      "resource_kind": "simplex",
+      "frequency_hz": 147525000
+    },
+    {
+      "key": "ares-mo-section-plan-146550000",
+      "source_key": "ares-mo-section-plan",
+      "label": "Missouri ARES statewide VHF calling",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "MO"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Calling",
+      "collection": "regional",
+      "meaning": "Statewide ARES event calling point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Printed page 15, VHF wide-area frequency table, HVCall",
+      "coverage": "Missouri",
+      "geography": [
+        {
+          "region_code": "MO",
+          "extent": "whole_jurisdiction",
+          "area": "Missouri"
+        }
+      ],
+      "notes": "Coverage includes Missouri. Publisher revision Released October 2024. The section ARES communications handbook lists HVCall in its VHF/UHF FM plan. The table lists carrier squelch (CSQ) for this calling point.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146550000
+    },
+    {
+      "key": "ares-mo-section-plan-147555000",
+      "source_key": "ares-mo-section-plan",
+      "label": "Missouri ARES statewide VHF staging",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "MO"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Statewide ARES staging point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Printed page 15, VHF wide-area frequency table, HVStage",
+      "coverage": "Missouri",
+      "geography": [
+        {
+          "region_code": "MO",
+          "extent": "whole_jurisdiction",
+          "area": "Missouri"
+        }
+      ],
+      "notes": "Coverage includes Missouri. Publisher revision Released October 2024. The section ARES communications handbook lists HVStage in its VHF/UHF FM plan. The table specifies 100.0 Hz transmit CTCSS for this staging point.",
+      "resource_kind": "simplex",
+      "frequency_hz": 147555000
+    },
+    {
+      "key": "ccarc-mt-ares-147500000",
+      "source_key": "ccarc-mt-ares",
+      "label": "Helena-area ARES 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "MT"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County primary simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Lewis and Clark County frequency plan, VHF/UHF simplex",
+      "coverage": "Lewis and Clark County and Helena (partial coverage)",
+      "geography": [
+        {
+          "region_code": "MT",
+          "extent": "partial_jurisdiction",
+          "area": "Lewis and Clark County and Helena"
+        }
+      ],
+      "notes": "Coverage includes Lewis and Clark County and Helena (partial coverage). Publisher revision Unknown. Also listed as the meeting fallback when the Belmont repeater is unavailable. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 147500000
+    },
+    {
+      "key": "ne-arrl-lincoln-op-146550000",
+      "source_key": "ne-arrl-lincoln-op",
+      "label": "Lincoln-area club simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "NE"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local net primary frequency",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Other nets, Lincoln-area simplex listing",
+      "coverage": "Lincoln area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "NE",
+          "extent": "partial_jurisdiction",
+          "area": "Lincoln area"
+        }
+      ],
+      "notes": "Coverage includes Lincoln area (partial coverage). Publisher revision Unknown. Published for the Lincoln-area simplex activity in the section's operating guide. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146550000
+    },
+    {
+      "key": "ne-arrl-lincoln-op-146580000",
+      "source_key": "ne-arrl-lincoln-op",
+      "label": "Lincoln-area alternate simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "NE"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local net alternate frequency",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Other nets, Lincoln-area simplex listing",
+      "coverage": "Lincoln area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "NE",
+          "extent": "partial_jurisdiction",
+          "area": "Lincoln area"
+        }
+      ],
+      "notes": "Coverage includes Lincoln area (partial coverage). Publisher revision Unknown. Published as the Lincoln-area alternate in the same listing. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146580000
+    },
+    {
+      "key": "snrc-nv-band-plan-146550000",
+      "source_key": "snrc-nv-band-plan",
+      "label": "Southern Nevada 2m voice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "NV"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed analog simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "FM simplex operation on 2m",
+      "coverage": "Southern Nevada Repeater Council area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "NV",
+          "extent": "partial_jurisdiction",
+          "area": "Southern Nevada Repeater Council area"
+        }
+      ],
+      "notes": "Coverage includes Southern Nevada Repeater Council area (partial coverage). Publisher revision Unknown. The coordinator suggests this exact analog simplex alternative.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146550000
+    },
+    {
+      "key": "snrc-nv-band-plan-51500000-51600000",
+      "source_key": "snrc-nv-band-plan",
+      "label": "Southern Nevada 6m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "NV"
+      ],
+      "band": "6M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Published FM voice simplex allocation",
+      "frequency_semantics": "first_last_channel_carriers",
+      "source_locator": "6m band plan, simplex row",
+      "coverage": "Southern Nevada Repeater Council area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "NV",
+          "extent": "partial_jurisdiction",
+          "area": "Southern Nevada Repeater Council area"
+        }
+      ],
+      "notes": "Coverage includes Southern Nevada Repeater Council area (partial coverage). Publisher revision Unknown. Publisher describes six listed channels across the span.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 51500000,
+      "upper_hz": 51600000
+    },
+    {
+      "key": "gmares-nh-frequency-plan-146475000",
+      "source_key": "gmares-nh-frequency-plan",
+      "label": "Greater Manchester ARES 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "NH"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local ARES simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Greater Manchester ARES frequency table, simplex row",
+      "coverage": "Greater Manchester ARES area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "NH",
+          "extent": "partial_jurisdiction",
+          "area": "Greater Manchester ARES area"
+        }
+      ],
+      "notes": "Coverage includes Greater Manchester ARES area (partial coverage). Publisher revision Unknown. The group's own plan lists this as its simplex point. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146475000
+    },
+    {
+      "key": "nparc-nj-club-frequency-145750000",
+      "source_key": "nparc-nj-club-frequency",
+      "label": "New Providence ARC 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "NJ"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Club operating frequency",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Club information, simplex designation and operating-frequency description",
+      "coverage": "New Providence and nearby parts of Union County (partial coverage)",
+      "geography": [
+        {
+          "region_code": "NJ",
+          "extent": "partial_jurisdiction",
+          "area": "New Providence and nearby parts of Union County"
+        }
+      ],
+      "notes": "Coverage includes New Providence and nearby parts of Union County (partial coverage). Publisher revision Unknown. The club identifies this as its operating frequency. Its page footer shows a December 2025 site edit.",
+      "resource_kind": "simplex",
+      "frequency_hz": 145750000
+    },
+    {
+      "key": "hdarc-nm-local-146580000",
+      "source_key": "hdarc-nm-local",
+      "label": "High Desert ARC 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "NM"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local simplex reference",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Local Simplex Frequencies subsection",
+      "coverage": "Albuquerque-area High Desert ARC local listing (partial coverage)",
+      "geography": [
+        {
+          "region_code": "NM",
+          "extent": "partial_jurisdiction",
+          "area": "Albuquerque-area High Desert ARC local listing"
+        }
+      ],
+      "notes": "Coverage includes Albuquerque-area High Desert ARC local listing (partial coverage). Publisher revision Unknown. The club identifies this exact point in its Albuquerque area local list. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146580000
+    },
+    {
+      "key": "rara-ny-vhf-144260000",
+      "source_key": "rara-ny-vhf",
+      "label": "Rochester VHF Group 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "NY"
+      ],
+      "band": "2M",
+      "mode": "USB",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local VHF group operating frequency",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Operating page, Rochester VHF Group entries",
+      "coverage": "Rochester area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "NY",
+          "extent": "partial_jurisdiction",
+          "area": "Rochester area"
+        }
+      ],
+      "notes": "Coverage includes Rochester area (partial coverage). Publisher revision Unknown. Rochester's amateur association publishes this for the VHF Group's local 2m activity.",
+      "resource_kind": "simplex",
+      "frequency_hz": 144260000
+    },
+    {
+      "key": "rara-ny-vhf-50200000",
+      "source_key": "rara-ny-vhf",
+      "label": "Rochester VHF Group 6m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "NY"
+      ],
+      "band": "6M",
+      "mode": "USB",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local VHF group operating frequency",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Operating page, Rochester VHF Group entries",
+      "coverage": "Rochester area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "NY",
+          "extent": "partial_jurisdiction",
+          "area": "Rochester area"
+        }
+      ],
+      "notes": "Coverage includes Rochester area (partial coverage). Publisher revision Unknown. Rochester's amateur association publishes this for the VHF Group's local 6m activity.",
+      "resource_kind": "simplex",
+      "frequency_hz": 50200000
+    },
+    {
+      "key": "k4ogb-nc-simplex-146580000",
+      "source_key": "k4ogb-nc-simplex",
+      "label": "Stanly County club 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "NC"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local club operating frequency",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Stanly County ARC simplex activity entry",
+      "coverage": "Stanly County club area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "NC",
+          "extent": "partial_jurisdiction",
+          "area": "Stanly County club area"
+        }
+      ],
+      "notes": "Coverage includes Stanly County club area (partial coverage). Publisher revision Unknown. The club lists this exact simplex point for its own net activity. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146580000
+    },
+    {
+      "key": "jarc-nd-local-146520000",
+      "source_key": "jarc-nd-local",
+      "label": "Jamestown ARC equipment-practice simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "ND"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local club simplex use",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Club home page, post-repeater local equipment practice",
+      "coverage": "Jamestown local club area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "ND",
+          "extent": "partial_jurisdiction",
+          "area": "Jamestown local club area"
+        }
+      ],
+      "notes": "Coverage includes Jamestown local club area (partial coverage). Publisher revision Unknown. The club explicitly uses this frequency for its own local equipment practice. The club page contains older calendar text. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146520000
+    },
+    {
+      "key": "union-ares-oh-217a-146490000",
+      "source_key": "union-ares-oh-217a",
+      "label": "Union County ARES primary simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "OH"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County ARES primary simplex",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Page 1, Union County primary and backup simplex rows",
+      "coverage": "Union County, Ohio ARES (partial coverage)",
+      "geography": [
+        {
+          "region_code": "OH",
+          "extent": "partial_jurisdiction",
+          "area": "Union County, Ohio ARES"
+        }
+      ],
+      "notes": "Coverage includes Union County, Ohio ARES (partial coverage). Publisher revision Unknown. The worksheet marks the row as analog amateur simplex. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146490000
+    },
+    {
+      "key": "union-ares-oh-217a-147480000",
+      "source_key": "union-ares-oh-217a",
+      "label": "Union County ARES backup simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "OH"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "County ARES backup simplex",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Page 1, Union County primary and backup simplex rows",
+      "coverage": "Union County, Ohio ARES (partial coverage)",
+      "geography": [
+        {
+          "region_code": "OH",
+          "extent": "partial_jurisdiction",
+          "area": "Union County, Ohio ARES"
+        }
+      ],
+      "notes": "Coverage includes Union County, Ohio ARES (partial coverage). Publisher revision Unknown. The worksheet identifies this exact analog backup point. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 147480000
+    },
+    {
+      "key": "central-ok-ares-simplex-146490000",
+      "source_key": "central-ok-ares-simplex",
+      "label": "Central Oklahoma ARES simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "OK"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "ARES listed simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Operating frequencies, simplex line",
+      "coverage": "Central Oklahoma ARES service area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "OK",
+          "extent": "partial_jurisdiction",
+          "area": "Central Oklahoma ARES service area"
+        }
+      ],
+      "notes": "Coverage includes Central Oklahoma ARES service area (partial coverage). Publisher revision Unknown. This frequency appears in the organization's own operating reference. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146490000
+    },
+    {
+      "key": "central-ok-ares-simplex-145555000",
+      "source_key": "central-ok-ares-simplex",
+      "label": "Central Oklahoma ARES simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "OK"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "ARES listed simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Operating frequencies, simplex line",
+      "coverage": "Central Oklahoma ARES service area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "OK",
+          "extent": "partial_jurisdiction",
+          "area": "Central Oklahoma ARES service area"
+        }
+      ],
+      "notes": "Coverage includes Central Oklahoma ARES service area (partial coverage). Publisher revision Unknown. This frequency appears in the organization's own operating reference. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 145555000
+    },
+    {
+      "key": "wprc-pa-spectrum-146520000-146595000",
+      "source_key": "wprc-pa-spectrum",
+      "label": "Western Pennsylvania 2m simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "PA"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Published FM simplex allocation",
+      "frequency_semantics": "published_plan_bounds",
+      "source_locator": "2m segment chart, FM simplex row",
+      "coverage": "ARRL Western Pennsylvania Section (partial coverage)",
+      "geography": [
+        {
+          "region_code": "PA",
+          "extent": "partial_jurisdiction",
+          "area": "ARRL Western Pennsylvania Section"
+        }
+      ],
+      "notes": "Coverage includes ARRL Western Pennsylvania Section (partial coverage). Publisher revision Amended 2024-03-01. The chart treats the adjacent experimental simplex segment separately.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 146520000,
+      "upper_hz": 146595000
+    },
+    {
+      "key": "westerly-ri-amateur-146400000",
+      "source_key": "westerly-ri-amateur",
+      "label": "Westerly amateur simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "RI"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Town radio team simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Local amateur frequency table, 146.400 row",
+      "coverage": "Town of Westerly (partial coverage)",
+      "geography": [
+        {
+          "region_code": "RI",
+          "extent": "partial_jurisdiction",
+          "area": "Town of Westerly"
+        }
+      ],
+      "notes": "Coverage includes Town of Westerly (partial coverage). Publisher revision Unknown. The municipality lists this as simplex in its radio team guide. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146400000
+    },
+    {
+      "key": "sc-ares-tactical-146595000",
+      "source_key": "sc-ares-tactical",
+      "label": "South Carolina ARES statewide simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "SC"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Statewide ARES fallback point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Printed pages 8–9, statewide fallback, and page 16, statewide encode note",
+      "coverage": "South Carolina",
+      "geography": [
+        {
+          "region_code": "SC",
+          "extent": "whole_jurisdiction",
+          "area": "South Carolina"
+        }
+      ],
+      "notes": "Coverage includes South Carolina. Publisher revision Version 4.7e. Published for ARES fallback during activation. Coordination with the served organization applies. The selected publisher row leaves modulation unspecified. The plan specifies 156.7 Hz encode on the statewide VHF channel during activation. The plan normally uses carrier squelch on receive and permits optional decode for interference.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146595000
+    },
+    {
+      "key": "parc-sd-emergency-145350000",
+      "source_key": "parc-sd-emergency",
+      "label": "Pierre ARC emergency fallback simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "SD"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Repeater-failure simplex use",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Simplex Frequencies subsection, VHF repeater-failure entry",
+      "coverage": "Pierre area including Hughes, Stanley and Sully county plan activation (partial coverage)",
+      "geography": [
+        {
+          "region_code": "SD",
+          "extent": "partial_jurisdiction",
+          "area": "Pierre area including Hughes, Stanley and Sully county plan activation"
+        }
+      ],
+      "notes": "Coverage includes Pierre area including Hughes, Stanley and Sully county plan activation (partial coverage). Publisher revision Unknown. The club's plan identifies simplex at this output only when the designated repeater fails. The page carries no verified plan revision. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 145350000
+    },
+    {
+      "key": "wcarc-tn-frequencies-145770000",
+      "source_key": "wcarc-tn-frequencies",
+      "label": "White County ARC VHF simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "TN"
+      ],
+      "band": "2M",
+      "mode": "",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Local club simplex point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Club frequencies, Local VHF Simplex row",
+      "coverage": "White County club area (partial coverage)",
+      "geography": [
+        {
+          "region_code": "TN",
+          "extent": "partial_jurisdiction",
+          "area": "White County club area"
+        }
+      ],
+      "notes": "Coverage includes White County club area (partial coverage). Publisher revision Unknown. Published as the club's local VHF simplex reference. Its separate DMR row uses a different frequency. The selected publisher row leaves modulation unspecified.",
+      "resource_kind": "simplex",
+      "frequency_hz": 145770000
+    },
+    {
+      "key": "uvhfs-ut-band-plan-146540000",
+      "source_key": "uvhfs-ut-band-plan",
+      "label": "Utah 2m FM simplex",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "UT"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Listed FM simplex alternative",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "2m FM simplex section, published alternatives",
+      "coverage": "Utah",
+      "geography": [
+        {
+          "region_code": "UT",
+          "extent": "whole_jurisdiction",
+          "area": "Utah"
+        }
+      ],
+      "notes": "Coverage includes Utah. Publisher revision Unknown. The society identifies this exact frequency as an alternate.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146540000
+    },
+    {
+      "key": "uvhfs-ut-band-plan-147400000-147600000",
+      "source_key": "uvhfs-ut-band-plan",
+      "label": "Utah 2m FM simplex range",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "UT"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Published FM simplex span",
+      "frequency_semantics": "published_channelized_span",
+      "source_locator": "2m band plan, upper FM simplex segment",
+      "coverage": "Utah",
+      "geography": [
+        {
+          "region_code": "UT",
+          "extent": "whole_jurisdiction",
+          "area": "Utah"
+        }
+      ],
+      "notes": "Coverage includes Utah. Publisher revision Unknown. The plan describes a channelized 20 kHz segment. Preserve the printed endpoints as guidance.",
+      "resource_kind": "band_range",
+      "frequency_hz": null,
+      "lower_hz": 147400000,
+      "upper_hz": 147600000
+    },
+    {
+      "key": "ranv-vt-club-news-146550000",
+      "source_key": "ranv-vt-club-news",
+      "label": "Chittenden County FM simplex practice",
+      "country": "US",
+      "service": "AMATEUR",
+      "states": [
+        "VT"
+      ],
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "purpose": "Regional guidance",
+      "collection": "regional",
+      "meaning": "Club-published operating point",
+      "frequency_semantics": "listed_simplex_frequency",
+      "source_locator": "Page 5, Chittenden County Region FM Simplex Net",
+      "coverage": "Chittenden County region (partial coverage)",
+      "geography": [
+        {
+          "region_code": "VT",
+          "extent": "partial_jurisdiction",
+          "area": "Chittenden County region"
+        }
+      ],
+      "notes": "Coverage includes Chittenden County region (partial coverage). Publisher revision March 2026 issue. The organizer listed this value for its March 2026 edition. The checked fact is the local operating reference for that edition.",
+      "resource_kind": "simplex",
+      "frequency_hz": 146550000
+    }
+  ]
+}

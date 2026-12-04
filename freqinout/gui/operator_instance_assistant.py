@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 
 from freqinout.gui.operator_application_editor import ApplicationSetupEditor, application_task_view_scope
 from freqinout.gui.received_files_config import ReceivedFilesCounter
+from freqinout.gui.responsive_geometry import WrappingControlLayout
 from freqinout.gui.theme import active_app_theme, button_style, label_style, control_height_for_font
 
 
@@ -129,6 +130,7 @@ class OperatorInstanceAssistant(QWidget):
     discover_requested = Signal(str)
     recover_requested = Signal(object)
     discard_unfinished_requested = Signal(object)
+    draft_save_requested = Signal(object)
     review_subspace_files_requested = Signal()
 
     # Kept for hosts that connected these optional legacy signals.  They are
@@ -330,6 +332,7 @@ class OperatorInstanceAssistant(QWidget):
             self.create_radio_button,
             self.recover_button,
             self.discard_unfinished_button,
+            self.save_draft_button,
             self.conflict_review_button,
             self.review_subspace_files_button,
             self.received_browse,
@@ -345,6 +348,7 @@ class OperatorInstanceAssistant(QWidget):
         self.create_radio_button.setEnabled(not self._busy)
         self.recover_button.setEnabled(not self._busy)
         self.discard_unfinished_button.setEnabled(not self._busy)
+        self.save_draft_button.setEnabled(not self._busy)
         self.conflict_review_button.setEnabled(not self._busy)
         self.received_files_group.setEnabled(not self._busy)
 
@@ -457,7 +461,6 @@ class OperatorInstanceAssistant(QWidget):
     ) -> None:
         """Limit the visible editor task while preserving the atomic draft."""
         self.visible_components = tuple(visible_components) if visible_components is not None else ()
-        self._selected_discovery_paths = {}
         path_fields = {"application_path", *(f"{c}_application_path" for c in ("flrig", "fldigi", "flmsg", "flamp"))}
         self._application_discovery_enabled = (
             (visible_components is None or bool(visible_components))
@@ -475,7 +478,11 @@ class OperatorInstanceAssistant(QWidget):
     def set_task_scope(self, task_key: str | None) -> None:
         """Show the editor surface for one software task without dropping draft data."""
         self.task_scope = str(task_key or "").strip().lower()
-        self.set_view_scope(**application_task_view_scope(task_key))
+        self.set_view_scope(**application_task_view_scope(task_key, self.family_key))
+        self.editor.set_task_presentation(task_key)
+        self.editor.save_button.setText('Save this task' if self.task_scope not in ('', 'overview', 'advanced') else 'Save application')
+        self.received_files_group.setVisible(self.family_key == 'js8call' and self.task_scope in {
+            '', 'overview', 'message_storage', 'advanced'})
 
     def review_all_fast_light_components(self) -> None:
         """Expand a component-scoped Fast Light editor without changing its draft."""
@@ -514,14 +521,47 @@ class OperatorInstanceAssistant(QWidget):
             issues = getattr(result, "issues", ()) or ()
         self._unfinished_token = session_id
         self._unfinished_revision = draft_revision
+        self._retained_view_values = deepcopy(self.values())
         self.operator_draft_revision = draft_revision
         self.editor.set_dirty(False)
-        status = "Saved incomplete"
-        if _text(state).lower() in {"saved", "complete", "published"}:
-            status = "Saved"
-        if issues:
-            status = f"{status}: {_text(issues[0])}"
-        self.set_operation_status(status)
+        saved = _text(state).lower() in {"saved", "complete", "published"}
+        if not saved:
+            self.editor.dirty_label.setText("Unfinished draft saved")
+        status = "Saved." if saved else "Unfinished draft saved. Active settings are unchanged."
+        self.set_operation_status(" ".join((status, *map(_text, issues))))
+
+    def acknowledge_task_save(self, response, submitted):
+        """Rebase committed fields only; preserve residual and newer raw edits."""
+        result = response['result']
+        current = self.values()
+        previous = submitted['operator_values']
+        retained = (response.get('unfinished', {}).get('payload') or {})
+        base = deepcopy(retained.get('base', result.values))
+        values = deepcopy(retained.get('values', result.values))
+        for key, value in current.items():
+            if value != previous.get(key):
+                values[key] = deepcopy(value)
+        context = response.get('context', {})
+        for key, value in context.items():
+            values[key] = deepcopy(value)
+            base[key] = deepcopy(value)
+        self.set_editor_values(values, preserve_dirty=False)
+        self.operator_base_values = base
+        self._review_edited_fields = {key for key, value in values.items()
+                                      if key != '__edited_fields__' and value != base.get(key)}
+        self.editor.set_dirty(bool(self._review_edited_fields))
+        self._retained_view_values = deepcopy(retained.get('values', result.values))
+        context = response.get('context', {})
+        self._raw_fields.update(deepcopy(context))
+        self._expected_identity_generation = context.get('expected_identity_generation')
+        self._replacement_instance_id = context.get('expected_current_instance_id')
+        self.operator_draft_revision = result.draft_revision
+        self._unfinished_revision = result.draft_revision
+        self._unfinished_envelope = deepcopy(response.get('unfinished'))
+        self.discard_unfinished_button.setVisible(bool(retained))
+        self.recover_button.hide()
+        self.set_operation_status('Task saved. Other unfinished tasks remain as drafts.' if retained
+                                  else 'Task saved. Other application settings are unchanged.')
 
     def set_unfinished(self, envelope: Mapping[str, Any] | None) -> None:
         """Expose explicit Recover/Discard actions for a retained host draft."""
@@ -532,6 +572,30 @@ class OperatorInstanceAssistant(QWidget):
         self.discard_unfinished_button.setVisible(visible)
         self.recover_button.setEnabled(not self._busy)
         self.discard_unfinished_button.setEnabled(not self._busy)
+
+    def acknowledge_unfinished_discard(self, draft_revision: int) -> None:
+        """Accept the worker's new revision while keeping the current entries."""
+        self.operator_draft_revision = draft_revision
+        self._raw_fields['operator_draft_revision'] = draft_revision
+        self.editor.set_dirty(self.editor.is_dirty() or self._unfinished_token is not None)
+        self._unfinished_token = None
+        self._unfinished_revision = None
+        self._recovered_from = None
+        if self._conflict_review_context is not None:
+            context = self._conflict_review_context.get('context')
+            if isinstance(context, dict):
+                context['operator_draft_revision'] = draft_revision
+        self.set_unfinished(None)
+        if getattr(self, '_delete_resumed_draft', False):
+            self.editor.set_values(self._seed_form_values(self.operator_base_values), preserve_dirty=False)
+            self._set_received_files_values(self.operator_base_values)
+            self._received_files_changed()
+            self._review_edited_fields.clear()
+            self.editor.set_dirty(False)
+            self._delete_resumed_draft = False
+            self.set_operation_status('Draft deleted. Saved configuration is unchanged.')
+        else:
+            self.set_operation_status('Saved draft deleted. Current entries kept. Choose Save to apply them.')
 
     def set_conflict_review(self, context: Mapping[str, Any] | None) -> None:
         self._conflict_review_context = deepcopy(dict(context)) if isinstance(context, Mapping) else None
@@ -605,6 +669,8 @@ class OperatorInstanceAssistant(QWidget):
                 "initial_instance_id": self._initial_instance_id,
                 "initial_application_system_key": self._initial_system_key,
                 "expected_identity_generation": self._expected_identity_generation,
+                "operator_identity_snapshot": deepcopy(self._raw_fields.get("operator_identity_snapshot")),
+                "operator_launch_snapshot": deepcopy(self._raw_fields.get("operator_launch_snapshot")),
                 "unfinished_token": self._unfinished_token,
                 "unfinished_revision": self._unfinished_revision,
                 "recovered_from": deepcopy(self._recovered_from),
@@ -669,11 +735,15 @@ class OperatorInstanceAssistant(QWidget):
         self.received_browse.setAccessibleName("Browse for received files directory")
         path_row.addWidget(self.received_browse)
         received_layout.addLayout(path_row)
+        received_layout.addWidget(QLabel("Files already in this folder"))
         self.received_choice = QComboBox()
-        self.received_choice.setAccessibleName("Existing files choice")
+        self.received_choice.setAccessibleName("Files already in this folder")
         self.received_choice.addItem("Review existing files", "review")
-        self.received_choice.addItem("Monitor new files", "new")
+        self.received_choice.addItem("Skip existing files", "new")
         received_layout.addWidget(self.received_choice)
+        monitoring_hint = QLabel("When monitoring is enabled, new files are monitored with either choice.")
+        monitoring_hint.setWordWrap(True)
+        received_layout.addWidget(monitoring_hint)
         self.received_status = QLabel("Monitoring off")
         self.received_status.setAccessibleName("Received files status")
         self.received_status.setWordWrap(True)
@@ -712,25 +782,29 @@ class OperatorInstanceAssistant(QWidget):
             self.selected_radio_id in (None, "") and not self._nested_unsaved
         )
 
-        recovery_actions = QHBoxLayout()
-        self.recover_button = QPushButton("Recover unfinished")
+        recovery_actions = WrappingControlLayout(alignment=Qt.AlignLeft)
+        self.recover_button = QPushButton("Resume draft")
         self.recover_button.setObjectName("operatorInstanceRecoverUnfinished")
-        self.recover_button.setAccessibleName("Recover unfinished application draft")
+        self.recover_button.setAccessibleName("Resume saved application draft")
         self.recover_button.setVisible(False)
         self.recover_button.clicked.connect(self._recover_unfinished)
-        self.discard_unfinished_button = QPushButton("Discard unfinished")
+        self.discard_unfinished_button = QPushButton("Delete draft…")
         self.discard_unfinished_button.setObjectName("operatorInstanceDiscardUnfinished")
-        self.discard_unfinished_button.setAccessibleName("Discard unfinished application draft")
+        self.discard_unfinished_button.setAccessibleName("Delete saved application draft only")
         self.discard_unfinished_button.setVisible(False)
         self.discard_unfinished_button.clicked.connect(self._discard_unfinished)
         recovery_actions.addWidget(self.recover_button)
         recovery_actions.addWidget(self.discard_unfinished_button)
+        self.save_draft_button = QPushButton("Save draft")
+        self.save_draft_button.setAccessibleName("Save application draft without applying configuration")
+        self.save_draft_button.setToolTip("Keep these entries for later. Active configuration stays unchanged.")
+        self.save_draft_button.clicked.connect(self._save_draft)
+        recovery_actions.addWidget(self.save_draft_button)
         self.conflict_review_button = QPushButton('Review saved changes…')
         self.conflict_review_button.setObjectName('operatorInstanceReviewSavedChanges')
         self.conflict_review_button.setVisible(False)
         self.conflict_review_button.clicked.connect(self._review_saved_changes)
         recovery_actions.addWidget(self.conflict_review_button)
-        recovery_actions.addStretch(1)
         self._context_layout.addLayout(recovery_actions)
 
         self._editor_host = QWidget()
@@ -1100,6 +1174,8 @@ class OperatorInstanceAssistant(QWidget):
         directory_keys = {"working_directory", "wine_prefix", "settings_root", "outbox_path", "bbs_path", "bbs_archive_path", "flmsg_message_path", "flamp_receive_path"}
         if key in {"storage_path", "secondary_storage_path"} and self.family_key in {"js8call", "fast_light"}:
             directory_keys.add(key)
+        if key == "secondary_storage_path" and self.family_key == "varac":
+            directory_keys.add(key)
         if key == "configuration_path" and self.family_key != "varac":
             directory_keys.add(key)
         if key in directory_keys or key.endswith("_configuration_path"):
@@ -1206,13 +1282,17 @@ class OperatorInstanceAssistant(QWidget):
             if box.clickedButton() is not recover:
                 return
         fresh_context = {'operator_launch_snapshot': deepcopy(self._raw_fields.get('operator_launch_snapshot')),
+                         'operator_identity_snapshot': deepcopy(self._raw_fields.get('operator_identity_snapshot')),
                          'expected_identity_generation': self._expected_identity_generation,
                          'expected_current_instance_id': self._replacement_instance_id,
                          'replacement_instance_id': self._replacement_instance_id,
                          'operator_draft_revision': envelope.get('revision')}
         fresh_values = deepcopy(self.operator_base_values)
-        compared_fields = ('expected_identity_generation', 'expected_current_instance_id',
-                           'replacement_instance_id', 'operator_launch_snapshot')
+        compared_fields = ['expected_current_instance_id', 'replacement_instance_id', 'operator_launch_snapshot']
+        if isinstance(operator_context, Mapping) and operator_context.get('operator_identity_snapshot') is not None:
+            compared_fields.append('operator_identity_snapshot')
+        else:
+            compared_fields.append('expected_identity_generation')
         needs_review = (isinstance(operator_context, Mapping) and
                         any(key in operator_context and operator_context[key] != fresh_context.get(key)
                             for key in compared_fields))
@@ -1224,6 +1304,8 @@ class OperatorInstanceAssistant(QWidget):
         self._raw_fields.update(deepcopy(dict(source)))
         if isinstance(operator_context, Mapping):
             context = deepcopy(dict(operator_context))
+            if 'operator_identity_snapshot' not in context:
+                self._raw_fields.pop('operator_identity_snapshot', None)
             self._raw_fields.update(context)
             expected_generation = _first(
                 context,
@@ -1246,14 +1328,14 @@ class OperatorInstanceAssistant(QWidget):
         self.editor.set_values(self._seed_form_values(source), "Recovered unfinished draft", preserve_dirty=False)
         self._set_received_files_values(source)
         self._received_files_changed()
+        self._retained_view_values = deepcopy(self.values())
         self.operator_base_values = deepcopy(dict(base))
         self._review_edited_fields = _recovered_edited_fields(base, source)
         self.editor.set_dirty(True)
-        self._unfinished_envelope = None
         self.recover_button.setVisible(False)
-        self.discard_unfinished_button.setVisible(False)
+        self.discard_unfinished_button.setVisible(True)
         self.set_conflict_review(None)
-        self.set_operation_status("Unfinished draft recovered. Review and Save to publish.")
+        self.set_operation_status("Draft resumed. Save applies configuration; Save draft keeps it for later.")
         if needs_review:
             self.set_conflict_review({'current_values': fresh_values, 'context': fresh_context})
 
@@ -1275,6 +1357,12 @@ class OperatorInstanceAssistant(QWidget):
             self.editor.set_dirty(True)
             self.set_operation_status('Current entries selected. The previous draft is replaced only when you Save radio.')
             return
+        previous = envelope.get('payload') or {}
+        self._delete_resumed_draft = (previous.get('session_id') in {
+            self.operator_session_id, self._recovered_from}
+            and self.values() == getattr(self, '_retained_view_values', None))
+        if not self._confirm_delete_draft():
+            return
         revision = envelope.get("revision")
         payload = {
             "draft_revision": revision,
@@ -1283,7 +1371,35 @@ class OperatorInstanceAssistant(QWidget):
         }
         self.discard_unfinished_requested.emit(payload)
 
+    def _confirm_delete_draft(self) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle('Delete saved draft?')
+        box.setTextFormat(Qt.PlainText)
+        box.setText(f'{self._radio_name} · {_family_label(self.family_key)}')
+        box.setInformativeText(
+            f'Delete only the draft for application:{self.selected_radio_id}:{self.family_key}? '
+            'Saved configuration, software assignments and external files will remain unchanged. '
+            'Other drafts are kept. '
+            + ('The form will return to the saved configuration.' if self._delete_resumed_draft
+               else 'Your current entries will stay in the form.'))
+        delete = box.addButton('Delete draft', QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton('Keep draft', QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is delete
+
+    def _save_draft(self) -> None:
+        if self._busy or getattr(self, '_radio_setup_context', False):
+            return
+        self.draft_save_requested.emit(self._configuration_payload())
+
     def _complete(self, _editor_values: object = None) -> None:
+        payload = self._configuration_payload()
+        if self.task_scope and not getattr(self, '_radio_setup_context', False):
+            payload['operator_task_key'] = self.task_scope
+        self.completed.emit(payload)
+
+    def _configuration_payload(self) -> dict[str, Any]:
         operator_values = self.values()
         operator_values['__edited_fields__'] = sorted(self._review_edited_fields)
         raw_fields = deepcopy(self._raw_fields)
@@ -1291,6 +1407,8 @@ class OperatorInstanceAssistant(QWidget):
         payload = deepcopy(raw_fields)
         payload.update(
             {
+                "operator_identity_snapshot": deepcopy(self._raw_fields.get('operator_identity_snapshot')),
+                "operator_launch_snapshot": deepcopy(self._raw_fields.get('operator_launch_snapshot')),
                 "operator_source_instance_id": self._raw_fields.get("operator_source_instance_id"),
                 "operator_source_snapshot": deepcopy(self._raw_fields.get("operator_source_snapshot")),
                 "operator_configuration_v1": True,
@@ -1320,7 +1438,7 @@ class OperatorInstanceAssistant(QWidget):
                 ),
             }
         )
-        self.completed.emit(payload)
+        return payload
 
 SoftwareInstanceAssistant = OperatorInstanceAssistant
 

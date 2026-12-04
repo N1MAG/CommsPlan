@@ -619,9 +619,13 @@ class DependencyStatusService(QObject):
         # routine timer/UI inventories cheap, but make the launch-owned walk
         # inspect every process off the GUI thread before absence can authorize
         # a spawn.
+        # The existing 10s producer needs headroom before consumers' 30s
+        # expiry. Keep the original scan timestamp and all forced semantics.
+        refresh_options = {"refresh_after_s": 20.0} if reason == "timer" else {}
         probe.pin_process_inventory(
             force=str(reason or "") != "timer",
             inspect_all=str(reason or "").startswith("launch-preflight:"),
+            **refresh_options,
         )
         # Cached reuse retains the original observation time. Assembly time is
         # not new process evidence (including after a slow scan).

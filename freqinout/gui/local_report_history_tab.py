@@ -3,7 +3,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt, Signal, QEvent
+from PySide6.QtCore import Qt, Signal, QEvent, QObject, QThread, Slot, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,6 +37,26 @@ from freqinout.gui.theme import (
 )
 
 
+_ACTIVE_DETAIL_THREADS = set()
+
+
+class _ReportDetailWorker(QObject):
+    finished = Signal(int, object, str)
+
+    def __init__(self, report_id, generation, db_path):
+        super().__init__()
+        self.report_id, self.generation, self.db_path = report_id, generation, db_path
+
+    @Slot()
+    def run(self):
+        try:
+            from freqinout.core.local_ops_store import get_local_report
+            row = get_local_report(self.report_id, db_path=self.db_path)
+            self.finished.emit(self.generation, row, '')
+        except Exception as exc:
+            self.finished.emit(self.generation, None, str(exc))
+
+
 class LocalReportHistoryTab(QWidget):
     """
     Local report history for voice/local-network observations.
@@ -46,6 +66,7 @@ class LocalReportHistoryTab(QWidget):
     """
 
     local_reports_map_requested = Signal()
+    return_to_inbox_requested = Signal()
 
     COL_STATUS = 0
     COL_AGE = 1
@@ -54,17 +75,37 @@ class LocalReportHistoryTab(QWidget):
     COL_REPORT = 4
     COL_LOCATION = 5
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, defer_initial_load=False):
         super().__init__(parent)
         self.settings = SettingsManager()
+        self._detail_generation = 0
+        self._detail_workers = set()
         self._rows: List[Dict[str, Any]] = []
+        self._history_deferred = bool(defer_initial_load)
         self._row_by_id: Dict[int, Dict[str, Any]] = {}
         self._build_ui()
-        self.refresh_reports()
+        if not self._history_deferred:
+            self.refresh_reports()
         self.apply_theme()
 
     def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        self.exact_report_view = QWidget()
+        exact_layout = QVBoxLayout(self.exact_report_view)
+        self.back_to_inbox_button = QPushButton("Back to Inbox")
+        self.back_to_inbox_button.clicked.connect(self._return_to_inbox)
+        exact_layout.addWidget(self.back_to_inbox_button)
+        self.exact_report_title = QLabel("Local report")
+        exact_layout.addWidget(self.exact_report_title)
+        self.exact_report_text = QTextEdit()
+        self.exact_report_text.setReadOnly(True)
+        exact_layout.addWidget(self.exact_report_text, 1)
+        self.exact_report_view.hide()
+        outer.addWidget(self.exact_report_view)
+        self.history_view = QWidget()
+        outer.addWidget(self.history_view, 1)
+        layout = QVBoxLayout(self.history_view)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         header = QHBoxLayout()
         self.title_label = QLabel("Local Report History")
@@ -230,6 +271,16 @@ class LocalReportHistoryTab(QWidget):
         super().resizeEvent(event)
         self._apply_responsive_layout()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._history_deferred:
+            QTimer.singleShot(0, self._load_deferred_history)
+
+    def _load_deferred_history(self):
+        if self._history_deferred and self.isVisible() and self.history_view.isVisible():
+            self._history_deferred = False
+            self.refresh_reports()
+
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
         if event.type() == QEvent.FontChange:
@@ -241,6 +292,55 @@ class LocalReportHistoryTab(QWidget):
         except Exception:
             pass
         self.apply_theme()
+
+    def open_report(self, report_id: int) -> None:
+        """Open one exact source identity in a read-only worker-backed view."""
+        try:
+            identity = int(report_id)
+        except (TypeError, ValueError):
+            identity = 0
+        self._detail_generation += 1
+        generation = self._detail_generation
+        self.history_view.hide()
+        self.exact_report_view.show()
+        self.exact_report_title.setText("Loading local report…")
+        self.exact_report_text.clear()
+        if identity <= 0:
+            self.exact_report_title.setText("Local report unavailable")
+            self.exact_report_text.setPlainText("The report identity is invalid.")
+            return
+        from freqinout.core import local_ops_store
+        db_path = str(local_ops_store._db_path())
+        thread = QThread()
+        worker = _ReportDetailWorker(identity, generation, db_path)
+        pair = (thread, worker)
+        self._detail_workers.add(pair)
+        _ACTIVE_DETAIL_THREADS.add(pair)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._exact_report_loaded)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda: self._detail_workers.discard(pair))
+        thread.finished.connect(lambda: _ACTIVE_DETAIL_THREADS.discard(pair))
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    def _exact_report_loaded(self, generation, row, error):
+        if generation != self._detail_generation:
+            return
+        if error or not isinstance(row, dict):
+            self.exact_report_title.setText("Local report unavailable")
+            self.exact_report_text.setPlainText("The report could not be loaded. " + str(error))
+            return
+        self.exact_report_title.setText(str(row.get("subject") or "Local report"))
+        self.exact_report_text.setPlainText(self._format_report_detail(row))
+
+    def _return_to_inbox(self):
+        self._detail_generation += 1
+        self.exact_report_view.hide()
+        self.history_view.show()
+        self.return_to_inbox_requested.emit()
 
     def show_callsign(self, callsign: str) -> None:
         self.callsign_edit.setText(str(callsign or "").strip().upper())
@@ -474,17 +574,24 @@ class LocalReportHistoryTab(QWidget):
             f"When: {self._age_text(str(row.get('created_utc', '')))} ({row.get('created_utc', '')})",
             f"Status: {row.get('status', '')}",
             f"Confidence: {self._confirmation_text(row)}",
+            f"Reported condition: {str(row.get('reported_condition') or 'Not reported').title()}",
+            f"Affected area: {', '.join(str(row.get(key) or '').strip() for key in ('affected_area', 'affected_state') if str(row.get(key) or '').strip()) or 'Not reported'}",
             f"Topics: {self._topics_text(row) or 'None'}",
         ]
         location = self._location_text(row)
+        if row.get('source_app') == 'Local NCS':
+            location = ', '.join(str(row.get(k) or '').strip() for k in ('city', 'county', 'state') if row.get(k))
         if location:
-            lines.append(f"Location: {location}")
+            label = 'Reporting station location' if row.get('source_app') == 'Local NCS' else 'Location'
+            lines.append(f"{label}: {location}")
         subject = str(row.get("subject", "")).strip()
         if subject:
             lines.extend(["", f"Subject: {subject}"])
         body = str(row.get("body", "")).strip()
         if body:
             lines.extend(["", body])
+        if row.get('_body_truncated'):
+            lines.extend(['', 'Display limit reached; the saved source has additional text.'])
         return "\n".join(lines)
 
     @staticmethod
@@ -548,6 +655,8 @@ class LocalReportHistoryTab(QWidget):
 
     @staticmethod
     def _location_text(row: Dict[str, Any]) -> str:
+        if row.get('source_app') == 'Local NCS':
+            return ', '.join(str(row.get(k) or '').strip() for k in ('affected_area', 'affected_state') if row.get(k))
         city = str(row.get("city", "")).strip()
         county = str(row.get("county", "")).strip()
         state = str(row.get("state", "")).strip().upper()

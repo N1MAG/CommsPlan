@@ -113,7 +113,9 @@ class _Projector(OutlookRules):
         if not isinstance(refs, list):
             raise ScheduleSourceError('Assigned frequency plan has invalid schedule rows; review it in Plan Builder')
         daily, nets = [], []
-        saved_nets = {row.get('id'): row for row in inputs.net_rows}
+        from freqinout.core.assigned_net_sources import sources_for_plan, resolve_net_references
+        sources = sources_for_plan(plan, settings=inputs.catalog.settings,
+                                   plans=inputs.catalog.rows('frequency_plans'), live_rows=inputs.net_rows)
         for ref in refs:
             if not isinstance(ref, dict) or ref.get('enabled') in (False, 0, '0', 'false'):
                 continue
@@ -126,33 +128,15 @@ class _Projector(OutlookRules):
             if source in {'SOP', 'SOP_LAYER'} or table == 'sop_schedule_layer':
                 continue  # Live SOP state, not a composed/clipped HF occurrence.
             if source == 'NET' or 'net' in table:
-                try:
-                    source_id = int(row.get('source_row_id') or row.get('id') or 0)
-                except (TypeError, ValueError):
-                    source_id = 0
-                saved = saved_nets.get(source_id) if table in {'', 'net_schedule_tab', 'net_schedule'} else None
-                if saved is not None:
-                    from freqinout.core.net_source_identity import net_source_identity
-                    # Generated refs intentionally omit app/recurrence details;
-                    # validate the fields they carry, then bind omitted values
-                    # to the canonical source in this revision. Split days,
-                    # clipped times and radio targets are composition metadata.
-                    comparison = dict(saved, **ref)
-                    for key in ('day_utc', 'start_utc', 'end_utc', 'target_scope',
-                                'target_device_profile_id', 'target_operating_profile_id'):
-                        comparison[key] = saved.get(key)
-                    if net_source_identity(comparison) != net_source_identity(saved):
-                        saved = None
-                if saved is not None:
-                    # Keep canonical recurrence auxiliaries and app values
-                    # omitted by ScheduleSegment.to_schedule_ref(), while the
-                    # assigned window/day/target continue to win.
-                    row = dict(saved, **row)
-                row['_outlook_source_row'] = saved
                 nets.append(row)
             else:
                 daily.append(row)
-        return daily, nets
+        resolved = []
+        for row, saved in resolve_net_references(nets, sources):
+            row['_outlook_source_row'] = saved
+            row['_outlook_prepare_source'] = bool(saved is not None and sources.legacy_actions)
+            resolved.append(row)
+        return daily, resolved
 
     def _daily_schedule_rows(self):
         return self.daily

@@ -3,8 +3,8 @@ from __future__ import annotations
 from typing import Optional
 
 
-VOICE_LSB_BANDS = {"160M", "80M", "60M", "40M", "30M"}
-VOICE_USB_BANDS = {"20M", "17M", "15M", "12M", "10M", "6M", "2M"}
+VOICE_LSB_BANDS = {"160M", "80M", "40M", "30M"}
+VOICE_USB_BANDS = {"60M", "20M", "17M", "15M", "12M", "10M", "6M", "2M"}
 
 
 def normalize_band_label(band: object) -> str:

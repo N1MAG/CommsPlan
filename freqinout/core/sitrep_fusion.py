@@ -1310,8 +1310,10 @@ def _sync_operator_presence(conn: sqlite3.Connection) -> int:
             if txt and txt not in merged_groups:
                 merged_groups.append(txt)
         merged_groups = merged_groups[:3]
-        state_out = str(state_code or "").strip().upper() or str(existing_state or "").strip().upper()
-        grid_out = str(grid or "").strip().upper() or str(existing_grid or "").strip().upper()
+        # Latest event geography can describe a community, region or forwarded
+        # report. It is never authority to create or move the sender's roster location.
+        state_out = str(existing_state or "")
+        grid_out = str(existing_grid or "")
         last_seen_out = newer_timestamp_text(existing_last_seen, str(last_seen_utc or "").strip())
         if not last_seen_out:
             last_seen_out = str(existing_last_seen or "").strip() or str(last_seen_utc or "").strip()
