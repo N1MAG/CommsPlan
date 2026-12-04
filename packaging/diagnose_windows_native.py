@@ -102,7 +102,7 @@ def _child_environment(profile, root):
         env[name] = str(path)
     env.update(FREQINOUT_CONFIG_DIR=str(profile), FREQINOUT_ALLOW_EXTERNAL_RUNTIME_ENV="1",
                FREQINOUT_HARD_EXIT="0", QT_QPA_PLATFORM="offscreen", GITHUB_ACTIONS="true",
-               COMMSPLAN_CI_FAULT_TRACE="1")
+               COMMSPLAN_CI_FAULT_TRACE="1", COMMSPLAN_CI_ACTIVE_FAULT_TRACE="1")
     return env
 
 
@@ -148,10 +148,12 @@ def _attempt(debugger, app, source, work, number, *, debugger_sha256):
     symbols = root / "symbols"
     symbols.mkdir()
     native_log = root / "native-stack.log"
+    normal_launch = number == 2
     argv = [str(debugger), "-o", "-G", "-y", str(symbols), "-logo", str(native_log),
-            "-cf", str(commands), str(app), "--smoke-test", "--no-startup-launch"]
+            "-cf", str(commands), str(app), *([] if normal_launch else ["--smoke-test"]), "--no-startup-launch"]
     owned = set()
     reason = "deadline"
+    ready_at = None
     started = time.monotonic()
     with (root / "debugger-console.log").open("wb") as output:
         if hashlib.sha256(debugger.read_bytes()).hexdigest() != debugger_sha256:
@@ -165,7 +167,15 @@ def _attempt(debugger, app, source, work, number, *, debugger_sha256):
                         if child.exe().casefold() == str(app).casefold(): owned.add(_owned_identity(child))
                 except psutil.NoSuchProcess:
                     pass
-                if (profile / "packaged-smoke-test.ok").exists():
+                ready = (profile / "packaged-smoke-test.ok").exists()
+                if normal_launch:
+                    ready = any(path.is_file() and b"CommsPlan started." in path.read_bytes()
+                                for path in (profile / "commsplan.log", profile / "freqinout.log"))
+                if ready and ready_at is None:
+                    ready_at = time.monotonic()
+                # Earlier faults occurred after the first usable shell. Keep the
+                # owned debuggee alive briefly, including a normal second launch.
+                if ready_at is not None and time.monotonic() - ready_at >= 15:
                     reason = "ready-without-observed-fault"
                     break
                 time.sleep(0.1)
@@ -173,7 +183,7 @@ def _attempt(debugger, app, source, work, number, *, debugger_sha256):
         finally:
             _stop_owned(proc, owned)
     text = native_log.read_text(errors="replace") if native_log.exists() else ""
-    result = {"attempt": number, "elapsed_seconds": round(time.monotonic() - started, 3),
+    result = {"attempt": number, "normal_launch": normal_launch, "elapsed_seconds": round(time.monotonic() - started, 3),
               "reason": reason, "captured_stack": _captured_stack(text), "debugger_returncode": proc.returncode,
               "profile": str(profile), "source_fixture": str(source) if source else None,
               "commands": COMMANDS, "argv": argv,

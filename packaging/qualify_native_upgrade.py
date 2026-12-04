@@ -267,38 +267,64 @@ def stop_test_process(proc, profile):
 
 
 def active_application(executable, profile, work, label):
+    started = time.monotonic()
     offsets = {
         path: path.stat().st_size if path.exists() else 0
         for path in (profile/"commsplan.log", profile/"freqinout.log")
     }
     env = dict(os.environ,FREQINOUT_CONFIG_DIR=str(profile),FREQINOUT_ALLOW_EXTERNAL_RUNTIME_ENV="1",QT_QPA_PLATFORM="offscreen",FREQINOUT_HARD_EXIT="0",FREQINOUT_PERF_METRICS="1")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        env["COMMSPLAN_CI_FAULT_TRACE"] = "1"
+        env["COMMSPLAN_CI_ACTIVE_FAULT_TRACE"] = "1"
     output = (work/(label+".log")).open("wb")
-    proc = subprocess.Popen([str(executable)],env=env,stdout=output,stderr=subprocess.STDOUT)
-    output.close()
-    deadline = time.monotonic()+120
-    while proc.poll() is None and time.monotonic()<deadline:
-        if any(path.exists() and b" started." in path.read_bytes()[offset:] for path, offset in offsets.items()):
-            if int((profile/"freqinout.lock").read_text().splitlines()[0]) != proc.pid:
-                stop_test_process(proc,profile)
-                raise RuntimeError("Active test application did not own its profile lock")
-            return proc, env
-        time.sleep(.1)
-    stop_test_process(proc,profile)
-    raise RuntimeError("Active application readiness failed: "+label)
+    try:
+        proc = subprocess.Popen([str(executable)],env=env,stdout=output,stderr=subprocess.STDOUT)
+    except BaseException:
+        output.close()
+        raise
+    try:
+        output.close()
+        deadline = time.monotonic()+120
+        while proc.poll() is None and time.monotonic()<deadline:
+            if any(path.exists() and b" started." in path.read_bytes()[offset:] for path, offset in offsets.items()):
+                if int((profile/"freqinout.lock").read_text().splitlines()[0]) != proc.pid:
+                    raise RuntimeError("Active test application did not own its profile lock")
+                return proc, env
+            time.sleep(.1)
+        raise RuntimeError("Active application readiness failed: "+label)
+    except BaseException:
+        try:
+            _record_launch_failure(proc, executable, profile, work, label,
+                                   reason="active-application-not-ready", started=started)
+        except Exception as diagnostic_error:
+            print(f"Active qualification diagnostic unavailable: {diagnostic_error}", file=sys.stderr)
+        finally:
+            stop_test_process(proc,profile)
+        raise
 
 
 def check_running_refusal(executable, package, profile, work, baseline, *, uninstall=False):
     if sys.platform == "darwin": return  # Manual DMG procedure is separately governed.
-    proc, _ = active_application(executable,profile,work,"active-"+("uninstall" if uninstall else executable.name))
+    started = time.monotonic()
+    label = "active-"+("uninstall" if uninstall else executable.name)
+    proc, _ = active_application(executable,profile,work,label)
     try:
         installed_root = executable.parent if sys.platform == "win32" else Path("/opt/freqinout/FreqInOut")
         installed = hashes(installed_root)
         if sys.platform == "win32":
-            arguments = [executable.parent/"unins000.exe","/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART"] if uninstall else [package,"/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART",f"/DIR={executable.parent}",f"/LOG={work/'running-installer-refusal.log'}"]
+            arguments = [executable.parent/"unins000.exe","/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART",f"/LOG={work/'running-uninstaller-refusal.log'}"] if uninstall else [package,"/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART",f"/DIR={executable.parent}",f"/LOG={work/'running-installer-refusal.log'}"]
         else:
             arguments = ["sudo","apt-get","remove","--yes","freqinout"] if uninstall else ["sudo","apt-get","install","--reinstall","--yes",package]
         result = subprocess.run([str(a) for a in arguments],timeout=180)
-        if result.returncode == 0 or proc.poll() is not None:
+        app_code = proc.poll()
+        (work/(label+"-refusal-result.json")).write_text(json.dumps({
+            "operation": "uninstall" if uninstall else "install", "package_returncode": result.returncode,
+            "application_pid": proc.pid, "application_returncode": app_code,
+            "application_returncode_hex": None if app_code is None else f"0x{app_code & 0xffffffff:08x}",
+        }, indent=2), encoding="utf-8")
+        if result.returncode == 0 or app_code is not None:
+            _record_launch_failure(proc, executable, profile, work, label,
+                                   reason="running-station-refusal-failed", started=started)
             raise RuntimeError("Package operation did not refuse the running station")
         if hashes(installed_root) != installed or snapshot(profile,baseline) != baseline:
             raise RuntimeError("Refused package operation changed binaries or station rows")

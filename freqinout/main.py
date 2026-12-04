@@ -224,9 +224,9 @@ def _run_existing_station_upgrade_gate(*, before_dialog=None) -> bool:
     return upgraded
 
 
-def _enable_ci_smoke_fault_trace(*, smoke_test: bool) -> bool:
-    """Retain Python thread frames on fatal faults in an opted-in CI smoke profile."""
-    if (not smoke_test or os.environ.get("GITHUB_ACTIONS") != "true"
+def _enable_ci_smoke_fault_trace(*, smoke_test: bool, active_qualification: bool = False) -> bool:
+    """Retain Python thread frames on fatal faults in an opted-in isolated CI qualification profile."""
+    if (not (smoke_test or active_qualification) or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("COMMSPLAN_CI_FAULT_TRACE") != "1"
             or not os.environ.get("FREQINOUT_CONFIG_DIR", "").strip()):
         return False
@@ -340,7 +340,10 @@ def main():
         updater.run_interactive_update()
         return
 
-    _enable_ci_smoke_fault_trace(smoke_test=args.smoke_test)
+    _enable_ci_smoke_fault_trace(
+        smoke_test=args.smoke_test,
+        active_qualification=os.environ.get("COMMSPLAN_CI_ACTIVE_FAULT_TRACE") == "1",
+    )
     _set_windows_app_user_model_id()
     log.info("Qt Quick graphics backend: %s", _qt_quick_backend or "platform default")
     stage_started = time.perf_counter()
