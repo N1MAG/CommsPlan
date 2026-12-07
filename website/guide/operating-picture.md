@@ -46,6 +46,46 @@ second radio does not mix up the first radio’s tools or plan.
 automatically, and which to start yourself. CommsPlan checks each radio’s tools
 separately to help you see what is ready.
 
+## TX Coordinator
+
+TX Coordinator helps FLDigi, JS8, and VarAC take turns on a shared radio. During a
+protected FLDigi net or supported receive activity, it can pause JS8 Autoreply and
+hold new VarAC transmissions. The feature starts Off for each radio. Manual
+transmissions made directly in companion applications still need operator coordination.
+
+### JS8 Subspace dependency
+
+For JS8 automatic-reply protection, use
+[JS8 Subspace 4.1.0.524 — supported build and downloads](https://github.com/avantol/Subspace-MAGTG/releases/tag/v4.1.0.524).
+Its native Autoreply controls let CommsPlan pause and restore automatic replies.
+Selecting JS8 in CommsPlan does not install Subspace. Basic JS8 messaging and
+VarAC coordination have separate readiness requirements.
+
+### Enable coordination for a radio
+
+1. In **Configuration → Radios**, put the transceiver in use and verify its FLRig
+   or rigctld connection and PTT readback. In **Software Administration**, verify
+   the configured endpoints for whichever applications participate in coordination.
+   Use separate endpoints for independent radio instances.
+2. Open **Configuration → Main → Preferences**. In **TX Coordination**, select
+   the **Radio**, then enable **TX Coordination**. Repeat for each radio you
+   want coordinated.
+3. Choose **Set up VarAC hold** if that radio also uses VarAC coordination.
+   Review the reported status before relying on a hold. Open **Help** inside
+   CommsPlan for the complete TX Coordination and VarAC setup reference.
+
+::: info Supported builds and qualification
+CommsPlan 2.1 admits exact Autoreply builds **4.1.0.521** and **4.1.0.524**, then
+verifies the connected endpoint and a correlated readback. An unavailable or
+unqualified Autoreply capability shows **Partial** and leaves that switch alone.
+Other connection and readiness problems show their own reason.
+
+The .524 hold qualification used an RF-disabled Mac source build; publisher
+Windows and Linux binaries still need native hold qualification. The separate,
+supplementary JS8 Subspace SWR transmitter-stop path remains qualified only for
+**4.1.0.521**.
+:::
+
 ## Import frequencies and build a Local Comms Group
 
 Use **Resources → Frequencies → Frequency Catalog** for reusable channel and frequency

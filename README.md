@@ -43,6 +43,7 @@ the individual workspaces.*
 - **Call Finder imports:** corrected Windows reference-cache publication for all five source datasets while retaining the previous cache on failure.
 - **Inbox FLAMP Relay:** make original saved FLAMP relay data available while preserving its queue ID and native AMP blocks. Decoded RX files require an unambiguous matching saved original; missing or conflicting data is explained without creating a replacement transfer. Originals remain intact, and adding a file does not transmit.
 
+- **TX Coordinator** helps applications share a radio, including JS8 Autoreply protection with a supported Subspace build. [Requirements and setup](#tx-coordinator)
 - **Message Intelligence** builds reports from filtered received traffic.
   Review the source evidence, revise the draft and open it in Compose for a
   final check. [Message Intelligence guide](https://n1mag.github.io/CommsPlan/guide/operating-picture#message-intelligence-report-review)
@@ -104,18 +105,6 @@ software:
 - **VarAC and VARA:** provide chat, messaging, file transfer, BBS, and related
   services.
 
-**Optional JS8 Autoreply coordination.** The native automatic-reply controls are
-provided by [JS8 Subspace](https://github.com/avantol/Subspace-MAGTG/releases).
-For the Autoreply switch, CommsPlan allows writes only on exact builds 4.1.0.521
-and 4.1.0.524 after verifying the connected endpoint and a correlated readback.
-An unavailable or unqualified Autoreply capability shows **Partial** and leaves
-that switch alone. Other connection problems show their own reason. Basic JS8
-messaging and VarAC coordination have separate readiness checks. The .524 write
-qualification used an RF-disabled Mac source build; publisher Linux and Windows
-binaries still need native hold qualification. The supplementary JS8 Subspace SWR
-transmitter-stop path remains qualified only for 4.1.0.521.
-For setup, open **Help** inside CommsPlan and choose **TX Coordination**.
-
 CommsPlan helps bring these independently useful applications together as a
 coordinated station. It can discover and configure application instances,
 maintain separate identities for multiple radios, manage paths and endpoints,
@@ -127,6 +116,39 @@ ports, message locations, and launch identities distinct. Station-level
 services such as CommsPlan Spotter, FLAmp Q, CommStat, and the CommsPlan BBS can
 then work with received traffic according to the operator's configured access
 and publication policies.
+
+## TX Coordinator
+
+TX Coordinator helps FLDigi, JS8, and VarAC take turns on the same radio. During
+a protected FLDigi net or supported receive activity, it can pause JS8 Autoreply
+and hold new VarAC transmissions. Each radio has its own coordination setting;
+manual transmissions made directly in companion applications still need operator
+coordination.
+
+**JS8 dependency:** for automatic-reply protection, use
+[JS8 Subspace 4.1.0.524 — supported build and downloads](https://github.com/avantol/Subspace-MAGTG/releases/tag/v4.1.0.524).
+TX Coordinator needs its native Autoreply controls to pause and restore JS8's
+automatic replies. Basic JS8 messaging and VarAC coordination have separate
+requirements; selecting JS8 in CommsPlan does not install Subspace.
+
+[Set up TX Coordinator](https://n1mag.github.io/CommsPlan/guide/operating-picture#tx-coordinator)
+in **Configuration → Main → Preferences → TX Coordination**. Verify each radio's
+application endpoints and status before relying on a hold. The feature starts Off.
+
+<details>
+<summary>Supported builds and qualification limits</summary>
+
+CommsPlan 2.1 admits exact Autoreply builds **4.1.0.521** and **4.1.0.524**, then
+verifies the connected endpoint and a correlated readback. An unavailable or
+unqualified Autoreply capability shows **Partial** and leaves that switch alone.
+Other connection and readiness problems show their own reason.
+
+The .524 hold qualification used an RF-disabled Mac source build; publisher
+Windows and Linux binaries still need native hold qualification. The separate,
+supplementary JS8 Subspace SWR transmitter-stop path remains qualified only for
+**4.1.0.521**. Open **Help** inside CommsPlan and find **TX Coordination** for the full reference.
+
+</details>
 
 ## Station setup: Main, Radios, and Local Mesh
 
