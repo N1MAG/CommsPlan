@@ -45,22 +45,22 @@ the individual workspaces.*
 
 - **Message Intelligence** builds reports from filtered received traffic.
   Review the source evidence, revise the draft and open it in Compose for a
-  final check. [Message Intelligence guide](docs/guide.html#messages-intelligence)
+  final check. [Message Intelligence guide](https://n1mag.github.io/CommsPlan/guide/operating-picture#message-intelligence-report-review)
 - **Plan Builder and Today** show your operating week and upcoming work,
   including optional station-local reminders. Review radio assignments after
-  saving a plan. [Plan Builder](docs/guide.html#freqplanner) · [Today](docs/guide.html#controlfreq-today)
+  saving a plan. [Plans and scheduling](https://n1mag.github.io/CommsPlan/guide/operating-picture#plans-and-scheduling)
 - **SOP Builder** lets you review imported procedures, save a local revision,
   adopt it for reminders and track work for each destination.
-  [SOP Builder](docs/guide.html#sop-builder)
+  Open **Help** inside CommsPlan and find **SOP Builder** for the full reference.
 - **Resources** includes published calling and mode frequencies and regional
   band-plan guidance. The Net Directory has selected meetings for all 50
   states and DC. Review the publisher and geographic scope before choosing a
   frequency or using a meeting in a plan. The timezone and phonetic tools work
   offline.
-  [Frequency Catalog and Net Directory](docs/guide.html#tools-resources) · [Reference tools](docs/guide.html#reference-tools)
+  [Resources and station services overview](https://n1mag.github.io/CommsPlan/guide/whats-new#find-resources-and-review-station-services). Open **Help** inside CommsPlan for the Frequency Catalog, Net Directory, and reference-tool details.
 - **BBS and net control** support reusable location access policies, a caller
   preview, and separate operator workspaces for JS8 and FLDigi / SSB.
-  [BBS](docs/guide.html#fio-bbs) · [Net control](docs/guide.html#ncs-fldigi-ssb)
+  [JS8 net control overview](https://n1mag.github.io/CommsPlan/guide/operating-picture#js8-net-control). Open **Help** inside CommsPlan for BBS and FLDigi / SSB net-control details.
 
 ## One operating picture for the station
 
@@ -114,7 +114,7 @@ messaging and VarAC coordination have separate readiness checks. The .524 write
 qualification used an RF-disabled Mac source build; publisher Linux and Windows
 binaries still need native hold qualification. The supplementary JS8 Subspace SWR
 transmitter-stop path remains qualified only for 4.1.0.521.
-See [TX Coordination](docs/guide.html#settings-tx-coordination-setup) for setup.
+For setup, open **Help** inside CommsPlan and choose **TX Coordination**.
 
 CommsPlan helps bring these independently useful applications together as a
 coordinated station. It can discover and configure application instances,
@@ -354,8 +354,9 @@ For a branch installation with a configured upstream, `bash install-commsplan.sh
 fast-forwards that branch and verifies it. That command does not apply to the
 detached release-tag checkout above.
 
-See the [installation guide](docs/Installation.md) for distribution details,
-custom paths, repair, update, and uninstall instructions.
+Start with the [online installation and upgrade guide](https://n1mag.github.io/CommsPlan/install/).
+For custom source-install paths, repair, update, and uninstall instructions, see
+the [detailed source installation reference](docs/Installation.md).
 
 ## Upgrade an existing station
 
@@ -402,8 +403,10 @@ The recommended order is:
 5. Create or assign a frequency plan and schedule.
 6. Open Ops Center, Messages, and Map to confirm the resulting station context.
 
-The in-app [CommsPlan Guide](docs/guide.html) provides the full reference for
-each workspace, setup flow, application family, and recovery action.
+Use the [online operating guide](https://n1mag.github.io/CommsPlan/guide/operating-picture)
+for an introduction to the station workflows. Open **Help** inside CommsPlan
+for the full reference for each workspace, setup flow, application family, and
+recovery action.
 
 ## Data, privacy, and diagnostics
 
@@ -428,8 +431,10 @@ The main CommsPlan logs are located in the configured profile root:
 
 ## Documentation
 
-- [CommsPlan User Guide](docs/guide.html)
-- [Installation and update guide](docs/Installation.md)
+- [CommsPlan documentation website](https://n1mag.github.io/CommsPlan/)
+- [Operating guide](https://n1mag.github.io/CommsPlan/guide/operating-picture)
+- [Installation and update guide](https://n1mag.github.io/CommsPlan/install/)
+- Full offline reference: open **Help** inside CommsPlan.
 - [Changelog](CHANGELOG.md)
 - [Security and support](SECURITY.md)
 - [Credits](CREDITS.md)
