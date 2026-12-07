@@ -32,7 +32,19 @@ files are not normally needed unless support specifically requests them.
 - Review the [repository README](https://github.com/N1MAG/CommsPlan#readme).
 - Check the [latest release notes](https://github.com/N1MAG/CommsPlan/releases/latest).
 - Report a reproducible software defect through [GitHub Issues](https://github.com/N1MAG/CommsPlan/issues).
-- For existing support arrangements, email [bill@n1mag.com](mailto:bill@n1mag.com).
+- Use the [CommsPlan website](https://n1mag.github.io/CommsPlan/) for setup and operating guidance.
 
 When community Discussions are enabled, this page can direct setup and
 operating questions there while reserving Issues for confirmed defects.
+
+## Purpose and contributing
+
+CommsPlan helps radio operators build practical communications plans and put them into action—for themselves, their families, and their communities.
+
+I welcome contributors who share that purpose. Before starting a separate fork to add an idea, please consider bringing it to the CommsPlan project. Working together helps keep useful improvements, operating experience, and maintenance effort available to everyone.
+
+AI makes it easier for more people to turn ideas into software. Turning those ideas into dependable tools still requires thoughtful design, testing at real stations, clear documentation, and ongoing maintenance. CommsPlan welcomes AI-assisted contributions with that same commitment to quality and practical value.
+
+You don’t need to be a developer to contribute. Report a problem, suggest a better workflow, test a release, improve the documentation, or share what you’ve learned on the air. Every contribution can help make CommsPlan more useful to the amateur radio community.
+
+[Report a problem or suggest an improvement](https://github.com/N1MAG/CommsPlan/issues/new/choose).

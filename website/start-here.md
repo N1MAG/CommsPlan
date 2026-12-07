@@ -6,7 +6,7 @@ description: Choose the right CommsPlan setup path for a new station, an upgrade
 # Start here
 
 <div class="doc-badge-row">
-  <span class="doc-badge">CommsPlan 2.0.11</span>
+  <span class="doc-badge">CommsPlan 2.1.0</span>
   <span class="doc-badge">Windows · Linux · macOS</span>
   <span class="doc-badge">Choose the right path</span>
 </div>
@@ -29,11 +29,7 @@ The Station Control Bar keeps your radio and schedule in view while you work.
 Message Intelligence helps you find useful information in the traffic, with the
 original messages available when you need the details.
 
-The Station Setup checklist and workflow described below are part of CommsPlan
-2.0.11. Use the installation and upgrade guide to select a currently published
-package or source installation. Review the [2.0.11 feature overview](/guide/whats-new)
-for VarAC BBS and diagnostics updates. Existing reviewed manual Mesh ↔ JS8
-forwarding remains available.
+This walkthrough follows CommsPlan 2.1.0. Use the installation guide and GitHub Releases to select the package for your platform. Review the [2.1.0 overview and release history](/guide/whats-new) for new report workflows and the earlier VarAC BBS and diagnostics updates. Existing reviewed manual Mesh ↔ JS8 forwarding remains available. Older versions can have different controls.
 
 ## Which path fits your station?
 

@@ -1,11 +1,56 @@
 ---
-title: What's New in CommsPlan 2.0.11
-description: VarAC BBS access continuity and more consistent background diagnostics in CommsPlan 2.0.11.
+title: CommsPlan 2.1.0 and Release History
+description: CommsPlan 2.1.0 operator workflows and historical 2.0 guidance.
 ---
 
-# What's new in CommsPlan 2.0.11
+# What’s new in CommsPlan 2.1.0
 
-See the [CommsPlan 2.0.11 release page](https://github.com/N1MAG/CommsPlan/releases/tag/v2.0.11) for packages, checksums and release notes.
+<div class="doc-badge-row">
+  <span class="doc-badge">CommsPlan 2.1.0</span>
+  <span class="doc-badge">Operator overview</span>
+</div>
+
+[CommsPlan 2.1.0](https://github.com/N1MAG/CommsPlan/releases/tag/v2.1.0) is published. Choose the package for your platform from its release page and verify the checksum and signing notice before opening it. The Windows and macOS packages are unsigned; release notes explain operating-system trust prompts.
+
+## Build reports from retained traffic
+
+**Messages → Intelligence** turns a reviewed selection of received traffic into an outgoing report. Choose a UTC period, sources and report categories, then narrow the scope by keywords, geography, priority, condition or Inbox status. Save frequently used searches locally. **Build report** applies the selection; subsequent changes wait for **Refresh report**.
+
+Read source evidence beside the draft, review receipt paths, exclude or restore sources, and add operator notes without changing the original messages. Standard and Concise styles and a planning estimate help review the full report. Save the RF report and Detailed companion locally with **Save draft**, or choose **Review in Compose** for a separate final check. Neither saving nor opening Compose sends a message.
+
+Local VHF/UHF net-control reports become available in Inbox and Intelligence after **Save Report**. Check-in notes stay in the net log until deliberately copied, reviewed and saved as a report. Normal report scopes exclude Test/DEMO traffic by default. Missing-original notices identify genuine coverage gaps; explicitly unsupported attachments are not counted as missing report text.
+
+## Plan the week and review procedures
+
+Plan Builder’s Week canvas shows dated activities, source details and optional station-local reminders. Open the owning source editor to review an activity. Save the plan explicitly, then review assignments separately with **Assign to radios…**. Valid assignments follow automatically after validation, subject to holds and safety checks. Today shows upcoming work and offers a route back to its source.
+
+SOP Builder keeps imported procedures and local revisions in a library. Review adoption before adding reminders, verify source authority before applying a received condition, and track progress for each destination. A Compose handoff prepares a draft for review.
+
+## Find resources and review station services
+
+Resources includes offline calling and mode frequencies, regional band-plan guidance, and selected published net meetings for all 50 states and DC. Review the publisher, geography and meeting time before choosing a frequency or copying a meeting into a plan. UTC/timezone conversion and phonetic references work offline.
+
+BBS Publishing groups one original linked to multiple locations, with per-location publication and expiry, reusable access policies and Visitor Preview. Removing a publication preserves the original. The JS8 and FLDigi / SSB net-control workspaces keep their own operator tasks and radio context.
+
+## Reliability and file handling
+
+Version 2.1.0 includes Windows report saving at long paths, retained wording and retry after save errors, improved Preferences text-size changes, and stable Ops wrapping during resizing. Fresh unconfigured stations avoid automatic default-endpoint probes. Windows upgrades verify the installed payload and support transactional recovery.
+
+Call Finder’s Windows imports preserve the previous usable cache if publication of a refreshed dataset fails. Inbox **Add to FLAMP Relay** preserves the original queue ID and native AMP blocks. For decoded RX files, it requires an unambiguous matching saved original in the same FLAMP instance. Missing or conflicting originals are explained without generating a new transfer. Existing relay files and received originals remain intact. Only copies created by CommsPlan in the current session can be removed. Adding a file does not transmit.
+
+Inbox keyword sets, Any/All matching, saved searches and condition filters help narrow retained traffic. Conditions reflect supported reported evidence and explicit file priority, rather than an invented status for an unknown source.
+
+## Package availability and qualification
+
+The release page identifies available packages and remaining limits. Automated checks do not establish live RF performance, physical hardware reliability or message delivery. Check the package’s checksum and signing notice before opening it. Use the installed version’s Help for its exact controls.
+
+## Future plans
+
+Automatic cross-transport bridging and mesh mailbox/notification workflows remain plans, not additions included in 2.1.0. Reviewed manual forwarding remains a separate explicit operator action. Planned work can change as testing and operator feedback develop.
+
+## Historical 2.0.11 and earlier releases
+
+The following preserves published 2.0.11, 2.0.10, 2.0.9 and earlier guidance. Controls can differ in 2.1, particularly the Message Intelligence report workflow. Use the installed version’s Help for an older station.
 
 ## VarAC BBS access and transfers
 
@@ -266,6 +311,8 @@ In net-control screens, **FCC lookup…** can fill the current operator entry
 draft from a selected reference. Review that draft before saving it. Lookup
 does not add a check-in or transmit, and it does not replace information
 already managed in the operator roster.
+
+<a id="upcoming-2-0-7-and-setup-fixes"></a>
 
 ## CommsPlan 2.0.7 and setup fixes
 

@@ -24,6 +24,10 @@ hero:
 ---
 
 <div class="home-shell">
+  <div class="home-callout">
+    <div><h2>CommsPlan 2.1.0</h2><p>Explore the report, planning and reliability workflows in 2.1.0. GitHub Releases provides packages, checksums, signing notices and release notes.</p></div>
+    <a href="./guide/whats-new">See what’s new in 2.1.0 and release history →</a>
+  </div>
   <p class="home-intro">Bring your frequency plans, operating schedules, radio tools, and message intelligence together in one place. Spend less time keeping track of the pieces and more time putting your plan to work.</p>
   <section aria-labelledby="put-your-plan-into-action" class="home-section">
     <p class="section-kicker">From plan to action</p>
@@ -79,7 +83,7 @@ hero:
   <section aria-labelledby="message-intelligence" class="home-section">
     <p class="section-kicker">Message Intelligence</p>
     <h2 id="message-intelligence" class="home-heading">See what the traffic is telling you.</h2>
-    <p class="home-lead">Bring supported traffic into one inbox. Scan summaries, topics, locations, and status to find what needs attention. Open the original message whenever you need the details, including where it came from.</p>
+    <p class="home-lead">Bring supported traffic into one inbox. Scan summaries, topics, locations, and status to find what needs attention. In 2.1.0, build a report from retained traffic, review its sources, revise and save the draft locally, then use a separate Compose review. Original traffic and provenance remain available.</p>
     <figure class="product-frame">
       <a href="./message-inbox.png" aria-label="Open full-size message inbox screenshot"><img src="/message-inbox.png" alt="CommsPlan demonstration inbox with fictional exercise traffic, source filters, message topics, and summaries" width="1450" height="1000" loading="lazy"></a>
       <figcaption>Find the messages that matter, then review the original before deciding what to do next.</figcaption>
@@ -133,7 +137,7 @@ hero:
         <p>See how plans, messages, and the map help you work through a typical operating session.</p>
       </a>
     </div>
-    <p class="section-link"><a href="./guide/whats-new">See what’s new in CommsPlan 2.0.11 →</a></p>
+    <p class="section-link"><a href="./guide/whats-new">See what’s new in CommsPlan 2.1.0 →</a></p>
   </section>
   <div class="home-callout">
     <div>

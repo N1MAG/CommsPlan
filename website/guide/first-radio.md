@@ -10,7 +10,7 @@ items and a radio-scoped review for each configured radio. The checklist reads
 the saved station state; it does not create radio records or change scheduling
 by itself.
 
-This walkthrough describes the updated radio setup workflow. Use the built-in
+This walkthrough describes CommsPlan 2.1.0. Use the built-in
 help for your installed version, and check the
 [GitHub Releases page](https://github.com/N1MAG/CommsPlan/releases/latest) for
 currently available installation packages and release-specific instructions.
@@ -87,8 +87,7 @@ confirmed, keep the current entries open until that problem is resolved.
 
 On compact displays, actions and band choices wrap. Full validation and recovery
 guidance scroll with the selected section; scroll within it to reach the fields.
-The save/close actions stay outside that field scroll. These accumulated changes
-are covered in the [2.0.7 preview](/guide/whats-new#upcoming-2-0-7-and-setup-fixes).
+The save/close actions stay outside that field scroll. Earlier changes remain documented in the [historical 2.0.7 walkthrough](/guide/whats-new#upcoming-2-0-7-and-setup-fixes).
 
 ## Cancel or recover unfinished setup
 
@@ -138,18 +137,14 @@ and review again.
   setup items.
 </div>
 
-## Scheduling requires an explicit review
+## Review plan assignments and scheduling
 
-Scheduling remains disabled until you choose to enable it. From the selected
-radio's schedule actions, use **Review & enable scheduling…** and check the
-radio, assigned plan and sources, applications, readiness, and safety state.
-Enable only after that summary matches the station you intend to operate. Choose
-**Disable scheduling** to stop automatic schedule commands for that radio.
-These controls do not bypass transmit/busy protection, endpoint checks, or RF
-Guard.
+Review the radio’s Operating Model, assigned plan, source schedules, applications, readiness, and RF Guard before relying on a schedule. Saving a plan does not assign it: choose **Assign to radios…**, review the effects, then confirm **Assign plan**. A valid assignment follows automatically after validation, subject to holds, source choices and safety checks.
+
+Use the radio’s Pause/Resume and hold controls when operation needs to stay under manual control. These controls do not bypass transmit/busy protection, endpoint checks, or RF Guard. Older release controls may differ; follow the installed version’s Help.
 
 ## Continue
 
 - [Understand the operating picture](/guide/operating-picture)
-- [See what's new in CommsPlan 2.0.6](/guide/whats-new)
+- [Review what’s new in 2.1.0 and release history](/guide/whats-new)
 - [Install or upgrade](/install/)

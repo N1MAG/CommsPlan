@@ -504,7 +504,16 @@ body {
   }
 
   .home-callout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .home-callout a {
+    max-width: 100%;
+    padding: 10px 20px;
+    justify-content: center;
+    white-space: normal;
+    text-align: center;
+    overflow-wrap: anywhere;
   }
 }
 

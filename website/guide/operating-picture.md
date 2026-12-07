@@ -16,6 +16,8 @@ keeps those three questions connected. Your radio and schedule stay in view
 while you review traffic, prepare a message, or explore the map. One radio is
 enough, and each additional radio can have its own tools and schedule.
 
+This guide includes the CommsPlan 2.1.0 report workflow. Older versions may have different controls.
+
 The JS8 NCS view below shows the 2.0.9 interface; other images illustrate the individual workspaces. Find available downloads on the
 [GitHub Releases page](https://github.com/N1MAG/CommsPlan/releases/latest).
 
@@ -232,6 +234,14 @@ illustration.*
 
 *Demonstration schedule: the windows and labels are sample operating data, not
 a live station schedule.*
+
+## Message Intelligence report review
+
+Open **Messages → Intelligence**. Choose the received period in UTC and the source, report category, location, condition, priority, and keyword filters you need. Select **Build report**; later filter changes stay staged until **Refresh report**.
+
+Review the included sources beside the outgoing report, exclude or restore sources deliberately, and keep evidence references when editing. **Save draft** stores the RF report and Detailed companion locally. A save error retains the wording for retry. **Review in Compose** prepares a separate final review; sending remains an explicit action.
+
+Local VHF/UHF check-in notes become report sources only after you review and choose **Save Report**. Notes retained in the net log alone do not become intelligence reports.
 
 ## Messages and Compose
 
