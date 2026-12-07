@@ -210,6 +210,82 @@ def _verify_candidate_qt_runtime(proc, executable, profile, work, label):
     (work / (label + "-qt-runtime.json")).write_text(json.dumps(value, indent=2), encoding="utf-8")
 
 
+def _normal_close_windows_process(proc, profile, *, owner=None):
+    """Close this native test process normally; never turn a forced stop into a pass."""
+    import ctypes as C
+    from ctypes import wintypes as W
+
+    profile = Path(profile)
+    lock = profile / "freqinout.lock"
+    label = getattr(proc, "_qualification_label", f"process-{proc.pid}")
+    receipt = profile.parent / (label + "-normal-close.json")
+    facts = {"pid": proc.pid, "method": "WM_CLOSE to exact Popen PID windows",
+             "forced": False, "normal_close_requested": False, "normal_startup_owner": owner is None,
+             "expected_non_owner_probe": owner is not None, "passed": False}
+    lock_before = lock.read_bytes() if lock.exists() else None
+    try:
+        if owner is not None:
+            if owner.poll() is not None or lock_before is None or int(lock_before.splitlines()[0]) != owner.pid:
+                raise RuntimeError("Expected lock contender has no live verified Popen owner")
+            facts["lock_owner_pid"] = owner.pid
+        else:
+            if proc.poll() is not None:
+                if proc.returncode != 0:
+                    raise RuntimeError(f"Native process did not close normally: {proc.returncode}")
+                raise RuntimeError("Native owner exited before a normal close request")
+            if lock_before is None or int(lock_before.splitlines()[0]) != proc.pid:
+                raise RuntimeError("Cannot verify this native process owns the profile lock")
+        if proc.poll() is None:
+            u = C.WinDLL("user32")
+            u.GetWindowThreadProcessId.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+            u.IsWindowVisible.argtypes = [W.HWND]
+            u.GetWindowTextLengthW.argtypes = [W.HWND]
+            u.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+            callback_type = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+            u.EnumWindows.argtypes = [callback_type, W.LPARAM]
+            handles = []
+            @callback_type
+            def visit(hwnd, _):
+                pid = W.DWORD()
+                u.GetWindowThreadProcessId(hwnd, C.byref(pid))
+                if pid.value == proc.pid and u.IsWindowVisible(hwnd) and u.GetWindowTextLengthW(hwnd):
+                    handles.append(int(hwnd))
+                return True
+            deadline = time.monotonic() + 5
+            while proc.poll() is None and not handles and time.monotonic() < deadline:
+                u.EnumWindows(visit, 0)
+                if not handles:
+                    time.sleep(.05)
+            if proc.poll() is None:
+                if not handles:
+                    raise RuntimeError("No native window for the owned process's normal close")
+                facts["windows"] = handles
+                for hwnd in handles:
+                    if not u.PostMessageW(hwnd, 0x10, 0, 0):
+                        raise RuntimeError("WM_CLOSE request failed")
+                facts["normal_close_requested"] = True
+                proc.wait(timeout=45)
+        if owner is None and not facts["normal_close_requested"]:
+            raise RuntimeError("Native owner exited before a normal close request")
+        if not facts["normal_close_requested"]:
+            facts["method"] = "Already-exited expected non-owner probe; no close request"
+        facts["exit_code"] = proc.returncode
+        if proc.returncode != 0:
+            raise RuntimeError(f"Native process did not close normally: {proc.returncode}")
+        if owner is None:
+            if lock.exists():
+                raise RuntimeError("Normally closed owner left its profile lock")
+        elif owner.poll() is not None or not lock.exists() or lock.read_bytes() != lock_before:
+            raise RuntimeError("Closing the refused contender disturbed its live owner's lock")
+        facts["passed"] = True
+    except BaseException as error:
+        facts["error"] = str(error)
+        facts["exit_code"] = proc.poll()
+        raise
+    finally:
+        receipt.write_text(json.dumps(facts, indent=2) + "\n", encoding="utf-8")
+
+
 def launch(executable, profile, work, label, *, expected=0, candidate=False):
     marker = profile/"packaged-smoke-test.ok"
     marker.unlink(missing_ok=True)
@@ -221,6 +297,7 @@ def launch(executable, profile, work, label, *, expected=0, candidate=False):
     output = work/(label+".log")
     with output.open("wb") as handle:
         proc = subprocess.Popen([str(executable),"--smoke-test"],env=env,stdout=handle,stderr=subprocess.STDOUT)
+        proc._qualification_label = label
         started = time.monotonic()
         deadline = started+120
         def fail(reason, detail):
@@ -252,11 +329,21 @@ def launch(executable, profile, work, label, *, expected=0, candidate=False):
                 except RuntimeError as error:
                     fail("qt-runtime-unverified", str(error))
         finally:
-            if proc.poll() is None:
+            if _qualification_qpa_platform() == "windows":
+                if not expected and marker.exists():
+                    _normal_close_windows_process(proc, profile)
+                elif proc.poll() is None:
+                    # A readiness/refusal failure stays failed, even if its owner closes normally.
+                    stop_test_process(proc, profile)
+                elif (profile/"freqinout.lock").exists() and int((profile/"freqinout.lock").read_text().splitlines()[0]) == proc.pid:
+                    raise RuntimeError("Refused native process left its own profile lock")
+            elif proc.poll() is None:
                 proc.terminate()
                 try: proc.wait(timeout=15)
                 except subprocess.TimeoutExpired: proc.kill();proc.wait(timeout=15)
-    # Windows smoke mode stays open until the supervising test stops it.
+    if _qualification_qpa_platform() == "windows":
+        return  # Native close/refusal checks own their locks; no manual unlock.
+    # Legacy offscreen Windows startup checks stop the process; this is not shutdown evidence.
     lock = profile/"freqinout.lock"
     if lock.exists():
         try: pid=int(lock.read_text().splitlines()[0])
@@ -295,7 +382,10 @@ def download_historical(url, target, expected_size):
         if source.read(1): raise RuntimeError("Historical package exceeds pinned size")
 
 
-def stop_test_process(proc, profile):
+def stop_test_process(proc, profile, *, owner=None):
+    if _qualification_qpa_platform() == "windows":
+        _normal_close_windows_process(proc, profile, owner=owner)
+        return
     if proc.poll() is None:
         proc.terminate()
         try: proc.wait(timeout=15)
@@ -319,6 +409,7 @@ def active_application(executable, profile, work, label, *, candidate=False):
     output = (work/(label+".log")).open("wb")
     try:
         proc = subprocess.Popen([str(executable)],env=env,stdout=output,stderr=subprocess.STDOUT)
+        proc._qualification_label = label
     except BaseException:
         output.close()
         raise
@@ -417,6 +508,7 @@ def check_shared_lock(first, second, pristine, work, label, *, first_is_candidat
         offset = perf.stat().st_size if perf.exists() else 0
         with (work/(label+"-contender.log")).open("wb") as handle:
             contender = subprocess.Popen([str(second),"--smoke-test"],env=env,stdout=handle,stderr=subprocess.STDOUT)
+            contender._qualification_label = label+"-contender"
         deadline=time.monotonic()+120
         while time.monotonic()<deadline:
             if perf.exists() and b"startup.single_instance_lock" in perf.read_bytes()[offset:]: break
@@ -429,8 +521,10 @@ def check_shared_lock(first, second, pristine, work, label, *, first_is_candidat
         if second_is_candidate:
             _verify_candidate_qt_runtime(contender, second, profile, work, label+"-contender")
     finally:
-        if contender is not None: stop_test_process(contender,profile)
-        stop_test_process(owner,profile)
+        try:
+            if contender is not None: stop_test_process(contender,profile,owner=owner)
+        finally:
+            stop_test_process(owner,profile)
 
 
 def _record_windows_runtime_identity(executable, work, label, *, reference_root=None):
