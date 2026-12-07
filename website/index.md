@@ -25,8 +25,8 @@ hero:
 
 <div class="home-shell">
   <div class="home-callout">
-    <div><h2>CommsPlan 2.1.0</h2><p>Explore the report, planning and reliability workflows in 2.1.0. GitHub Releases provides packages, checksums, signing notices and release notes.</p></div>
-    <a href="./guide/whats-new">See what’s new in 2.1.0 and release history →</a>
+    <div><h2>CommsPlan 2.1.1</h2><p>The Linux hotfix restores saved radio and assignment loading with the bundled SQLite library. GitHub Releases provides packages, checksums, signing notices and release notes.</p></div>
+    <a href="./guide/whats-new">See what’s new in 2.1.1 and release history →</a>
   </div>
   <p class="home-intro">Bring your frequency plans, operating schedules, radio tools, and message intelligence together in one place. Spend less time keeping track of the pieces and more time putting your plan to work.</p>
   <section aria-labelledby="put-your-plan-into-action" class="home-section">
@@ -137,7 +137,7 @@ hero:
         <p>See how plans, messages, and the map help you work through a typical operating session.</p>
       </a>
     </div>
-    <p class="section-link"><a href="./guide/whats-new">See what’s new in CommsPlan 2.1.0 →</a></p>
+    <p class="section-link"><a href="./guide/whats-new">See what’s new in CommsPlan 2.1.1 →</a></p>
   </section>
   <div class="home-callout">
     <div>

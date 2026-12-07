@@ -1,9 +1,15 @@
 ---
-title: CommsPlan 2.1.0 and Release History
-description: CommsPlan 2.1.0 operator workflows and historical 2.0 guidance.
+title: CommsPlan 2.1.1 and Release History
+description: CommsPlan 2.1.1 Linux hotfix, 2.1 operator workflows and release history.
 ---
 
-# What’s new in CommsPlan 2.1.0
+# What’s new in CommsPlan 2.1.1
+
+[CommsPlan 2.1.1](https://github.com/N1MAG/CommsPlan/releases/tag/v2.1.1) fixes saved radios, operating models and schedule assignments failing to load with older SQLite libraries, including the library bundled with the Linux 2.1.0 package. Existing settings and drafts are preserved. No system SQLite update or radio recreation is required.
+
+Choose the package for your platform from the [installation page](../install/), then verify its checksum and signing notice.
+
+## CommsPlan 2.1.0 overview
 
 <div class="doc-badge-row">
   <span class="doc-badge">CommsPlan 2.1.0</span>
