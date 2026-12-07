@@ -155,9 +155,13 @@ can see which radio and plan own a scheduled window. Ops Center shows the live
 effective context, while the scheduler applies guarded changes with visible
 holds, busy deferral, and manual-control boundaries.
 
-![Plan Builder linking frequency, daily, net, and SOP layers](docs/images/readme-2.0/plan-builder.png)
+![CommsPlan 2.1 weekly plan with HF coverage, net overlays, VHF check-ins, Mesh reminders, and activity details](docs/images/readme-2.0/plan-builder.png)
 
-![HF Daily scheduling with explicit frequency and time windows](docs/images/readme-2.0/daily-schedule.png)
+The weekly view brings seven days of planned activity together. Select an activity
+to review where, when, what, and its source. Local VHF and Mesh activities are
+reminders; they do not automatically tune or transmit. The demonstration plan
+uses fabricated names and operating data. Detailed table views remain available
+for reviewing individual source rows.
 
 ## Message Intelligence, Messages, and Compose
 
@@ -176,7 +180,7 @@ and imported evidence. Compose stages only the capabilities supported by the
 selected application and transport, including FLMsg/FLAmp, JS8, CommStat
 RF, Spotter forms, VarAC files, and qualified Local Mesh sends.
 
-![Messages inbox with fictional multi-transport exercise traffic](docs/images/readme-2.0/messages.png)
+![CommsPlan 2.1 Inbox with condition controls, keyword matching, compact filters, and fictional multi-transport exercise traffic](docs/images/readme-2.0/messages.png)
 
 ## CommsPlan Spotter and automation
 

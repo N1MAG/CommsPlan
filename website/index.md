@@ -61,8 +61,8 @@ hero:
     <h2 id="a-plan-you-can-use" class="home-heading">Make the plan part of your day.</h2>
     <p class="home-lead">Build a frequency plan from your daily schedule, nets, and standard operating procedures. Assign it to a radio and review how the pieces fit together. When plans change, you can see which operating windows are affected.</p>
     <figure class="product-frame">
-      <a href="./plan-builder.png" aria-label="Open full-size plan builder screenshot"><img src="/plan-builder.png" alt="CommsPlan Plan Builder demonstration showing how daily schedules, nets, and operating procedures combine into a frequency plan" width="1450" height="1000" loading="lazy"></a>
-      <figcaption>Plan Builder brings daily schedules, nets, and operating procedures into one plan you can review.</figcaption>
+      <a href="./plan-builder.png" aria-label="Open full-size plan builder screenshot"><img src="/plan-builder.png" alt="CommsPlan 2.1 weekly plan showing seven days of HF coverage, net times, VHF check-ins, and Mesh reminders" width="1920" height="1000" loading="lazy"></a>
+      <figcaption>See the whole week: daily HF coverage, scheduled nets, and local VHF or Mesh reminders, with activity details beside the plan.</figcaption>
     </figure>
     <p class="section-link"><a href="./guide/operating-picture#plans-and-scheduling">Explore plans and scheduling →</a></p>
     <div class="home-assurance">
@@ -85,7 +85,7 @@ hero:
     <h2 id="message-intelligence" class="home-heading">See what the traffic is telling you.</h2>
     <p class="home-lead">Bring supported traffic into one inbox. Scan summaries, topics, locations, and status to find what needs attention. In 2.1.0, build a report from retained traffic, review its sources, revise and save the draft locally, then use a separate Compose review. Original traffic and provenance remain available.</p>
     <figure class="product-frame">
-      <a href="./message-inbox.png" aria-label="Open full-size message inbox screenshot"><img src="/message-inbox.png" alt="CommsPlan demonstration inbox with fictional exercise traffic, source filters, message topics, and summaries" width="1450" height="1000" loading="lazy"></a>
+      <a href="./message-inbox.png" aria-label="Open full-size message inbox screenshot"><img src="/message-inbox.png" alt="CommsPlan 2.1 Inbox with fictional multi-source exercise traffic, condition controls, keyword matching, and compact advanced filters" width="1470" height="850" loading="lazy"></a>
       <figcaption>Find the messages that matter, then review the original before deciding what to do next.</figcaption>
     </figure>
     <p class="section-link"><a href="./guide/operating-picture#message-intelligence">Explore Message Intelligence →</a></p>

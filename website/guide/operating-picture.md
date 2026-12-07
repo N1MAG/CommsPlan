@@ -152,7 +152,7 @@ VarAC, BBS, MeshCore, and Meshtastic. Source labels help you distinguish receive
 traffic from imported or Internet-assisted information. A summary keeps the
 original message available; an imported report does not mean your radio heard it.
 
-![CommsPlan Message Inbox showing source filters, intelligence topics, and mixed station traffic](/message-inbox.png)
+![CommsPlan 2.1 Message Inbox showing condition and keyword controls, compact advanced filters, and fictional multi-source traffic](/message-inbox.png)
 
 *Demonstration inbox: the displayed traffic is fictional exercise data with
 scrambled identities and no private operator messages.*
@@ -225,15 +225,16 @@ let you plan for changing operating conditions. Ops Center shows the current
 window and what comes next. Holds, busy checks, and manual controls help you
 manage changes while you operate.
 
-![CommsPlan Plan Builder combining Daily, Net, and SOP layers](/plan-builder.png)
+![CommsPlan 2.1 weekly schedule showing daily HF coverage, net overlays, local VHF check-ins, and Mesh reminders](/plan-builder.png)
 
-*Demonstration plan: frequency, net, and procedure names are sample station data for
-illustration.*
+*Demonstration weekly plan in CommsPlan 2.1.0. Seven day columns bring HF coverage,
+net overlays, and local station activities together. Select an activity to see
+where, when, what, and its source. Local VHF and Mesh activities are reminders;
+they do not automatically tune or transmit. All names and operating data are fabricated.*
 
-![CommsPlan HF Daily schedule with source rows and conflict review](/daily-schedule.png)
-
-*Demonstration schedule: the windows and labels are sample operating data, not
-a live station schedule.*
+Use **Plan View → Week canvas** for the weekly picture. The detailed table views
+and HF Daily source editor remain available when you need to review individual
+source rows.
 
 ## Message Intelligence report review
 
