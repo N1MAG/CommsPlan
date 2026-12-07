@@ -38,17 +38,21 @@ REPOSITORY_ID = 1117899300
 BASELINES = {
     "2.0.4": {"commit": HISTORICAL_COMMIT, "release_id": RELEASE_ID,
               "pins": PINS, "sizes": SIZES, "product": "FreqInOut"},
-    "2.0.11": {
-        "commit": "e9845e5fa11d7d6fec64060c6b16e833e3350717",
-        "release_id": 437944992, "product": "CommsPlan",
+    "2.1.0": {
+        "commit": "b7f1705f52e8b66cb10c2f458919abb04ff3afe9",
+        "release_id": 472427186, "product": "CommsPlan",
         "pins": {
-            "windows": ("CommsPlan-2.0.11-windows-x86_64-setup-unsigned.exe", "8387f5f875c37374eb76917aba1835cfa4423e4ddc4df3dd49d9451b034bbbcb", 722427873),
-            "linux": ("CommsPlan-2.0.11-linux-amd64.deb", "2c9f395b0e45c3c7a35b8e9121879fcc21a932c84ee62ac29167d5330e993fc2", 722427878),
-            "macos-arm64": ("CommsPlan-2.0.11-macos-arm64-unsigned.dmg", "776dd0abacd404a3623b16ba209156db8f284d195407a41ba76e026f81151b61", 722427877),
-            "macos-x86_64": ("CommsPlan-2.0.11-macos-x86_64-unsigned.dmg", "70a3b1b45a8b36f7ba3e2318ddf77fc8a4d17d6ae1249bb1b36dd034384e6c4b", 722427876),
+            "windows": ('CommsPlan-2.1.0-windows-x86_64-setup-unsigned.exe', '91d72261b4e54d1a4c6948a9d6e27d45daa788f26c062eb878aa481a04ba6546', 845954706),
+            "linux": ('CommsPlan-2.1.0-linux-amd64.deb', '1784760e16a1c8da92834cfef80b15c269f00546c96190a0e4919c4bad07a764', 845954714),
+            "macos-arm64": ('CommsPlan-2.1.0-macos-arm64-unsigned.dmg', '0da4f595fe978ed0bb12b49b742ebbf12f9f72aca92a056acee5fad9a93febdd', 845954708),
+            "macos-x86_64": ('CommsPlan-2.1.0-macos-x86_64-unsigned.dmg', 'ffef08c0e10094743ec2a81bdbe3678c8dafc1d3fec4f9a830b6a3ed213e9da6', 845954707),
         },
-        "sizes": {722427873: 130715222, 722427878: 293392962,
-                  722427877: 211476689, 722427876: 232257354},
+        "sizes": {
+            845954706: 139460709,
+            845954714: 305060240,
+            845954708: 125305060,
+            845954707: 115961630,
+        },
     },
 }
 PROTECTED = {"freqinout.db": ("device_profiles", "js8_instances", "fast_light_configs"),
