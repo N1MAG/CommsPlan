@@ -684,6 +684,10 @@ class _LegacySOPTab(QWidget):
         self.export_pdf_btn.clicked.connect(self._export_pdf)
         self.export_json_action.triggered.connect(self._export_profile)
         self.import_json_action.triggered.connect(self._import_profile)
+        self.template_import_action = self.export_import_menu.addAction("SOP templates…")
+        self.template_import_action.triggered.connect(self._open_sop_templates)
+        self.imported_drafts_action = self.export_import_menu.addAction("Imported drafts…")
+        self.imported_drafts_action.triggered.connect(self._open_imported_sop_drafts)
         for btn in (self.new_btn, self.save_btn, self.delete_btn, self.export_pdf_btn, self.export_import_btn):
             header.addWidget(btn)
         root.addLayout(header)
@@ -4114,18 +4118,16 @@ class _LegacySOPTab(QWidget):
             QMessageBox.warning(self, "Export SOP", str(e))
 
     def _import_profile(self) -> None:
-        try:
-            src, _ = QFileDialog.getOpenFileName(self, "Import SOP", "", "JSON Files (*.json)")
-            if not src:
-                return
-            payload = json.loads(Path(src).read_text(encoding="utf-8"))
-            profile_id = self.manager.import_profile_json(payload)
-            self._reload_profiles(select_id=profile_id)
-            self.refresh_upcoming()
-            self._emit_sop_data_changed()
-            QMessageBox.information(self, "Import SOP", "SOP imported.")
-        except Exception as e:
-            QMessageBox.warning(self, "Import SOP", str(e))
+        from freqinout.gui.sop_import_workflow import open_import
+        open_import(self)
+
+    def _open_sop_templates(self) -> None:
+        from freqinout.gui.sop_import_workflow import open_templates
+        open_templates(self)
+
+    def _open_imported_sop_drafts(self) -> None:
+        from freqinout.gui.sop_import_workflow import open_import
+        open_import(self, saved=True)
 
     def _refresh_contact_label(self) -> None:
         group = self.group_combo.currentText().strip().upper()
@@ -4444,7 +4446,7 @@ class _LegacySOPTab(QWidget):
                     # The workspace is already selected.  Yield once before
                     # its first data projection so the operator sees a stable
                     # tab transition rather than a frozen shell.
-                    QTimer.singleShot(75, self._ensure_initial_data_projection)
+                    QTimer.singleShot(75, self, self._ensure_initial_data_projection)
                 return
             self.on_tab_activated()
             return
@@ -4600,6 +4602,18 @@ class SOPTab(_LegacySOPTab):
     WB_FILTER_SOP = "SOP"
     WB_FILTER_NEEDS_TIME = "NEEDS_TIME"
 
+    def _open_procedure_library(self):
+        from freqinout.gui.sop_procedure_workflow import open_library
+        open_library(self)
+
+    def _open_received_conditions(self):
+        from freqinout.gui.sop_condition_workflow import open_review
+        open_review(self)
+
+    def _open_sop_work(self):
+        from freqinout.gui.sop_workflow import open_work
+        open_work(self, return_to_library=self._open_procedure_library)
+
     def _build_ui(self) -> None:
         # Unlike the retired v1 layout, v2 owns a real scrollable workspace.
         # This keeps the card workflow reachable at compact and Large Text sizes.
@@ -4616,12 +4630,31 @@ class SOPTab(_LegacySOPTab):
         self._sop_card_page = 0
         self._syncing_action_drafts = False
 
-        title_row = QHBoxLayout()
+        self._sop_header_layout = QBoxLayout(QBoxLayout.LeftToRight)
+        self._sop_header_title = QWidget(self)
+        title_row = QHBoxLayout(self._sop_header_title)
+        title_row.setContentsMargins(0, 0, 0, 0)
         title_row.addWidget(QLabel("<h3>SOP Builder</h3>"))
         self.help_btn = QPushButton("Help")
         self.help_btn.setToolTip("Open SOP Builder help.")
         self.help_btn.clicked.connect(lambda: self._open_context_help("tab.sop-builder"))
         title_row.addWidget(self.help_btn)
+        self.procedure_library_btn = QPushButton("Saved procedures…", self)
+        self.procedure_library_btn.setToolTip("Resume a working procedure, use a reviewed package, or share a portable SOP.")
+        self.procedure_library_btn.clicked.connect(self._open_procedure_library)
+        self.sop_work_btn = QPushButton("SOP work…", self)
+        self.sop_work_btn.setToolTip("Review reminders from adopted procedures and record outcomes.")
+        self.sop_work_btn.clicked.connect(self._open_sop_work)
+        self.received_conditions_btn = QPushButton("Review received conditions…", self)
+        self.received_conditions_btn.setToolTip("Review retained declarations and their source authority for reminder guidance. No radio changes.")
+        self.received_conditions_btn.clicked.connect(self._open_received_conditions)
+        self._sop_header_actions = QWidget(self)
+        self._sop_header_grid = QGridLayout(self._sop_header_actions)
+        self._sop_header_grid.setContentsMargins(0, 0, 0, 0)
+        self._sop_header_buttons = (self.procedure_library_btn, self.sop_work_btn, self.received_conditions_btn)
+        for column, button in enumerate(self._sop_header_buttons):
+            self._sop_header_grid.addWidget(button, 0, column)
+        self._sop_header_shape = None
         title_row.addStretch()
         self.utc_label = QLabel()
         self.local_label = QLabel()
@@ -4631,7 +4664,10 @@ class SOPTab(_LegacySOPTab):
         title_row.addWidget(self.local_label)
         self.time_toggle_btn = QPushButton("Times: Local")
         self.time_toggle_btn.clicked.connect(self._toggle_time_view)
-        outer.addLayout(title_row)
+        self._sop_header_layout.addWidget(self._sop_header_title)
+        self._sop_header_layout.addWidget(self._sop_header_actions)
+        self._sop_header_layout.addStretch()
+        outer.addLayout(self._sop_header_layout)
 
         self.plan_context_label = PlanContextLabel(
             "sop",
@@ -4696,7 +4732,7 @@ class SOPTab(_LegacySOPTab):
         self._traffic_suggestion_decisions: List[Any] = []
         self._traffic_focus_context: Dict[str, str] = {}
         if not self._defer_initial_load:
-            QTimer.singleShot(0, self.refresh_traffic_suggestions)
+            QTimer.singleShot(0, self, self.refresh_traffic_suggestions)
 
         self.sop_workbench_box = QGroupBox("SOP Workbench")
         sop_workbench_layout = QHBoxLayout(self.sop_workbench_box)
@@ -4775,6 +4811,10 @@ class SOPTab(_LegacySOPTab):
         self.export_pdf_btn.clicked.connect(self._export_pdf)
         self.export_json_action.triggered.connect(self._export_profile)
         self.import_json_action.triggered.connect(self._import_profile)
+        self.template_import_action = self.export_import_menu.addAction("SOP templates…")
+        self.template_import_action.triggered.connect(self._open_sop_templates)
+        self.imported_drafts_action = self.export_import_menu.addAction("Imported drafts…")
+        self.imported_drafts_action.triggered.connect(self._open_imported_sop_drafts)
         header.addWidget(self.new_btn)
         header.addWidget(self.save_btn)
         self.sop_more_btn = QToolButton(self)
@@ -5149,7 +5189,7 @@ class SOPTab(_LegacySOPTab):
         outer.addWidget(self.sop_review_toggle)
         self.sop_scroll.setVisible(False)
         outer.addWidget(self.sop_scroll, stretch=1)
-        QTimer.singleShot(0, self._apply_sop_responsive_layout)
+        QTimer.singleShot(0, self, self._apply_sop_responsive_layout)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -5157,6 +5197,22 @@ class SOPTab(_LegacySOPTab):
 
     def _apply_sop_responsive_layout(self) -> None:
         """Stack fixed-width builder bands before they create page scrolling."""
+        if hasattr(self, '_sop_header_buttons'):
+            available = max(1, self.width() - self.layout().contentsMargins().left() - self.layout().contentsMargins().right())
+            spacing = max(0, self._sop_header_grid.horizontalSpacing())
+            widths = [button.sizeHint().width() for button in self._sop_header_buttons]
+            action_width = sum(widths) + 2 * spacing
+            stacked = self._sop_header_title.sizeHint().width() + action_width + spacing > available
+            columns = 3 if action_width <= available else 2 if sum(widths[:2]) + spacing <= available else 1
+            shape = (stacked, columns)
+            if shape != self._sop_header_shape:
+                self._sop_header_shape = shape
+                self._sop_header_layout.setDirection(QBoxLayout.TopToBottom if stacked else QBoxLayout.LeftToRight)
+                for button in self._sop_header_buttons:
+                    self._sop_header_grid.removeWidget(button)
+                for index, button in enumerate(self._sop_header_buttons):
+                    row, column = divmod(index, columns)
+                    self._sop_header_grid.addWidget(button, row, column, 1, 2 if columns == 2 and index == 2 else 1)
         compact = self.width() < 1050
         hint = getattr(self, "sop_action_builder_hint", None)
         if hint is not None:
@@ -10116,51 +10172,8 @@ class SOPTab(_LegacySOPTab):
         return False
 
     def _import_profile(self) -> None:
-        timer = getattr(self, "_realtime_conflict_timer", None)
-        if timer is not None:
-            timer.stop()
-        prev_suppress = getattr(self, "_suppress_realtime_conflict_checks", False)
-        self._suppress_realtime_conflict_checks = True
-        try:
-            src, _ = QFileDialog.getOpenFileName(self, "Import SOP", "", "JSON Files (*.json)")
-            if not src:
-                return
-            payload = json.loads(Path(src).read_text(encoding="utf-8"))
-            profile = payload.get("profile")
-            if not isinstance(profile, dict):
-                raise ValueError("Invalid SOP import payload.")
-            category = self.manager._normalize_category(profile.get("category"))
-            target_profile = self.manager.ensure_category_profile(category)
-            target_id = int(target_profile.get("id") or 0)
-            if target_id <= 0:
-                raise ValueError("Could not resolve target SOP category profile.")
-
-            imported = dict(profile)
-            imported["id"] = target_id
-            imported["category"] = category
-            raw_actions = imported.pop("actions", [])
-            if not isinstance(raw_actions, list):
-                raw_actions = []
-            imported_actions: List[Dict[str, Any]] = []
-            for row in raw_actions:
-                if not isinstance(row, dict):
-                    continue
-                clean = dict(row)
-                clean.pop("id", None)
-                imported_actions.append(clean)
-
-            if category == self.CAT_HF and bool(imported.get("active", True)):
-                if not self._resolve_hf_activation_conflicts(imported_actions):
-                    return
-            self.manager.save_profile(imported, imported_actions, schedule_layer=None)
-            self._reload_profiles(select_id=target_id)
-            self._set_save_dirty(False)
-            self._emit_sop_data_changed()
-            QMessageBox.information(self, "Import SOP", "SOP imported.")
-        except Exception as e:
-            QMessageBox.warning(self, "Import SOP", str(e))
-        finally:
-            self._suppress_realtime_conflict_checks = prev_suppress
+        from freqinout.gui.sop_import_workflow import open_import
+        open_import(self)
 
     def apply_theme(self) -> None:
         try:

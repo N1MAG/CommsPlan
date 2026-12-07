@@ -70,6 +70,7 @@ class ConditionAlertMessage:
     operator_roles: tuple[str, ...] = ()
     operator_tiers: tuple[str, ...] = ()
     trusted_operator: bool = False
+    effective_context: object = None
 
 
 @dataclass(frozen=True)
@@ -246,6 +247,12 @@ def match_condition_alert_rules(
     message: ConditionAlertMessage | MessageIntelligence | Mapping[str, Any],
 ) -> tuple[ConditionAlertMatch, ...]:
     msg = _message(message)
+    from freqinout.core.message_intelligence_items import TrafficContext, classify_traffic_context, automation_eligible
+    if msg.effective_context is not None and not isinstance(msg.effective_context,TrafficContext):
+        return ()
+    context=msg.effective_context if isinstance(msg.effective_context,TrafficContext) else classify_traffic_context(msg.text)
+    if not automation_eligible(context):
+        return ()
     matches: list[ConditionAlertMatch] = []
     for raw_rule in rules:
         rule = raw_rule if isinstance(raw_rule, ConditionAlertRule) else normalize_condition_alert_rule(raw_rule)
@@ -314,6 +321,7 @@ def _message(value: ConditionAlertMessage | MessageIntelligence | Mapping[str, A
             operator_roles=_tokens(value.operator_roles),
             operator_tiers=_tokens(value.operator_tiers),
             trusted_operator=value.trusted_operator,
+            effective_context=value.effective_context,
         )
     if isinstance(value, MessageIntelligence):
         return condition_alert_message_from_intelligence(value)
@@ -405,12 +413,15 @@ def _auth_allowed(rule: ConditionAlertRule, msg: ConditionAlertMessage) -> bool:
     return signed and (trusted in {"trusted", "signed-and-trusted", "valid-trusted"} or msg.trusted_operator)
 
 
-def _match_text(rule: ConditionAlertRule, text: str):
+def _match_text(rule: ConditionAlertRule, text: str, *, all_matches=False):
     if rule.match_mode == "contains":
-        return re.search(re.escape(rule.pattern), text, flags=re.IGNORECASE)
-    if rule.match_mode == "whole-word":
-        return re.search(rf"\b{re.escape(rule.pattern)}\b", text, flags=re.IGNORECASE)
-    return re.search(rule.pattern, text, flags=re.IGNORECASE)
+        pattern = re.escape(rule.pattern)
+    elif rule.match_mode == "whole-word":
+        pattern = rf"\b{re.escape(rule.pattern)}\b"
+    else:
+        pattern = rule.pattern
+    return (re.finditer(pattern, text, flags=re.IGNORECASE) if all_matches
+            else re.search(pattern, text, flags=re.IGNORECASE))
 
 
 def _level_from_match(match: re.Match[str], capture: int | str) -> int | None:

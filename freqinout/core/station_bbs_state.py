@@ -32,6 +32,8 @@ def load_station_bbs_catalog(conn):
                     open_rule=row[5], retention_policy={'manual':'Keep until manually removed',
                     'expire_after_days':'Archive this location by age'}.get(row[6], 'Use global BBS archive policy'), retention_days=row[7])
         locations.append(data)
+    from freqinout.core.bbs_named_access_policy import sanitize_named_locations
+    locations = sanitize_named_locations(conn, locations)
     return dict(enabled=meta.get('station_enabled', '1') == '1',
                 managed_root=str(meta.get('station_managed_root') or ''),
                 default_location_id=str(meta.get('station_default_location_id') or 'default'),

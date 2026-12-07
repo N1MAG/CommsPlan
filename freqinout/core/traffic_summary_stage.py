@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -24,7 +25,15 @@ class SummaryStageContext:
     report_root: str
     report_kind: str = "legacy"
     companion_text: str = ""
-    target_minutes: int = 3
+    target_minutes: float | None = None
+    legacy_context_review_hash: str = ''
+    coverage_mode: str = "complete"
+    continuations: tuple[str, ...] = ()
+    rf_text: str = ""
+    editorial_review_hash: str = ""
+    operator_notes: str = ""
+    intelligence_db_path: str = ""
+    rf_style: str = "standard"
 
 
 def _recover_signed(path: Path, request: ComposeStageRequest) -> None:
@@ -43,27 +52,85 @@ def _recover_signed(path: Path, request: ComposeStageRequest) -> None:
         raise ValueError("Existing signed report content differs from this revision; no replacement was created.")
 
 
+def _payload_has_exact_report(payload,text):
+    """Decode our Standard Blank envelope; compare only its MESSAGE exactly.
+
+    LF/CRLF/CR and outer whitespace normalize as the released serializer does.
+    Byte lengths delimit the mg field, so source text cannot add another field.
+    """
+    data=payload.replace("\r\n","\n").replace("\r","\n").encode('utf-8')
+    header=re.match(rb'^<flmsg>[^\n]+\n:hdr_fm:(\d+) \n([^\n]+)\n:hdr_ed:(\d+) \n([^\n]+)\n<blankform>\n:mg:(\d+) ',data)
+    if not header:return False
+    if len(header[2])!=int(header[1]) or len(header[4])!=int(header[3]):return False
+    start=header.end();end=start+int(header[5])
+    if end>len(data) or data[end:] not in (b'',b'\n'):return False
+    try:body=data[start:end].decode('utf-8')
+    except UnicodeDecodeError:return False
+    message=text.replace("\r\n","\n").replace("\r","\n").strip()
+    if not message or not body.endswith(message):return False
+    prefix=body[:-len(message)]
+    if not prefix:return True
+    if not prefix.endswith('\n\n'):return False
+    fields=prefix[:-2].splitlines()
+    if not fields or len(fields)>6:return False
+    # The subject is one free-text line. Remaining envelope fields are ordered,
+    # unique metadata; extra unreviewed message lines are rejected.
+    order=['DTG','TO','FROM','PREC'];seen=[]
+    for field in fields[1:]:
+        key,sep,value=field.partition(':')
+        if not sep or key not in order or key in seen:return False
+        seen.append(key)
+    return seen==sorted(seen,key=order.index)
+
+
 def stage_summary_request(request: ComposeStageRequest, context: SummaryStageContext) -> ComposeStageResult:
     """Worker-only. A separate report ledger serializes retries across processes.
 
     Persistent artifacts are BBS sources; destination files are replaceable copies.
     No traffic-source schema, version metadata or automatic RF action is touched.
     """
+    if context.target_minutes is None:
+        context=dataclasses.replace(context,target_minutes=1.5 if context.snapshot.schema_version>=4 else 3)
+    if context.snapshot.schema_version==7:
+        from freqinout.core.traffic_summary_products_v1 import verify_product_current
+        verify_product_current(context.intelligence_db_path,context.snapshot)
     validate_review(context.snapshot, context.edited_text, context.excluded_ids,
-                    report_kind=context.report_kind, target_minutes=context.target_minutes)
-    if (context.snapshot.schema_version == 2 or context.report_kind != "legacy") and not context.snapshot.station_callsign:
+                    report_kind=context.report_kind, target_minutes=context.target_minutes, coverage_mode=context.coverage_mode,operator_notes=context.operator_notes,rf_style=context.rf_style)
+    if context.snapshot.schema_version==6 and context.snapshot.incident_context.get('prior_accepted_id'):
+        from freqinout.core.traffic_summary_incidents_v1 import verify_incident_baseline_origin
+        if not context.intelligence_db_path:
+            raise ValueError('Verify the incident baseline against the local station ledger before staging')
+        verify_incident_baseline_origin(context.intelligence_db_path,context.snapshot)
+    from freqinout.core.impact_report_policy import enabled as impact_enabled
+    if context.snapshot.scope.traffic_mode == "all" and not impact_enabled(context.snapshot):
+        raise ValueError("All-context output is review only; choose Normal or Exercise reports before staging.")
+    if context.snapshot.schema_version < 3 or context.snapshot.item_diagnostics.get("legacy_context_review_required") or context.snapshot.item_diagnostics.get("legacy_parents"):
+        expected=hashlib.sha256(context.edited_text.encode('utf-8')).hexdigest()
+        if context.legacy_context_review_hash != expected:
+            raise ValueError('Review historical traffic context for this exact draft before staging, or regenerate with current context policy.')
+    if (context.snapshot.schema_version >= 2 or context.report_kind != "legacy") and not context.snapshot.station_callsign:
         raise ValueError("Set the station callsign and generate the report before staging.")
-    normalized_text = context.edited_text.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if normalized_text not in request.payload:
-        raise ValueError("Compose payload does not contain this reviewed report.")
+    from freqinout.core.traffic_summary_store import require_editorial_review
+    require_editorial_review(context.snapshot,context.edited_text,context.excluded_ids,report_kind=context.report_kind,target_minutes=context.target_minutes,coverage_mode=context.coverage_mode,editorial_review_hash=context.editorial_review_hash,operator_notes=context.operator_notes,rf_style=context.rf_style)
+    if not _payload_has_exact_report(request.payload,context.edited_text):
+        raise ValueError("Compose payload does not contain this exact reviewed report as its MESSAGE.")
     root = Path(context.report_root).expanduser().resolve()
     if context.report_kind == "legacy":
-        revision = save_summary_revision(root, context.snapshot, context.edited_text, excluded_ids=context.excluded_ids)
+        revision = save_summary_revision(root, context.snapshot, context.edited_text, excluded_ids=context.excluded_ids,
+            **({'intelligence_db_path':context.intelligence_db_path} if context.snapshot.schema_version==7 else {}))
     else:
-        rf_text = context.edited_text if context.report_kind == "rf" else context.companion_text
+        rf_text = context.edited_text if context.report_kind == "rf" else (context.rf_text or context.companion_text)
         detailed_text = context.edited_text if context.report_kind == "detailed" else context.companion_text
+        continuations=list(context.continuations)
+        if context.report_kind.startswith("continuation:"):
+            index=int(context.report_kind.partition(":")[2])-1
+            if not 0<=index<len(continuations):
+                raise ValueError("Choose an available continuation")
+            continuations[index]=context.edited_text
         revision = save_summary_bundle(root, context.snapshot, rf_text, detailed_text,
-            target_minutes=context.target_minutes, excluded_ids=context.excluded_ids, active_kind=context.report_kind)
+            target_minutes=context.target_minutes, excluded_ids=context.excluded_ids, active_kind=context.report_kind,
+            coverage_mode=context.coverage_mode,continuations=tuple(continuations),operator_notes=context.operator_notes,rf_style=context.rf_style,
+            **({'intelligence_db_path':context.intelligence_db_path} if context.snapshot.schema_version==7 else {}))
     if not request.plans or not any(p.requested and p.ready for p in request.plans):
         return ComposeStageResult(request.generation, problems=("Choose at least one ready file destination.",))
     plans = tuple(p for p in request.plans if p.requested)
@@ -90,6 +157,8 @@ def stage_summary_request(request: ComposeStageRequest, context: SummaryStageCon
         row = ledger.execute("SELECT state_json FROM actions WHERE action_key=?", (action_key,)).fetchone()
         state = json.loads(row[0]) if row else {}
         for plan in plans:
+            if context.snapshot.schema_version==7:
+                verify_product_current(context.intelligence_db_path,context.snapshot)
             if not plan.ready:
                 skipped.append(plan.note or f"{plan.label} is unavailable.")
                 continue
@@ -144,6 +213,8 @@ def stage_summary_request(request: ComposeStageRequest, context: SummaryStageCon
                 record["sha256"] = digest
                 state[plan.key] = record
                 # Exclusive copy is idempotent, never overwrites unrelated station files.
+                if context.snapshot.schema_version==7:
+                    verify_product_current(context.intelligence_db_path,context.snapshot)
                 _atomic_bytes(destination, data)
                 outputs.append(str(destination))
                 durable[plan.key] = persistent
@@ -161,6 +232,8 @@ def stage_summary_request(request: ComposeStageRequest, context: SummaryStageCon
                                  "receipt_basis": "stored_receipt_window"})
                 publish_request = dataclasses.replace(request, source_id="traffic-summary:" + context.snapshot.report_id + ":" + revision.stem,
                                                       metadata=tuple(metadata.items()))
+                if context.snapshot.schema_version==7:
+                    verify_product_current(context.intelligence_db_path,context.snapshot)
                 artifact_id, publish_path = _publish_to_managed_bbs(publish_request, durable)
             except Exception as exc:
                 problems.append(f"Managed BBS: {exc}")

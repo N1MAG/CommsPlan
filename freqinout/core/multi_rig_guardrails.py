@@ -214,6 +214,57 @@ def _varac_shared_db_is_cluster_scoped(
     return any(radio_ids.issubset(member_ids) for member_ids in cluster_members.values())
 
 
+def varac_shared_bbs_members_are_cluster_scoped(
+    matches: Iterable[Mapping[str, Any]],
+    bbs_path: object,
+    memberships: Iterable[Mapping[str, Any]],
+    *,
+    normalize_path: Callable[[object], str | None] = _normalized_path_key,
+) -> bool:
+    """Confirm every radio belongs to one cluster that owns this BBS path."""
+    radio_ids = {int(row.get("id", 0) or 0) for row in matches}
+    normalized_path = normalize_path(bbs_path)
+    if not radio_ids or 0 in radio_ids or not normalized_path:
+        return False
+    clusters_by_radio: dict[int, set[int]] = {radio_id: set() for radio_id in radio_ids}
+    matched_paths: dict[int, str | None] = {}
+    for member in memberships:
+        if not _coerce_bool_int(member.get("enabled"), False):
+            continue
+        radio_id = _coerce_optional_int(member.get("device_profile_id"), 0) or 0
+        cluster_id = _coerce_optional_int(member.get("cluster_id"), 0) or 0
+        if radio_id not in radio_ids or cluster_id <= 0:
+            continue
+        clusters_by_radio[radio_id].add(cluster_id)
+        member_path = normalize_path(member.get("shared_bbs_path"))
+        if cluster_id in matched_paths and matched_paths[cluster_id] != member_path:
+            return False
+        matched_paths[cluster_id] = member_path
+    cluster_sets = tuple(clusters_by_radio.values())
+    if any(len(clusters) != 1 for clusters in cluster_sets):
+        return False
+    cluster_id = next(iter(cluster_sets[0]))
+    return all(clusters == {cluster_id} for clusters in cluster_sets) and matched_paths.get(cluster_id) == normalized_path
+
+
+def load_varac_bbs_memberships(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Read durable membership evidence without changing or migrating the schema."""
+    if not (_table_exists(conn, "varac_clusters") and _table_exists(conn, "varac_cluster_members")):
+        return []
+    try:
+        return _fetchall_dicts(
+            conn,
+            """
+            SELECT m.cluster_id, m.device_profile_id, m.enabled, c.shared_bbs_path
+              FROM varac_cluster_members m
+              JOIN varac_clusters c ON c.id=m.cluster_id
+            """,
+        )
+    except sqlite3.OperationalError:
+        # An old or partial schema cannot establish cluster ownership.
+        return []
+
+
 def _duplicate_value_warnings(
     rows: Iterable[Mapping[str, Any]],
     *,
@@ -309,14 +360,21 @@ def collect_multi_rig_guardrail_warnings(conn: sqlite3.Connection) -> tuple[Mult
             else None,
         )
     )
+    bbs_warnings = _duplicate_value_warnings(
+        rows,
+        warning_type="duplicate_varac_bbs_dir",
+        resource_type="VarAC live BBS directory",
+        value_getter=lambda row: _normalized_path_key(row.get("varac_bbs_dir"))
+        if _coerce_bool_int(row.get("use_varac"), False)
+        else None,
+    )
+    memberships = load_varac_bbs_memberships(conn) if bbs_warnings else []
+    rows_by_id = {int(row.get("id", 0) or 0): row for row in rows}
     warnings.extend(
-        _duplicate_value_warnings(
-            rows,
-            warning_type="duplicate_varac_bbs_dir",
-            resource_type="VarAC live BBS directory",
-            value_getter=lambda row: _normalized_path_key(row.get("varac_bbs_dir"))
-            if _coerce_bool_int(row.get("use_varac"), False)
-            else None,
+        warning for warning in bbs_warnings
+        if not varac_shared_bbs_members_are_cluster_scoped(
+            (rows_by_id[radio_id] for radio_id in warning.affected_radio_ids if radio_id in rows_by_id),
+            warning.resource_value, memberships,
         )
     )
     varac_db_warnings = _duplicate_value_warnings(
@@ -327,7 +385,6 @@ def collect_multi_rig_guardrail_warnings(conn: sqlite3.Connection) -> tuple[Mult
         if _coerce_bool_int(row.get("use_varac"), False)
         else None,
     )
-    rows_by_id = {int(row.get("id", 0) or 0): row for row in rows}
     warnings.extend(
         warning
         for warning in varac_db_warnings

@@ -7,7 +7,7 @@ from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from freqinout.core.dependency_health import get_dependency_health_registry
 from freqinout.core.ingest_runtime_status import runtime_source_view_rows_from_skip_reasons
-from freqinout.core.scheduler_events import load_recent_scheduler_events
+from freqinout.core.scheduler_events import load_scheduler_event_page
 
 
 ScopeResolver = Callable[[str, Mapping[str, object]], str]
@@ -196,6 +196,8 @@ def _dependency_label(key: str, owner: str = "") -> str:
 
 def _scheduler_health_label(value: object) -> str:
     raw = str(value or "").strip().replace("-", "_")
+    if raw.startswith("varac_ptt_recovery_"):
+        return "VarAC PTT recovery"
     labels = {
         "fldigi_busy": "Scheduler hold: FLDigi RX activity",
         "js8_busy": "Scheduler hold: JS8Call busy",
@@ -361,6 +363,10 @@ def _item_from_snapshot(
         action = "Manual QSY holds this radio until Resume Schedule or its timer expires."
         warning = False
         backoff = False
+    elif key.startswith("scheduler:varac-ptt-recovery") and warning:
+        severity = "danger"
+        state = "Recovery needed"
+        action = str(metadata.get("action") or last_error)
     elif backoff:
         severity = "warning" if warning else "info"
         state = "Retry waiting"
@@ -441,6 +447,7 @@ def _item_from_snapshot(
         "failures": failures,
         "slow": slow,
         "is_issue": severity in {"danger", "warning"},
+        **({"recovery_port": metadata["recovery_port"]} if "recovery_port" in metadata else {}),
         "group": "background_ingest" if str(key or "").strip().lower().startswith("background-ingest:") else "",
     }
 
@@ -1128,6 +1135,7 @@ def summarize_station_health(
     *,
     include_ok: bool = True,
     include_scheduler_events: bool = False,
+    scheduler_before_id: Optional[int] = None,
     scope_resolver: Optional[ScopeResolver] = None,
     identity_resolver: Optional[Callable[[str], Mapping[str, object]]] = None,
     extra_items: Optional[Iterable[Mapping[str, object]]] = None,
@@ -1178,13 +1186,22 @@ def summarize_station_health(
         severity = "danger"
     elif issue_items:
         severity = "warning"
-    recent_scheduler_events = (
-        _summarize_scheduler_events(load_recent_scheduler_events(limit=100)) if include_scheduler_events else []
-    )
+    scheduler_history = {"events": [], "limit": 100, "has_older": False,
+                         "oldest_utc": None, "newest_utc": None, "error": None,
+                         "next_before_id": None}
+    recent_scheduler_events = []
+    if include_scheduler_events:
+        # Health's latest-success/issue scope always refers to the newest page.
+        newest = load_scheduler_event_page(limit=100)
+        recent_scheduler_events = _summarize_scheduler_events(newest.get("events", []))
+        scheduler_history = (load_scheduler_event_page(limit=100, before_id=scheduler_before_id)
+                             if scheduler_before_id is not None else newest)
+        scheduler_history = dict(scheduler_history, before_id=scheduler_before_id)
     return {
         "severity": severity,
         "issue_count": len(issue_items),
         "items": items,
         "issue_items": issue_items,
         "recent_scheduler_events": recent_scheduler_events,
+        "scheduler_history": scheduler_history,
     }

@@ -431,6 +431,7 @@ class ResourcesTab(QWidget):
         self.tabs = QTabWidget(self)
         self.tabs.setObjectName("toolsResourcesTabs")
         self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setDrawBase(False)
         self.tabs.setUsesScrollButtons(True)
         self.tabs.setAccessibleName("Tools and Resources workspace")
         for title in self.TAB_LABELS:
@@ -464,7 +465,7 @@ class ResourcesTab(QWidget):
         if index in self._pages or index < 0:
             return
         if index == 0:
-            page: QWidget = FrequencyCatalogView(self.store, self.tabs)
+            page: QWidget = FrequencyCatalogView(self.store, self.tabs, discovery_enabled=True)
             page.review_export_requested.connect(self._open_frequency_export_review)
         elif index == 1:
             page = NetDirectoryView(self.store, self.tabs)

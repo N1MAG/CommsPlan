@@ -4,10 +4,51 @@ import datetime as dt
 import json
 import math
 import sqlite3
+import sys
+from functools import lru_cache
+from freqinout.core.map_read_budget import map_read_budget
+from freqinout.core.observation_time import parse_observation_utc, candidate_date_bounds
 from freqinout.core.sqlite_utils import connect_sqlite_readonly
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+
+def propagation_service_for_profile(*, default_profiles, config_dir: Path, climatology_month=None):
+    """Construct paths only; workers own all optional asset inspection/reads."""
+    bundle = Path(getattr(sys, '_MEIPASS', '') or Path(__file__).parents[2])
+    assets = bundle / 'config' / 'propagation'
+    override = Path(config_dir) / 'propagation'
+    return PropagationService(default_profiles=default_profiles,
+        profiles_path=override / 'prop_profiles.json',
+        climatology_db_path=override / 'prop_climatology.db',
+        fallback_profiles_path=assets / 'prop_profiles.json',
+        fallback_climatology_db_path=assets / 'prop_climatology.db',
+        outcome_db_path=Path(config_dir) / 'freqinout_nets.db',
+        db_index_mode='floor5', climatology_month=climatology_month)
+
+
+def guidance_evidence_text(info: Mapping[str, Any] | None) -> str:
+    """Explain actual support; a suitability index is not delivery confidence."""
+    info = info or {}
+    if info.get('model_basis') == 'unavailable':
+        return 'Path estimate unavailable'
+    basis = {'climatology':'monthly climatology', 'distance_profile':'distance/time profile',
+             'generic_profile':'generic distance/time profile (limited band model)', 'mixed':'mixed model inputs'}.get(info.get('model_basis'), 'model estimate')
+    if float(info.get('blend_weight') or 0) > 0:
+        scope = 'pooled historical activity' if info.get('pooled') else 'target historical activity'
+        count = int(info.get('sample_count') or 0)
+        age = info.get('latest_age_days')
+        detail = f" · {count} records" if count else ''
+        if age is not None:
+            detail += f" · latest {float(age)*24:.0f}h ago"
+        return f"{basis} + {scope}{detail}; not delivery probability"
+    reason = info.get('reason_code')
+    note = ('historical activity unavailable' if info.get('history_state') == 'unavailable' else
+            'historical blending disabled' if reason == 'BLEND_DISABLED' else
+            'target history not assessed' if reason in {'MODEL_ONLY','NO_TARGET',None} else
+            'local evidence insufficient' if reason == 'SPARSE_HISTORY' else 'history not contributing')
+    return f"Model only · {basis}; {note}"
 
 
 class PropagationService:
@@ -25,6 +66,8 @@ class PropagationService:
         profiles_path: Optional[Path] = None,
         climatology_db_path: Optional[Path] = None,
         outcome_db_path: Optional[Path] = None,
+        fallback_profiles_path: Optional[Path] = None,
+        fallback_climatology_db_path: Optional[Path] = None,
         db_index_mode: str = "floor5",
         climatology_month: Optional[int] = None,
     ) -> None:
@@ -34,6 +77,9 @@ class PropagationService:
         self._profiles_path = Path(profiles_path) if profiles_path else None
         self._climatology_db_path = Path(climatology_db_path) if climatology_db_path else None
         self._outcome_db_path = Path(outcome_db_path) if outcome_db_path else None
+        self._fallback_profiles_path = fallback_profiles_path
+        self._fallback_climatology_db_path = fallback_climatology_db_path
+        self._loaded_months: List[int] = []
         self._db_index_mode = str(db_index_mode).strip().lower()
         self._climatology_month = climatology_month
 
@@ -48,6 +94,13 @@ class PropagationService:
         self._empirical_cache_max_entries = 4000
         self._empirical_cache_prune_interval_sec = 15.0
         self._empirical_cache_last_prune_mono = 0.0
+        self._evidence_utc = None
+
+    def begin_forecast(self, evidence_utc: dt.datetime) -> None:
+        """Start one worker batch; never reuse evidence across refresh/ingest."""
+        self._evidence_utc = evidence_utc.astimezone(dt.timezone.utc)
+        self._empirical_cache.clear()
+        self._outcome_table_checked = False
 
     def _prune_empirical_cache(self, now_mono: float) -> None:
         # Skip frequent pruning in hot paths.
@@ -87,48 +140,72 @@ class PropagationService:
         if self._profiles_cache is not None:
             return self._profiles_cache
         profiles = {k: dict(v) for k, v in self._default_profiles.items()}
-        path = self._profiles_path
-        if path and path.exists():
+        for path in dict.fromkeys((self._fallback_profiles_path, self._profiles_path)):
+            if not path:
+                continue
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                if path.stat().st_size > 65536:
+                    continue
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
                 if isinstance(raw, dict):
                     for key, value in raw.items():
                         band = str(key).strip().upper()
                         if band in profiles and isinstance(value, dict):
-                            profiles[band].update(value)
-            except Exception:
-                # Keep defaults on malformed profile files.
-                pass
+                            for name in ('ideal_km', 'spread_km', 'day', 'night'):
+                                number = value.get(name)
+                                try:
+                                    number = float(number) if type(number) in (int,float) else None
+                                except (ValueError, OverflowError):
+                                    number = None
+                                if (number is not None and math.isfinite(number)
+                                        and number >= 0 and (name != 'spread_km' or number > 0)):
+                                    profiles[band][name] = float(number)
+            except (OSError, ValueError, TypeError):
+                pass  # Optional override cannot destroy the shipped model.
         self._profiles_cache = profiles
         return profiles
 
-    def load_climatology_cache(self) -> None:
-        if self._db_loaded:
+    def load_climatology_cache(self, month: Optional[int] = None) -> None:
+        month = int(month or self._climatology_month or dt.datetime.now(dt.timezone.utc).month)
+        if month in self._loaded_months:
             return
+        values = {}
+        for path in dict.fromkeys((self._climatology_db_path, self._fallback_climatology_db_path)):
+            if not path:
+                continue
+            conn = None
+            try:
+                if not path.is_file():
+                    continue
+                # Optional assets have an isolated bounded error scope. A bad
+                # override falls back without poisoning the traffic snapshot;
+                # nested scopes still inherit the outer map deadline.
+                with map_read_budget(seconds=.5, row_limit=20001):
+                    conn = connect_sqlite_readonly(path, timeout=.25)
+                    rows = conn.execute("SELECT month, band, lat_idx, lon_idx, muf_score FROM muf_grid WHERE month=? LIMIT 20001", (month,)).fetchall()
+                if len(rows) > 20000:
+                    continue
+                for m, band, lat, lon, score in rows:
+                    score = float(score)
+                    max_lat, max_lon = (360, 720) if self._db_index_mode == 'round_halfdeg' else (35, 71)
+                    if (type(lat) is not int or type(lon) is not int or not 0 <= lat <= max_lat
+                            or not 0 <= lon <= max_lon or not math.isfinite(score) or not 0 <= score <= 100):
+                        raise ValueError('Invalid propagation grid')
+                    values[(int(m), str(band).upper(), lat, lon)] = score
+                if values:
+                    break
+            except (OSError, sqlite3.Error, TypeError, ValueError):
+                values = {}
+        while len(self._loaded_months) >= 2:
+            expired = self._loaded_months.pop(0)
+            self._db_cache = {k: v for k, v in self._db_cache.items() if k[0] != expired}
+        self._loaded_months.append(month)
+        self._db_cache.update(values)
         self._db_loaded = True
-        path = self._climatology_db_path
-        if not path or not path.exists():
-            self._db_available = False
-            return
-        try:
-            conn = connect_sqlite_readonly(path)
-            cur = conn.cursor()
-            sql = "SELECT month, band, lat_idx, lon_idx, muf_score FROM muf_grid"
-            if self._climatology_month is None:
-                cur.execute(sql)
-            else:
-                # A map snapshot needs only the current month, never the full archive.
-                cur.execute(sql + " WHERE month=? LIMIT 20000", (self._climatology_month,))
-            for month, band, lat_idx, lon_idx, score in cur.fetchall():
-                key = (int(month), str(band).upper(), int(lat_idx), int(lon_idx))
-                self._db_cache[key] = float(score)
-            conn.close()
-            self._db_available = bool(self._db_cache)
-        except Exception:
-            self._db_available = False
+        self._db_available = bool(self._db_cache)
 
     def lookup_db_score(self, band: str, lat: float, lon: float, month: int) -> Optional[float]:
-        self.load_climatology_cache()
+        self.load_climatology_cache(month)
         if not self._db_available:
             return None
         idx = self._coords_to_indices(lat, lon)
@@ -175,7 +252,8 @@ class PropagationService:
             offset = float(lon) / 15.0
         except Exception:
             offset = 0.0
-        hour = (int(utc_dt.hour) + offset) % 24
+        utc_dt = utc_dt.replace(tzinfo=dt.timezone.utc) if utc_dt.tzinfo is None else utc_dt.astimezone(dt.timezone.utc)
+        hour = (utc_dt.hour + utc_dt.minute / 60.0 + utc_dt.second / 3600.0 + offset) % 24
         return int(hour)
 
     @staticmethod
@@ -207,38 +285,55 @@ class PropagationService:
         dphi = math.radians(lat2 - lat1)
         dlon = math.radians(lon2 - lon1)
         a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlon / 2.0) ** 2
+        a = max(0.0, min(1.0, a))
         c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
         return r * c
 
-    def modeled_band_score(
-        self,
-        *,
-        band: str,
-        user_ll: Tuple[float, float],
-        dest_lat: float,
-        dest_lon: float,
-        now_utc: dt.datetime,
-        distance_km: float,
-    ) -> float:
-        mid_lat = (user_ll[0] + dest_lat) / 2.0
-        mid_lon = (user_ll[1] + dest_lon) / 2.0
+    @staticmethod
+    def path_midpoint(origin, destination):
+        """Spherical short-path midpoint; an antipode has no unique short path."""
+        lat1, lon1 = origin; lat2, lon2 = destination
+        if not all(math.isfinite(v) for v in (lat1, lon1, lat2, lon2)) or not (-90 <= lat1 <= 90 and -90 <= lat2 <= 90 and -180 <= lon1 <= 180 and -180 <= lon2 <= 180):
+            return None
+        vectors = [(math.cos(math.radians(lat))*math.cos(math.radians(lon)),
+                    math.cos(math.radians(lat))*math.sin(math.radians(lon)), math.sin(math.radians(lat)))
+                   for lat, lon in (origin, destination)]
+        x,y,z = (sum(v[i] for v in vectors) for i in range(3))
+        if math.sqrt(x*x+y*y+z*z) < 1e-10:
+            return None
+        return math.degrees(math.atan2(z, math.hypot(x,y))), math.degrees(math.atan2(y,x))
+
+    def modeled_band_score(self, *, band: str, user_ll: Tuple[float, float],
+                           dest_lat: float, dest_lon: float, now_utc: dt.datetime,
+                           distance_km: float, details_out: Optional[dict] = None) -> float:
+        midpoint = self.path_midpoint(user_ll, (dest_lat, dest_lon))
+        if midpoint is None or not math.isfinite(distance_km) or distance_km < 0:
+            if details_out is not None: details_out['model_basis'] = 'unavailable'
+            return 0.0
+        mid_lat, mid_lon = midpoint
         hour_local = self.local_hour_from_lon(now_utc, mid_lon)
         base = self.band_score_db(band, mid_lat, mid_lon, int(now_utc.month))
         if base is None:
-            base = self.band_score(band, float(distance_km), int(now_utc.hour))
-        diurnal = self.diurnal_weight(band, hour_local)
-        path_weight = self.path_band_weight(band, float(distance_km), hour_local)
-        score = float(base) * float(diurnal) * float(path_weight)
-        return max(0.0, min(100.0, score))
+            prof = self.load_profiles().get(str(band).strip().upper(), {})
+            # Distance suitability only. Apply longitude-local day/night once below.
+            base = 100.0 * max(0., 1. - abs(float(distance_km) - float(prof.get('ideal_km', 2000))) / max(1.,float(prof.get('spread_km', 2000))))
+            basis = 'distance_profile' if prof else 'generic_profile'
+        else:
+            basis = 'climatology'
+        if details_out is not None: details_out['model_basis'] = basis
+        score = base * self.diurnal_weight(band, hour_local) * self.path_band_weight(band, distance_km, hour_local)
+        return self._clamp(score, 0.0, 100.0)
 
     @staticmethod
     def _clamp(value: float, lo: float, hi: float) -> float:
-        return max(float(lo), min(float(hi), float(value)))
+        number = float(value)
+        return max(float(lo), min(float(hi), number)) if math.isfinite(number) else float(lo)
 
     @staticmethod
     def _safe_float(value: object, default: float) -> float:
         try:
-            return float(value)
+            number = float(value)
+            return number if math.isfinite(number) else float(default)
         except Exception:
             return float(default)
 
@@ -296,6 +391,7 @@ class PropagationService:
         if not path or not path.exists():
             self._outcome_table_available = False
             return False
+        conn = None
         try:
             conn = connect_sqlite_readonly(path)
             cur = conn.cursor()
@@ -303,23 +399,16 @@ class PropagationService:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='prop_contact_events'"
             )
             self._outcome_table_available = cur.fetchone() is not None
-            conn.close()
         except Exception:
             self._outcome_table_available = False
+        finally:
+            if conn is not None:
+                conn.close()
         return self._outcome_table_available
 
     @staticmethod
     def _parse_ts_utc(ts_utc: str) -> Optional[dt.datetime]:
-        txt = (ts_utc or "").strip()
-        if not txt:
-            return None
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-            try:
-                parsed = dt.datetime.strptime(txt[:19], fmt)
-                return parsed.replace(tzinfo=dt.timezone.utc)
-            except Exception:
-                continue
-        return None
+        return parse_observation_utc(ts_utc)
 
     def _weighted_history(
         self,
@@ -341,6 +430,7 @@ class PropagationService:
                 "weighted_attempt_recent": 0.0,
                 "unique_days_recent": 0.0,
                 "recency_factor": 0.0,
+                "history_state": 'unavailable',
             }
         path = self._outcome_db_path
         if not path:
@@ -350,6 +440,7 @@ class PropagationService:
                 "weighted_attempt_recent": 0.0,
                 "unique_days_recent": 0.0,
                 "recency_factor": 0.0,
+                "history_state": 'unavailable',
             }
         origin_grid6 = (origin_grid6 or "").strip().upper()
         target_type = (target_type or "").strip().upper()
@@ -361,30 +452,51 @@ class PropagationService:
                 "weighted_attempt_recent": 0.0,
                 "unique_days_recent": 0.0,
                 "recency_factor": 0.0,
+                "history_state": 'unavailable',
             }
         params: List[object]
         sql = (
             "SELECT ts_utc, outcome FROM prop_contact_events "
-            "WHERE origin_grid6=? AND target_type=? AND band=? AND ts_utc>=? "
+            "WHERE origin_grid6=? AND target_type=? AND band=? AND ts_utc>=? AND ts_utc<? "
+            "AND _prop_ts(ts_utc)>=? AND _prop_ts(ts_utc)<=? "
+            "AND UPPER(TRIM(outcome)) IN ('HEARD','DELIVERED','ACKED','QSO','FAILED') "
         )
         cutoff = now_utc - dt.timedelta(days=max(1.0, float(history_cap_days)))
+        low_date, high_date = candidate_date_bounds(cutoff, now_utc)
         params = [
             origin_grid6,
             target_type,
             band,
-            cutoff.astimezone(dt.timezone.utc).strftime("%Y-%m-%d"),
+            low_date, high_date, cutoff.timestamp(), now_utc.timestamp(),
         ]
         if target_id is not None:
             sql += "AND target_id=? "
             params.append((target_id or "").strip().upper())
-        sql += "ORDER BY ts_utc DESC LIMIT ?"
-        params.append(int(max(100, row_limit)))
+        limit = int(max(100, row_limit))
+        conn = None
         try:
-            conn = connect_sqlite_readonly(path)
-            cur = conn.cursor()
-            cur.execute(sql, tuple(params))
-            rows = cur.fetchall()
-            conn.close()
+            conn = connect_sqlite_readonly(path, timeout=.25)
+            @lru_cache(maxsize=2048)
+            def instant(value):
+                parsed = parse_observation_utc(value)
+                return parsed.timestamp() if parsed is not None else None
+            conn.create_function('_prop_ts', 1, instant, deterministic=True)
+            deadline = min(time.monotonic() + 1.0, getattr(getattr(conn, '_budget', None), 'deadline', float('inf')))
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            conn.execute('BEGIN')
+            canonical = "length(ts_utc)=19 AND substr(ts_utc,11,1)=' '"
+            # Canonical ingest uses indexed UTC text order. Only legacy ISO
+            # variants need a parsed sort. Both validate before their LIMIT;
+            # merging their bounded pages preserves cross-format recency.
+            raw_select = sql.replace('SELECT ts_utc, outcome', 'SELECT ts_utc, outcome, rowid')
+            normal = raw_select.replace('AND _prop_ts', f'AND ({canonical}) AND _prop_ts', 1)
+            normal += 'AND ts_utc<=? ORDER BY ts_utc DESC, rowid DESC LIMIT ?'
+            rows = conn.execute(normal, (*params, now_utc.strftime('%Y-%m-%d %H:%M:%S'), limit)).fetchall()
+            legacy = raw_select.replace('AND _prop_ts', f'AND NOT ({canonical}) AND _prop_ts', 1)
+            legacy += 'ORDER BY _prop_ts(ts_utc) DESC, rowid DESC LIMIT ?'
+            rows += conn.execute(legacy, (*params, limit)).fetchall()
+            rows.sort(key=lambda row: (instant(row[0]), row[2]), reverse=True)
+            rows = [(row[0], row[1]) for row in rows[:limit]]
         except Exception:
             return {
                 "weighted_attempt": 0.0,
@@ -392,7 +504,12 @@ class PropagationService:
                 "weighted_attempt_recent": 0.0,
                 "unique_days_recent": 0.0,
                 "recency_factor": 0.0,
+                "history_state": 'unavailable',
             }
+
+        finally:
+            if conn is not None:
+                conn.close()
 
         weighted_attempt = 0.0
         weighted_success = 0.0
@@ -419,11 +536,14 @@ class PropagationService:
                 unique_days_recent.add(ts.strftime("%Y-%m-%d"))
         recency_factor = 0.0 if not math.isfinite(min_age) else math.pow(0.5, min_age / half_life)
         return {
+            "history_state": 'available',
             "weighted_attempt": weighted_attempt,
             "weighted_success": weighted_success,
             "weighted_attempt_recent": weighted_attempt_recent,
             "unique_days_recent": float(len(unique_days_recent)),
             "recency_factor": recency_factor,
+            "sample_count": len(rows),
+            "latest_age_days": min_age if math.isfinite(min_age) else None,
         }
 
     def blend_modeled_score(
@@ -436,6 +556,7 @@ class PropagationService:
         target_id: str,
         band: str,
         blend_settings: Optional[Mapping[str, object]] = None,
+        evidence_utc: Optional[dt.datetime] = None,
     ) -> Tuple[float, Dict[str, Any]]:
         cfg = self._normalize_blend_settings(blend_settings)
         modeled = self._clamp(float(modeled_score), 0.0, 100.0)
@@ -460,11 +581,11 @@ class PropagationService:
                 "pooled": False,
             }
 
-        # Historical evidence changes on ingest, not meaningfully between the
-        # morning/day/night model points rendered in one refresh. A UTC-day
-        # cache key avoids repeating the same bounded SQLite history scan for
-        # each display window.
-        day_bucket = int(now_utc.timestamp() // 86_400)
+        # Forecast windows share an explicit issue-time history snapshot, not
+        # a final score. New refreshes have a new issue time; every window still
+        # recomputes its model-dependent blend/confidence from those aggregates.
+        evidence_utc = (evidence_utc or self._evidence_utc or now_utc).astimezone(dt.timezone.utc)
+        issue_bucket = evidence_utc.timestamp()
         sig = (
             round(cfg["alpha"], 3),
             round(cfg["beta"], 3),
@@ -475,24 +596,18 @@ class PropagationService:
             int(cfg["recent_window_days"]),
             int(cfg["history_cap_days"]),
         )
-        cache_key = ("blend", day_bucket, origin, ttype, tid, bnd, sig)
+        cache_key = ("history", issue_bucket, origin, ttype, tid, bnd, sig)
         now_mono = time.monotonic()
         self._prune_empirical_cache(now_mono)
         cached = self._empirical_cache.get(cache_key)
-        if cached and (now_mono - cached[0]) < self._empirical_cache_ttl_sec:
-            info = dict(cached[1])
-            return float(info.get("final_score", modeled)), info
-
-        primary = self._weighted_history(
-            now_utc=now_utc,
-            origin_grid6=origin,
-            target_type=ttype,
-            target_id=tid,
-            band=bnd,
-            half_life_days=cfg["half_life_days"],
-            recent_window_days=cfg["recent_window_days"],
-            history_cap_days=cfg["history_cap_days"],
-        )
+        history = cached[1] if cached and (now_mono - cached[0]) < self._empirical_cache_ttl_sec else None
+        if history is None:
+            history = {}
+            history['primary'] = self._weighted_history(now_utc=evidence_utc, origin_grid6=origin,
+                target_type=ttype, target_id=tid, band=bnd, half_life_days=cfg['half_life_days'],
+                recent_window_days=cfg['recent_window_days'], history_cap_days=cfg['history_cap_days'])
+            self._empirical_cache[cache_key] = (now_mono, history)
+        primary = history['primary']
         gate_attempt = cfg["gate_attempt_min"]
         gate_days = int(cfg["gate_unique_days_min"])
         p_gate = (
@@ -503,16 +618,11 @@ class PropagationService:
         pooled = False
         max_blend = cfg["max_blend_weight"]
         if not p_gate:
-            pooled_hist = self._weighted_history(
-                now_utc=now_utc,
-                origin_grid6=origin,
-                target_type=ttype,
-                target_id=None,
-                band=bnd,
-                half_life_days=cfg["half_life_days"],
-                recent_window_days=cfg["recent_window_days"],
-                history_cap_days=cfg["history_cap_days"],
-            )
+            if 'pooled' not in history:
+                history['pooled'] = self._weighted_history(now_utc=evidence_utc, origin_grid6=origin,
+                    target_type=ttype, target_id=None, band=bnd, half_life_days=cfg['half_life_days'],
+                    recent_window_days=cfg['recent_window_days'], history_cap_days=cfg['history_cap_days'])
+            pooled_hist = history['pooled']
             q_gate = (
                 pooled_hist["weighted_attempt_recent"] >= gate_attempt
                 and int(pooled_hist["unique_days_recent"]) >= gate_days
@@ -563,8 +673,10 @@ class PropagationService:
             "confidence": confidence,
             "reason_code": reason,
             "pooled": bool(pooled),
+            "history_state": chosen.get('history_state', 'available'),
+            "sample_count": int(chosen.get('sample_count') or 0),
+            "latest_age_days": chosen.get('latest_age_days'),
         }
-        self._empirical_cache[cache_key] = (now_mono, dict(info))
         if len(self._empirical_cache) > self._empirical_cache_max_entries:
             self._prune_empirical_cache(now_mono + self._empirical_cache_prune_interval_sec)
         return float(info["final_score"]), info
@@ -581,13 +693,17 @@ class PropagationService:
         target_id: str = "",
         blend_settings: Optional[Mapping[str, object]] = None,
         limit: int = 2,
+        evidence_utc: Optional[dt.datetime] = None,
+        evidence_out: Optional[Dict[str, dict]] = None,
     ) -> List[Tuple[str, float]]:
         if not points:
             return []
         out: List[Tuple[str, float]] = []
         for band in bands:
             vals: List[float] = []
+            bases = set()
             for lat, lon in points:
+                model_detail = {}
                 dist = self.haversine_km(user_ll[0], user_ll[1], lat, lon)
                 vals.append(
                     self.modeled_band_score(
@@ -596,28 +712,38 @@ class PropagationService:
                         dest_lat=float(lat),
                         dest_lon=float(lon),
                         now_utc=mid_utc,
-                        distance_km=dist,
+                        distance_km=dist, details_out=model_detail,
                     )
                 )
+                bases.add(model_detail.get('model_basis', 'unavailable'))
             if vals:
+                if bases == {'unavailable'}:
+                    if evidence_out is not None:
+                        evidence_out[str(band).upper()] = dict(model_basis='unavailable', reason_code='NO_VALID_PATH', blend_weight=0.)
+                    continue
                 modeled_avg = sum(vals) / max(1, len(vals))
                 final_score = modeled_avg
+                info = dict(blend_weight=0., reason_code='MODEL_ONLY')
                 if (
                     blend_settings is not None
                     and origin_grid6
                     and target_type
                     and target_id
                 ):
-                    final_score, _ = self.blend_modeled_score(
+                    final_score, info = self.blend_modeled_score(
                         modeled_score=modeled_avg,
                         now_utc=mid_utc,
                         origin_grid6=origin_grid6,
                         target_type=target_type,
                         target_id=target_id,
                         band=str(band),
-                        blend_settings=blend_settings,
+                        blend_settings=blend_settings, evidence_utc=evidence_utc,
                     )
-                out.append((str(band).upper(), final_score))
+                if evidence_out is not None:
+                    evidence_out[str(band).upper()] = dict(info, model_basis=next(iter(bases)) if len(bases)==1 else 'mixed',
+                        observed_support=info.get('blend_weight',0.)>0, evidence_utc=(evidence_utc or self._evidence_utc or mid_utc).isoformat())
+                if math.isfinite(final_score) and final_score > 0:
+                    out.append((str(band).upper(), final_score))
         out.sort(key=lambda x: x[1], reverse=True)
         return out[: max(1, int(limit))]
 
@@ -629,7 +755,7 @@ class PropagationService:
                 lon_idx = int(round((float(lon) + 180.0) * 2))
                 return lat_idx, lon_idx
             lat_idx = int((float(lat) + 90.0) // 5)
-            lon_idx = int((float(lon) + 180.0) // 5)
+            lon_idx = int(((float(lon) + 180.0) % 360.0) // 5)
             lat_idx = max(0, min(35, lat_idx))
             lon_idx = max(0, min(71, lon_idx))
             return lat_idx, lon_idx

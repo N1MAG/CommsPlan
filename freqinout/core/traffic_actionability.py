@@ -222,6 +222,27 @@ def traffic_action_item(
     message: object,
     context: OperatorTrafficContext,
 ) -> TrafficActionItem | None:
+    from freqinout.core.message_traffic_policy import eligible_prepared_items, value
+    prepared = eligible_prepared_items(message, automation=True)
+    if prepared is not None:
+        if not prepared:
+            return None
+        # One canonical inbox action may summarize eligible children; siblings in
+        # exercise/test partitions never enter the action classifier's prose.
+        from freqinout.core.message_traffic_policy import intelligence_metadata
+        is_bulletin=bool(intelligence_metadata(message).get('items_v1',{}).get('is_bulletin'))
+        prior_actionable=_bool_value(message,'actionable')
+        fields = ('source_family','from_call','to_call','to_target','group','group_name',
+                  'severity','status','received_ts','rcv_ts','stable_id','message_id','actions')
+        message = {key: value(message,key) for key in fields}
+        message.update(subject='', summary='; '.join(item['text'] for item in prepared),
+                       topics=tuple(dict.fromkeys(t for item in prepared for t in item['topics'])),
+                       actionable=prior_actionable if not is_bulletin else False,
+                       operator_attention=False,
+                       prepared_request_signal=any(item.get('request_signal',False) for item in prepared),
+                       prepared_green_signal=any(item.get('green_signal',False) for item in prepared))
+        if is_bulletin:
+            message.update(severity='unknown',status='reported')
     target = _normalize_target(_value(message, "to_target", "to_call"))
     group = _normalize_group(_value(message, "group", "group_name"))
     if not group and target in set(context.groups):
@@ -248,8 +269,8 @@ def traffic_action_item(
         topics=topics,
         actionable=actionable,
     )
-    request_signal = bool(_REQUEST_RE.search(text))
-    explicit_green = bool(_GREEN_RE.search(text))
+    request_signal = bool(_REQUEST_RE.search(text)) or bool(value(message,'prepared_request_signal',False))
+    explicit_green = bool(_GREEN_RE.search(text)) or bool(value(message,'prepared_green_signal',False))
     if explicit_green and not request_signal and status not in {"ALERT", "RED"}:
         event_oriented = False
     can_reply = _can_reply(message)
@@ -898,10 +919,16 @@ def _bool_value(message: object, name: str) -> bool:
 
 
 def _float_value(message: object, *names: str) -> float:
-    try:
-        return float(_value(message, *names) or 0.0)
-    except Exception:
-        return 0.0
+    # Projection timestamps use zero for an unknown receive time. Match the
+    # Inbox/SQL fallback to event time instead of discarding legacy traffic.
+    for name in names:
+        try:
+            value = float(_value(message, name) or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if value:
+            return value
+    return 0.0
 
 
 def _normalize_role(value: object) -> str:

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QBoxLayout,
+    QComboBox,
     QDialog,
     QHBoxLayout,
     QHeaderView,
@@ -43,6 +44,7 @@ from freqinout.gui.theme import (
 
 class StationHealthTab(QWidget):
     related_view_requested = Signal(object)
+    ptt_recovery_requested = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -60,7 +62,9 @@ class StationHealthTab(QWidget):
         self._issue_row_height_signature: tuple[object, ...] = ()
         self._runtime_source_row_height_signature: tuple[object, ...] = ()
         self._scheduler_row_height_signature: tuple[object, ...] = ()
+        self._scheduler_render_signature: tuple[object, ...] | None = None
         self._snapshot_generation = 0
+        self._scheduler_before_id: int | None = None
         self._last_coherent_summary: Mapping[str, object] = {
             "issue_count": 0,
             "severity": "ok",
@@ -268,9 +272,26 @@ class StationHealthTab(QWidget):
         scheduler_layout = QVBoxLayout(scheduler_tab)
         scheduler_layout.setContentsMargins(8, 8, 8, 8)
         scheduler_layout.setSpacing(8)
-        recent_label = QLabel("Latest Scheduler Success and Issue Log")
+        recent_label = QLabel("Scheduler history")
         recent_label.setStyleSheet("font-weight: 700;")
         scheduler_layout.addWidget(recent_label)
+        history_controls = QHBoxLayout()
+        self.scheduler_filter = QComboBox(scheduler_tab)
+        self.scheduler_filter.setAccessibleName("Scheduler history filter")
+        self.scheduler_filter.addItems(["All", "Issues", "Success", "Queued & waiting", "RX pane clear"])
+        self.scheduler_filter.currentIndexChanged.connect(self._render_scheduler_events)
+        history_controls.addWidget(self.scheduler_filter)
+        self.scheduler_newest_btn = QPushButton("Newest", scheduler_tab)
+        self.scheduler_newest_btn.clicked.connect(self._scheduler_newest)
+        history_controls.addWidget(self.scheduler_newest_btn)
+        self.scheduler_older_btn = QPushButton("Older", scheduler_tab)
+        self.scheduler_older_btn.clicked.connect(self._scheduler_older)
+        history_controls.addWidget(self.scheduler_older_btn)
+        history_controls.addStretch(1)
+        scheduler_layout.addLayout(history_controls)
+        self.scheduler_coverage_label = QLabel("", scheduler_tab)
+        self.scheduler_coverage_label.setWordWrap(True)
+        scheduler_layout.addWidget(self.scheduler_coverage_label)
 
         self.scheduler_table = QTableWidget(0, 6, scheduler_tab)
         self.scheduler_table.setHorizontalHeaderLabels(
@@ -289,7 +310,7 @@ class StationHealthTab(QWidget):
         sched_header.setSectionResizeMode(3, QHeaderView.Stretch)
         sched_header.setSectionResizeMode(4, QHeaderView.Stretch)
         sched_header.setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        self.scheduler_empty_label = QLabel("No scheduler success or issue events have been recorded yet.")
+        self.scheduler_empty_label = QLabel("No scheduler events in this page.")
         self.scheduler_empty_label.setObjectName("stationHealthSchedulerEmptyState")
         self.scheduler_empty_label.setWordWrap(True)
         self.scheduler_empty_label.setVisible(False)
@@ -387,6 +408,7 @@ class StationHealthTab(QWidget):
             self._runtime_item_provider,
             self._runtime_source_provider,
             self._identity_resolver,
+            self._scheduler_before_id,
         )
         self._accept_registry_snapshot(generation, (summary, rows))
 
@@ -399,9 +421,10 @@ class StationHealthTab(QWidget):
         identity_resolver = self._identity_resolver
         item_provider = self._runtime_item_provider
         source_provider = self._runtime_source_provider
+        before_id = self._scheduler_before_id
 
         def read_snapshot() -> tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]:
-            return StationHealthTab._read_registry_snapshot(resolver, item_provider, source_provider, identity_resolver)
+            return StationHealthTab._read_registry_snapshot(resolver, item_provider, source_provider, identity_resolver, before_id)
 
         self._ensure_snapshot_worker().request(generation, read_snapshot)
 
@@ -411,6 +434,7 @@ class StationHealthTab(QWidget):
         runtime_item_provider: Optional[Callable[[], Iterable[Mapping[str, object]]]],
         runtime_source_provider: Optional[Callable[[], Iterable[Mapping[str, object]]]],
         identity_resolver: Optional[Callable[[str], Mapping[str, object]]] = None,
+        scheduler_before_id: Optional[int] = None,
     ) -> tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]:
         runtime_items: list[Mapping[str, object]] = []
         if runtime_item_provider is not None:
@@ -433,11 +457,13 @@ class StationHealthTab(QWidget):
         summary = summarize_station_health(
             registry_snapshot,
             include_scheduler_events=True,
+            scheduler_before_id=scheduler_before_id,
             scope_resolver=scope_resolver,
             identity_resolver=identity_resolver,
             extra_items=runtime_items,
         )
-        for event in summary.get("recent_scheduler_events", ()):
+        history = summary.get("scheduler_history", {})
+        for event in list(summary.get("recent_scheduler_events", ())) + list(history.get("events", ())):
             if isinstance(event, dict):
                 event["_display_scope"] = StationHealthTab._scheduler_event_scope(event, scope_resolver)
         return copy.deepcopy(summary), runtime_source_rows
@@ -472,6 +498,9 @@ class StationHealthTab(QWidget):
         self._theme_cache = dict(theme)
         self.refresh_btn.setStyleSheet(button_style("muted", theme))
         self.help_btn.setStyleSheet(button_style("secondary", theme))
+        for name in ("scheduler_newest_btn", "scheduler_older_btn"):
+            if hasattr(self, name):
+                getattr(self, name).setStyleSheet(button_style("secondary", theme))
         if hasattr(self, "support_report_btn"):
             self.support_report_btn.setStyleSheet(button_style("secondary", theme))
         if hasattr(self, "health_open_related_btn"):
@@ -481,6 +510,7 @@ class StationHealthTab(QWidget):
         self.note_label.setStyleSheet(f"color: {theme.get('text_muted', '#666')};")
         self._render_runtime_sources()
         self._render_summary()
+        self._render_scheduler_events()
 
     def _support_report_snapshot_age_s(self) -> float | None:
         accepted = self._last_snapshot_monotonic
@@ -872,8 +902,13 @@ class StationHealthTab(QWidget):
     def _set_open_related_health_item_enabled(self, enabled: bool) -> None:
         btn = getattr(self, "health_open_related_btn", None)
         if btn is not None:
-            btn.setEnabled(bool(enabled))
-            btn.setVisible(bool(enabled))
+            item = self._selected_health_item() or {}
+            recovery = bool(item.get("recovery_port"))
+            btn.setText("Acknowledge PTT Recovery" if recovery else "Open Configuration")
+            btn.setToolTip("Verify idle PTT and acknowledge this recovery record" if recovery else
+                           "Open the settings area related to the selected health item.")
+            btn.setEnabled(recovery or bool(enabled))
+            btn.setVisible(recovery or bool(enabled))
 
     def _render_health_item_detail(self, row: int | None = None) -> None:
         label = getattr(self, "health_detail_label", None)
@@ -1024,6 +1059,11 @@ class StationHealthTab(QWidget):
         }
 
     def _on_open_related_health_item(self) -> None:
+        item = self._selected_health_item() or {}
+        port = item.get("recovery_port")
+        if isinstance(port, int) and 0 < port < 65536:
+            self.ptt_recovery_requested.emit(port)
+            return
         payload = self._health_row_related_payload()
         if payload:
             self.related_view_requested.emit(payload)
@@ -1182,35 +1222,92 @@ class StationHealthTab(QWidget):
         text = labels.get(code, code.replace("_", " ").capitalize())
         return f"Latest: {text}" if item.get("_station_health_kind") == "latest_success" else text
 
+    def _scheduler_newest(self) -> None:
+        self._scheduler_before_id = None
+        self._request_registry_refresh()
+
+    def _scheduler_older(self) -> None:
+        page = self._last_summary.get("scheduler_history", {})
+        cursor = page.get("next_before_id") if isinstance(page, Mapping) else None
+        if cursor is not None and page.get("has_older"):
+            self._scheduler_before_id = int(cursor)
+            self._request_registry_refresh()
+
+    @staticmethod
+    def _scheduler_filter_matches(item: Mapping[str, object], selected: str) -> bool:
+        from freqinout.core.station_health_summary import _scheduler_event_is_issue, _scheduler_event_is_success
+        kind = str(item.get("event_type") or "").lower()
+        code = str(item.get("code") or "").lower()
+        if selected == "Issues":
+            return _scheduler_event_is_issue(item)
+        if selected == "Success":
+            return _scheduler_event_is_success(item)
+        if selected == "Queued & waiting":
+            return kind in {"queued", "deferred", "waiting", "hold"} or any(
+                word in code for word in ("queued", "deferred", "pending", "waiting"))
+        if selected == "RX pane clear":
+            return "rx_clear" in code or "rx_pane" in code or str(item.get("source") or "").lower() == "rx_clear"
+        return True
+
     def _render_scheduler_events(self) -> None:
-        events = list(self._last_summary.get("recent_scheduler_events", []) or [])
-        height_rows: list[list[object]] = []
-        self.scheduler_table.setRowCount(len(events))
-        for row, item in enumerate(events):
-            if not isinstance(item, Mapping):
-                continue
-            severity = self._scheduler_event_severity(item)
-            kind = str(item.get("_station_health_kind", "") or "")
-            decision = self._scheduler_decision_text(item)
-            values = [
+        page = self._last_summary.get("scheduler_history", {})
+        page = page if isinstance(page, Mapping) else {}
+        all_events = [item for item in (page.get("events") or []) if isinstance(item, Mapping)]
+        if page.get("error"):
+            all_events = []
+        selected = self.scheduler_filter.currentText()
+        events = [item for item in all_events if self._scheduler_filter_matches(item, selected)]
+        error = page.get("error")
+        if error:
+            self.scheduler_empty_label.setText("Scheduler history could not be read.")
+            self.scheduler_coverage_label.setText("History unavailable; refresh to retry.")
+        elif not all_events:
+            self.scheduler_empty_label.setText("No scheduler events in this page.")
+        else:
+            self.scheduler_empty_label.setText("No events match this filter in the current page.")
+        if not error:
+            oldest = str(page.get("oldest_utc") or "")
+            newest = str(page.get("newest_utc") or "")
+            span = f" · {oldest} to {newest}" if oldest and newest else ""
+            more = " · older events available" if page.get("has_older") else " · no older events in retained history"
+            before_id = page.get("before_id")
+            position = "Newest" if before_id is None else f"Before ID {before_id}"
+            self.scheduler_coverage_label.setText(f"{position}: {len(events)} shown of {len(all_events)} events (page limit {page.get('limit', 100)}){span}{more}")
+        self.scheduler_newest_btn.setEnabled(page.get("before_id") is not None)
+        self.scheduler_older_btn.setEnabled(bool(not error and page.get("has_older") and page.get("next_before_id") is not None))
+        rows = []
+        for item in events:
+            values = (
                 self._format_scheduler_ts(item.get("ts_utc", "")),
-                decision,
+                self._scheduler_decision_text(item),
                 self._scheduler_event_scope(item),
                 item.get("action", ""),
                 item.get("detail", ""),
                 self._format_scheduler_target(item),
-            ]
-            height_rows.append(values)
-            for col, value in enumerate(values):
-                cell = self._item(value, severity=severity if col == 1 else "")
-                if col == 1:
-                    cell.setToolTip(str(item.get("code") or ""))
-                self.scheduler_table.setItem(row, col, cell)
-        signature = self._table_height_signature(self.scheduler_table, height_rows)
-        if signature != self._scheduler_row_height_signature:
-            self.scheduler_table.resizeRowsToContents()
-            self._scheduler_row_height_signature = signature
+            )
+            rows.append((str(item.get("id") or ""), tuple(str(value or "") for value in values),
+                         self._scheduler_event_severity(item), str(item.get("code") or "")))
+        table = self.scheduler_table
+        theme = tuple(sorted((str(key), str(value)) for key, value in self._theme_cache.items()))
+        signature = (selected, page.get("before_id"), tuple(rows), theme)
+        if signature != self._scheduler_render_signature:
+            table.setRowCount(len(rows))
+            for row, (_ident, values, severity, code) in enumerate(rows):
+                for col, value in enumerate(values):
+                    cell = self._item(value, severity=severity if col == 1 else "")
+                    if col == 1:
+                        cell.setToolTip(code)
+                    table.setItem(row, col, cell)
+            self._scheduler_render_signature = signature
         self._update_scheduler_table_empty_state()
+        geometry = (table.viewport().width(), tuple(table.columnWidth(i) for i in range(table.columnCount())),
+                    table.font().toString())
+        height_signature = (geometry, tuple(values for _ident, values, _severity, _code in rows))
+        if height_signature != self._scheduler_row_height_signature:
+            table.resizeRowsToContents()
+            # Keep the geometry actually used for sizing. A later Qt layout
+            # change triggers another height calculation, without rebuilding items.
+            self._scheduler_row_height_signature = height_signature
 
     def _update_scheduler_table_empty_state(self) -> None:
         if not hasattr(self, "scheduler_empty_label") or not hasattr(self, "scheduler_table"):

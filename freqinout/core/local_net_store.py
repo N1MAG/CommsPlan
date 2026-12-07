@@ -42,6 +42,60 @@ def _json(values: Iterable[object]) -> str:
     return json.dumps(tuple(values), separators=(",", ":"))
 
 
+def _merge_occurrences(schedules: Iterable[LocalNetSchedule], start: datetime, *, days: int,
+                       scan_limit: int) -> list[LocalNetOccurrence]:
+    """Earliest bounded canonical occurrences, retaining at most one heap head per net."""
+    end=start+timedelta(days=days)
+    by_key = {schedule.local_net_schedule_key: schedule for schedule in schedules}
+    heap: list[tuple[datetime, str, LocalNetOccurrence]] = []
+    for schedule in schedules:
+        rows = project_occurrences(schedule, start, horizon_days=days, limit=1)
+        if rows:
+            occurrence = rows[0]
+            heapq.heappush(
+                heap,
+                (occurrence.start_utc, occurrence.local_net_schedule_key, occurrence),
+            )
+
+    projected: list[LocalNetOccurrence] = []
+    while heap and len(projected) < scan_limit:
+        _, schedule_key, occurrence = heapq.heappop(heap)
+        state='active' if occurrence.start_utc<=start<occurrence.end_utc else 'pending'
+        if occurrence.state!=state:occurrence=dataclasses.replace(occurrence,state=state)
+        projected.append(occurrence)
+        if len(projected)>=scan_limit:break
+        schedule = by_key[schedule_key]
+        remaining_seconds = (end - occurrence.start_utc).total_seconds()
+        if remaining_seconds <= 0:
+            continue
+        remaining_days = max(1, math.ceil(remaining_seconds / 86_400))
+        # Canonical projection looks back one local date. Previous/current/next
+        # therefore suffice independently of activity duration. A bounded retry
+        # handles a backward date-line jump at the cursor, without expanding a
+        # long duration's whole horizon on every merge advance.
+        candidates = project_occurrences(
+            schedule,
+            occurrence.start_utc + timedelta(microseconds=1),
+            horizon_days=remaining_days,
+            limit=3,
+        )
+        next_item = next(
+            (item for item in candidates if item.start_utc > occurrence.start_utc),
+            None,
+        )
+        if next_item is None and len(candidates)==3:
+            candidates=project_occurrences(schedule,occurrence.start_utc+timedelta(microseconds=1),
+                horizon_days=remaining_days,limit=5)
+            next_item=next((item for item in candidates if item.start_utc>occurrence.start_utc),None)
+        if next_item is not None and next_item.start_utc < end:
+            heapq.heappush(
+                heap,
+                (next_item.start_utc, next_item.local_net_schedule_key, next_item),
+            )
+
+    return projected
+
+
 class LocalNetStore:
     """Repository whose schema is owned exclusively by startup initialization."""
 
@@ -247,11 +301,10 @@ class LocalNetStore:
     ) -> tuple[LocalNetOccurrence, ...]:
         now = (now_utc or _now()).astimezone(timezone.utc)
         schedules = self.list_schedules(enabled=True, limit=MAX_LOCAL_NET_SCHEDULES)
-        projected: list[LocalNetOccurrence] = []
-        for schedule in schedules:
-            projected.extend(project_occurrences(schedule, now, horizon_days=horizon_days, limit=limit))
-        projected.sort(key=lambda item: (item.start_utc, item.local_net_schedule_key))
-        bounded = projected[: max(1, min(MAX_UPCOMING_OCCURRENCES, int(limit)))]
+        days=max(0,min(MAX_HORIZON_DAYS,int(horizon_days)))
+        if not days:return ()
+        row_limit=max(1,min(MAX_UPCOMING_OCCURRENCES,int(limit)))
+        bounded=_merge_occurrences(schedules,now,days=days,scan_limit=row_limit)
         state = self._occurrence_state(item.occurrence_key for item in bounded)
         results = []
         for occurrence in bounded:
@@ -273,61 +326,18 @@ class LocalNetStore:
     ) -> tuple[LocalNetOccurrence, ...]:
         """Return the earliest bounded occurrences for dashboard projection.
 
-        Unlike the calendar-oriented ``upcoming`` query, this performs a
-        k-way merge over one next occurrence per schedule. It therefore avoids
-        expanding every recurrence through the whole horizon just to render a
-        small active/next/later dashboard window.
+        Both calendar and dashboard queries merge canonical occurrences lazily.
+        This dashboard path additionally over-reads a bounded number of rows so
+        dismissed items do not immediately starve its active/next/later window.
         """
         start = (window_start_utc or _now()).astimezone(timezone.utc)
         days = max(1, min(MAX_HORIZON_DAYS, int(horizon_days)))
-        end = start + timedelta(days=days)
         row_limit = max(1, min(MAX_UPCOMING_OCCURRENCES, int(limit)))
         schedules = self.list_schedules(enabled=True, limit=MAX_LOCAL_NET_SCHEDULES)
-        by_key = {schedule.local_net_schedule_key: schedule for schedule in schedules}
-        heap: list[tuple[datetime, str, LocalNetOccurrence]] = []
-        for schedule in schedules:
-            rows = project_occurrences(schedule, start, horizon_days=days, limit=1)
-            if rows:
-                occurrence = rows[0]
-                heapq.heappush(
-                    heap,
-                    (occurrence.start_utc, occurrence.local_net_schedule_key, occurrence),
-                )
-
-        # Read beyond the visible count so a bounded number of dismissed rows
-        # cannot starve the dashboard. The final return is still row_limit.
+        # A bounded over-read preserves dashboard dismissal filling. Calendar
+        # callers retain their separate bounded-before-dismiss behavior.
         scan_limit = min(MAX_UPCOMING_OCCURRENCES, max(row_limit, row_limit * 4))
-        projected: list[LocalNetOccurrence] = []
-        while heap and len(projected) < scan_limit:
-            _, schedule_key, occurrence = heapq.heappop(heap)
-            projected.append(occurrence)
-            schedule = by_key[schedule_key]
-            remaining_seconds = (end - occurrence.start_utc).total_seconds()
-            if remaining_seconds <= 0:
-                continue
-            remaining_days = max(1, math.ceil(remaining_seconds / 86_400))
-            # A long-running activity may overlap later recurrence starts. Ask
-            # for enough bounded candidates to step past every still-active
-            # earlier occurrence instead of assuming duration < recurrence.
-            candidate_limit = min(
-                MAX_UPCOMING_OCCURRENCES,
-                max(2, math.ceil(schedule.duration_minutes / (24 * 60)) + 2),
-            )
-            candidates = project_occurrences(
-                schedule,
-                occurrence.start_utc + timedelta(microseconds=1),
-                horizon_days=remaining_days,
-                limit=candidate_limit,
-            )
-            next_item = next(
-                (item for item in candidates if item.start_utc > occurrence.start_utc),
-                None,
-            )
-            if next_item is not None and next_item.start_utc < end:
-                heapq.heappush(
-                    heap,
-                    (next_item.start_utc, next_item.local_net_schedule_key, next_item),
-                )
+        projected = _merge_occurrences(schedules,start,days=days,scan_limit=scan_limit)
 
         state = self._occurrence_state(item.occurrence_key for item in projected)
         results: list[LocalNetOccurrence] = []

@@ -1090,6 +1090,13 @@ class FioSpotterTab(QWidget):
         outer.addWidget(scroll)
         return layout
 
+    def show_watch_manager(self) -> None:
+        """Open existing watches while preserving any unsaved editor fields."""
+        index = _TAB_INDEX['Watches']
+        self.tabs.setCurrentIndex(index)
+        if index not in self._built:
+            self._activate_tab(index)
+
     def open_watch_draft(self, candidate: Mapping[str, object]) -> None:
         """Stage, but never save, a watch suggested by a cached Inbox row."""
 

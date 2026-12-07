@@ -22,6 +22,7 @@ include start-multi-rig.sh
 include start-multi-rig.cmd
 include docs/guide.html
 include docs/Installation.md
+include docs/macos-qt-runtime.md
 include docs/CommsPlan-migration.md
 include docs/CommsPlan-macos-upgrade.txt
 include docs/FreqInOut-linux-installer.md
@@ -31,11 +32,19 @@ include packaging/build_macos_dmg.py
 include packaging/linux/freqinout.desktop
 include packaging/macos/entitlements.plist
 include packaging/pyinstaller_runtime_qt.py
+include packaging/verify_macos_bundle.py
 include packaging/verify_release_inputs.py
+include packaging/windows_runtime_transaction.iss
+include packaging/windows_payload_manifest.py
 recursive-include docs/images/readme-2.0 *.jpg *.png
 recursive-include freqinout *.py *.qml
+recursive-include freqinout/data *.json
 recursive-include freqinout/resources/spotter_forms *.txt
 recursive-include assets *.png *.ico *.icns *.svg
+recursive-include assets/licenses *.txt
+include assets/frequency_discovery_us.json
+include assets/net_discovery_us.json
+include assets/regional_frequency_discovery_us.json
 recursive-include config/leaflet *.css *.js *.geojson
 recursive-include config/net_resources *.json
 recursive-include config/propagation *.db *.json

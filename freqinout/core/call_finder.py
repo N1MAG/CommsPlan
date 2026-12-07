@@ -776,8 +776,9 @@ class CallFinderStore:
             conn.close()
             conn = None
             check()
-            # Ensure the file content reaches storage before publishing its name.
-            with temporary.open("rb") as stream:
+            # Windows fsync requires a write-capable handle; the owned staging
+            # file must reach storage before publishing its name.
+            with temporary.open("r+b") as stream:
                 os.fsync(stream.fileno())
             with _LOCK:
                 check()

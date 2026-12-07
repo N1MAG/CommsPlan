@@ -413,6 +413,31 @@ def span(
     return PerfSpan(name, settings=settings, meta=meta, min_ms=min_ms, level=level)
 
 
+class PhaseTimings:
+    """Record consecutive wall and current-thread CPU spans before publishing."""
+
+    def __init__(self, prefix: str, *, settings: Any = None) -> None:
+        self._prefix = prefix
+        self._settings = settings
+        self._enabled = is_enabled(settings=settings)
+        self._wall = time.perf_counter_ns() if self._enabled else 0
+        self._cpu = time.thread_time_ns() if self._enabled else 0
+        self._samples: list[tuple[str, float, float]] = []
+
+    def mark(self, phase: str) -> None:
+        if not self._enabled:
+            return
+        wall, cpu = time.perf_counter_ns(), time.thread_time_ns()
+        self._samples.append((phase, (wall - self._wall) / 1_000_000, (cpu - self._cpu) / 1_000_000))
+        self._wall, self._cpu = wall, cpu
+
+    def publish(self) -> None:
+        for phase, wall_ms, cpu_ms in self._samples:
+            emit_span(f"{self._prefix}.{phase}", wall_ms, settings=self._settings,
+                      meta={"thread_cpu_ms": round(cpu_ms, 3)})
+        self._samples.clear()
+
+
 def percentile(samples: Iterable[float], pct: float) -> float:
     values = sorted(float(v) for v in samples)
     if not values:

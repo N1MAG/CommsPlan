@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import socket
 import threading
@@ -141,6 +142,7 @@ class FLRigClient:
         self.fldigi_host = fldigi_host or host
         self._fldigi_proxy: Optional[ServerProxy] = None
         self.timeout = float(timeout)
+        self.swr_tx_blocked = None
 
     def _transport(self) -> Transport:
         timeout = self.timeout
@@ -210,15 +212,97 @@ class FLRigClient:
             self._fldigi_proxy = None
             return False
 
+    def get_fldigi_trx_checked(self) -> str:
+        """Read FLDigi's transmit state without implying a message receive."""
+        # Scheduler and TX Coordination can sample concurrently. Each read
+        # owns its connection so it cannot interrupt a modem command.
+        url = f"http://{self.fldigi_host}:{self.fldigi_port}"
+        with ServerProxy(url, allow_none=True, transport=self._transport()) as proxy:
+            state = proxy.main.get_trx_state()
+        if state not in ("RX", "TX", "OTHER"):
+            raise RuntimeError("FLDigi returned an invalid T/R state")
+        return state
+
+    def get_fldigi_receive_checked(self) -> dict:
+        """Read the optional native receive observer on the bound FLDigi endpoint."""
+        proxy = self._connect_fldigi()
+        if proxy is None:
+            raise RuntimeError("FLDigi XML-RPC is unavailable")
+        try:
+            state = proxy.rx.get_file_state()
+        except Exception:
+            self._fldigi_proxy = None
+            raise
+        if not isinstance(state, dict):
+            raise RuntimeError("FLDigi returned an invalid receive observation")
+        return state
+
+    def get_fldigi_activity_checked(self, tail_bytes: int = 4096) -> dict:
+        """Read a bounded RX tail and modem state using released, non-consuming APIs."""
+        limit = max(64, min(4096, int(tail_bytes)))
+        with ServerProxy(f"http://{self.fldigi_host}:{self.fldigi_port}",
+                         allow_none=True, transport=self._transport()) as proxy:
+            trx = proxy.main.get_trx_state()
+            mode = proxy.modem.get_name()
+            carrier = proxy.modem.get_carrier()
+            length = proxy.text.get_rx_length()
+            if type(length) is not int or length < 0:
+                raise RuntimeError("FLDigi returned an invalid RX pane length")
+            raw = proxy.text.get_rx(max(0, length - limit), min(length, limit)) if length else b""
+            final_trx = proxy.main.get_trx_state()
+            if final_trx not in ("RX", "TX", "OTHER"):
+                raise RuntimeError("FLDigi returned an invalid final T/R state")
+            if trx != "TX":
+                trx = final_trx
+        tail = getattr(raw, "data", raw)
+        if isinstance(tail, str):
+            tail = tail.encode("utf-8")
+        if (not isinstance(tail, bytes) or len(tail) > limit * 4
+                or not isinstance(mode, str) or not mode or len(mode) > 128
+                or type(carrier) not in (int, float) or not 0 <= carrier <= 100000
+                or trx not in ("RX", "TX", "OTHER")):
+            raise RuntimeError("FLDigi returned invalid activity state")
+        return {"trx": trx, "mode": mode, "offset": int(carrier), "length": length, "tail": tail}
+
+    def get_fldigi_rx_length_checked(self) -> int:
+        """Read pane size on a caller-owned worker connection."""
+        with ServerProxy(f"http://{self.fldigi_host}:{self.fldigi_port}",
+                         allow_none=True, transport=self._transport()) as proxy:
+            value = proxy.text.get_rx_length()
+        if type(value) is not int or value < 0:
+            raise RuntimeError("FLDigi returned an invalid RX pane length")
+        return value
+
+    def clear_fldigi_rx_checked(self) -> None:
+        """Issue one clear, preserving an ambiguous result for the caller."""
+        with ServerProxy(f"http://{self.fldigi_host}:{self.fldigi_port}",
+                         allow_none=True, transport=self._transport()) as proxy:
+            proxy.text.clear_rx()
+
+    def fldigi_rx_clear_supported(self) -> bool:
+        with ServerProxy(f"http://{self.fldigi_host}:{self.fldigi_port}",
+                         allow_none=True, transport=self._transport()) as proxy:
+            methods = proxy.system.listMethods()
+        return isinstance(methods, (list, tuple)) and all(
+            name in methods for name in ("text.get_rx_length", "text.clear_rx", "main.get_trx_state")
+        )
+
     def set_fldigi_mode_offset(self, mode: Optional[str], offset_hz: Optional[int]) -> bool:
+        return self.set_fldigi_mode_offset_guarded(mode, offset_hz, None)
+
+    def set_fldigi_mode_offset_guarded(self, mode: Optional[str], offset_hz: Optional[int], guard) -> bool:
         proxy = self._connect_fldigi()
         if proxy is None:
             return False
         try:
             if mode:
+                if guard is not None and guard():
+                    return False
                 log.info("Setting FLDigi mode to %s", mode)
                 proxy.modem.set_by_name(mode)
             if offset_hz is not None:
+                if guard is not None and guard():
+                    return False
                 log.info("Setting FLDigi carrier offset to %s Hz", offset_hz)
                 proxy.modem.set_carrier(int(offset_hz))
             return True
@@ -252,9 +336,16 @@ class FLRigClient:
         The caller must read back rig.get_bw; a successful RPC is not proof
         that the radio supports or selected the requested width.
         """
+        return self.set_filter_width_guarded(width_hz, None)
+
+    def set_filter_width_guarded(self, width_hz: int, guard) -> bool:
         try:
-            self._with_proxy(lambda p: p.rig.set_bandwidth(int(width_hz)), label="set_bandwidth")
-            return True
+            def send(proxy):
+                if guard is not None and guard():
+                    return False
+                proxy.rig.set_bandwidth(int(width_hz))
+                return True
+            return self._with_proxy(send, label="set_bandwidth")
         except Exception as exc:
             log.warning("Failed to request FLRig filter width: %s", exc)
             return False
@@ -334,7 +425,26 @@ class FLRigClient:
         """Return PTT or raise so safety callers can distinguish read failure."""
 
         state = self._with_proxy(lambda p: p.rig.get_ptt(), label="get_ptt")
+        if type(state) not in (int, bool) or state not in (0, 1):
+            raise RuntimeError("FLRig returned unverified PTT state")
         return bool(state)
+
+    def get_swr_ratio(self) -> float:
+        # FLRig's lowercase get_swrmeter is a scaled meter, not a ratio.
+        return _parse_swr_ratio(self._with_proxy(lambda p: p.rig.get_SWR(), label="get_SWR"))
+
+    def request_tx_stop(self) -> None:
+        self._with_proxy(lambda p: p.rig.set_ptt(0), label="stop_tx")
+
+    def get_swr_tx_frequency(self) -> Optional[int]:
+        # The SWR worker calls this only after a fresh TX-time sample.
+        # FLRig selects the TX VFO from get_vfo while PTT is asserted.
+        return self.get_vfo_frequency()
+
+    def confirm_swr_clear(self) -> bool:
+        # The server can return its cached PTT bit while the radio is offline.
+        self.get_swr_ratio()
+        return self.get_ptt_checked() is False
 
     def get_vfo_frequency(self) -> Optional[int]:
         """
@@ -627,13 +737,22 @@ class FLRigClient:
             return False
 
     def tune(self) -> bool:
+        return self.tune_guarded(None)
+
+    def tune_guarded(self, guard) -> bool:
         """
         Ask FLRig to run the rig's tune function (if supported).
         """
         try:
             log.info("Invoking FLRig tune()")
-            self._with_proxy(lambda p: p.rig.tune(), label="tune")
-            return True
+            def send(proxy):
+                if self.swr_tx_blocked is not None and self.swr_tx_blocked():
+                    return False
+                if guard is not None and guard():
+                    return False
+                proxy.rig.tune()
+                return True
+            return self._with_proxy(send, label="tune")
         except Exception as e:
             log.error("Failed to start tune via FLRig: %s", e)
             return False
@@ -669,11 +788,19 @@ class RigctldClient:
     def get_fldigi_mode(self) -> Optional[str]:
         return self._fldigi_client.get_fldigi_mode() if self._fldigi_client else None
 
+    def get_fldigi_trx_checked(self) -> str:
+        if self._fldigi_client is None:
+            raise RuntimeError("FLDigi XML-RPC is unavailable")
+        return self._fldigi_client.get_fldigi_trx_checked()
+
     def get_fldigi_offset(self) -> Optional[int]:
         return self._fldigi_client.get_fldigi_offset() if self._fldigi_client else None
 
     def set_fldigi_mode_offset(self, mode: Optional[str], offset_hz: Optional[int]) -> bool:
         return bool(self._fldigi_client and self._fldigi_client.set_fldigi_mode_offset(mode, offset_hz))
+
+    def set_fldigi_mode_offset_guarded(self, mode: Optional[str], offset_hz: Optional[int], guard) -> bool:
+        return bool(self._fldigi_client and self._fldigi_client.set_fldigi_mode_offset_guarded(mode, offset_hz, guard))
 
     @staticmethod
     def _normalize_rig_mode(mode: Optional[str], band: Optional[str]) -> Optional[str]:
@@ -784,7 +911,26 @@ class RigctldClient:
 
         with self._lock:
             raw = self._scalar_response_locked("t", label="get_ptt")
-            return bool(int(str(raw or "0").strip() or "0"))
+            value = raw.strip() if isinstance(raw, str) else None
+            if value not in ("0", "1", "2", "3"):
+                raise RuntimeError("rigctld returned unverified PTT state")
+            return value != "0"
+
+    def get_swr_ratio(self) -> float:
+        with self._lock:
+            return _parse_swr_ratio(self._scalar_response_locked("l SWR", label="get_swr"))
+
+    def request_tx_stop(self) -> None:
+        with self._lock:
+            if self._rprt_code(self._request_lines_locked("T 0")) != 0:
+                raise RuntimeError("rigctld did not acknowledge PTT off")
+
+    def get_forward_power_watts(self) -> float:
+        with self._lock:
+            value = float(self._scalar_response_locked("l RFPOWER_METER_WATTS", label="get_rf_power"))
+        if not math.isfinite(value) or value < 0:
+            raise RuntimeError("rigctld returned invalid forward power")
+        return value
 
     def get_vfo_frequency(self) -> Optional[int]:
         with self._lock:
@@ -865,6 +1011,18 @@ class RigctldClient:
                 return False
 
 
+def _parse_swr_ratio(raw) -> float:
+    if isinstance(raw, bool):
+        raise RuntimeError("Invalid SWR ratio")
+    try:
+        ratio = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("SWR ratio is unavailable") from exc
+    if math.isnan(ratio) or ratio < 1.0:
+        raise RuntimeError("SWR ratio is unavailable")
+    return ratio
+
+
 def flrig_client_from_settings(settings: object) -> FLRigClient:
     """
     Build an FLRig client from persisted settings.
@@ -883,6 +1041,23 @@ def rigctld_client_from_settings(settings: object) -> RigctldClient:
                         fldigi_host=_settings_text(settings, "fldigi_host", "127.0.0.1"),
                         fldigi_port=_settings_int(settings, "fldigi_port", 7362)
                         if getattr(settings, "get", lambda _key, default: default)("use_fldigi", False) else None)
+
+
+def legacy_radio_control_is_configured(settings: object) -> bool:
+    """Form defaults are not permission to contact a station-level rig endpoint."""
+    backend = _settings_text(settings, "control_via", "").upper()
+    if backend and backend not in {"FLRIG", "RIGCTLD"}:
+        return False
+    family = backend or "FLRIG"
+    prefix, port_key, default_port = ("flrig", "flrig_port", 12345) if family == "FLRIG" else ("rig", "rig_port", 4532)
+    enabled = getattr(settings, "get", lambda _key, default=None: default)(
+        "use_flrig" if family == "FLRIG" else "use_rigctld", None)
+    if enabled not in (None, ""):
+        return str(enabled).strip().casefold() in {"true", "1", "yes", "on"}
+    host = _settings_text(settings, prefix + "_host", "").casefold()
+    return bool(backend or _settings_text(settings, "path_flrig" if family == "FLRIG" else "path_rigctld", "")
+                or host not in {"", "localhost", "127.0.0.1", "::1", "[::1]"}
+                or _settings_int(settings, port_key, default_port) != default_port)
 
 
 def rig_control_client_from_settings(settings: object) -> Optional[RigControlClient]:

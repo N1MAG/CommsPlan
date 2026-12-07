@@ -1,0 +1,48 @@
+name: Report a problem
+description: Tell us what went wrong so we can investigate.
+title: "[Problem]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve CommsPlan. Please describe what you saw in your own words.
+        This report is public. Review attachments and omit passwords, private messages and other information you do not want to share.
+  - type: input
+    id: app-version
+    attributes:
+      label: CommsPlan version
+      description: Use the version shown in Help or on the startup splash.
+      placeholder: "For example, 2.1.0"
+    validations:
+      required: true
+  - type: input
+    id: operating-system
+    attributes:
+      label: Operating system and version
+      placeholder: "For example, Windows 11, macOS 15 or Linux Mint 22"
+    validations:
+      required: true
+  - type: textarea
+    id: observed-behavior
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include any error message you saw.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can we reproduce the problem?
+      description: List the screen, actions and starting conditions. If it happened only once, say so.
+    validations:
+      required: true
+  - type: textarea
+    id: station-context
+    attributes:
+      label: Relevant station setup (optional)
+      description: If relevant, name the radio, companion application and its version. No callsign or complete configuration is required.
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs or screenshots (optional)
+      description: Attach relevant excerpts or images after reviewing them for private content. A full profile or database is not normally needed.

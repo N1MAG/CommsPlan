@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 import sqlite3
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from freqinout.core.observation_projection import Observation, utc_now_iso
+from freqinout.core.observation_projection import Observation, utc_now_iso, _traffic_context
+from freqinout.core.message_intelligence_items import intelligence_eligible
 from freqinout.core.sqlite_utils import connect_sqlite, connect_sqlite_readonly
 
 
@@ -14,6 +16,8 @@ class ObservationSchemaUnavailable(RuntimeError):
 
 
 def ensure_observation_schema(conn: sqlite3.Connection) -> None:
+    from freqinout.core.intelligence_receipt_context import ensure_receipt_context_schema
+    ensure_receipt_context_schema(conn)
     cur = conn.cursor()
     cur.execute(
         """
@@ -97,9 +101,69 @@ def upsert_observation_conn(
     observation: Observation,
     *,
     projected_utc: str | None = None,
+    ensure_schema: bool = True,
 ) -> str:
-    ensure_observation_schema(conn)
+    if ensure_schema:
+        ensure_observation_schema(conn)
     stamp = str(projected_utc or utc_now_iso()).strip()
+    prepared = observation.provenance.get('intelligence_items_v1')
+    if isinstance(prepared, dict):
+        # Factory has already parsed the message; only structured expansion occurs here.
+        items = prepared.get('items', [])
+        if not isinstance(items, (list, tuple)) or not items:
+            raise ValueError('invalid prepared intelligence items')
+        children = []
+        if prepared.get('is_bulletin'):
+            for item in items:
+                context = item['context']
+                ref = observation.source_ref + '#item:' + item['item_id']
+                provenance = dict(observation.provenance)
+                provenance.pop('intelligence_items_v1', None)
+                provenance.pop('location_confidence_record', None)
+                provenance.update({'parent_source_ref': observation.source_ref,
+                    'traffic_context': context, 'item_id': item['item_id'],
+                    'parent_revision': item['parent_revision'], 'item_start': item['start'],
+                    'item_end': item['end'], 'item_heading': item['heading'],
+                    'topic_evidence': item['topic_evidence'], 'body_complete': item['body_complete'], 'item_text':item['text']})
+                state, grid = item['state'], item['grid']
+                children.append(replace(observation, observation_id=f'{observation.source_family.lower()}:{ref}',
+                    source_ref=ref, observed_topics=tuple(item['topics']),
+                    operator_attention=bool(item['topics']), status='REPORTED', urgency='',
+                    subject=item['text'].splitlines()[0][:200], summary=item['text'],
+                    state=state, grid=grid, lat=None, lon=None,
+                    location_confidence='grid' if grid else 'state' if state else 'unknown',
+                    exercise_flag=context.get('kind') == 'exercise' and not context.get('conflicted'),
+                    provenance=provenance))
+        else:
+            provenance = dict(observation.provenance)
+            provenance.pop('intelligence_items_v1', None)
+            provenance.update({'traffic_context': items[0]['context'], 'parent_source_ref': observation.source_ref,
+                               'parent_revision': prepared['parent_revision'], 'item_text': items[0]['text'],
+                               'item_heading': items[0]['heading'], 'body_complete': items[0]['body_complete'],
+                               'item_start': items[0]['start'],
+                               'item_end': items[0]['end'], 'item_id': items[0]['item_id']})
+            children.append(replace(observation, provenance=provenance))
+        conn.execute('SAVEPOINT observation_items')
+        try:
+            old = conn.execute("""SELECT observation_id FROM observation_projection WHERE source_family=? AND
+                (observation_id=? OR CASE WHEN json_valid(provenance_json)
+                 THEN json_extract(provenance_json, '$.parent_source_ref')=? ELSE 0 END)""",
+                (observation.source_family, observation.observation_id, observation.source_ref)).fetchall()
+            from freqinout.core.ops_focus import remove_observation_from_ops_focus
+            for (old_id,) in old:
+                remove_observation_from_ops_focus(conn, old_id)
+                conn.execute('DELETE FROM observation_projection_topics WHERE observation_id=?', (old_id,))
+                conn.execute('DELETE FROM intelligence_observation_sources WHERE observation_id=?',(old_id,))
+                conn.execute('DELETE FROM intelligence_observation_links WHERE observation_id=?',(old_id,))
+                conn.execute('DELETE FROM observation_projection WHERE observation_id=?', (old_id,))
+            for child in children:
+                upsert_observation_conn(conn, child, projected_utc=stamp)
+            conn.execute('RELEASE observation_items')
+        except Exception:
+            conn.execute('ROLLBACK TO observation_items')
+            conn.execute('RELEASE observation_items')
+            raise
+        return observation.observation_id
     conn.execute(
         """
         INSERT INTO observation_projection (
@@ -166,6 +230,9 @@ def upsert_observation_conn(
         """,
         _observation_values(observation, stamp),
     )
+    root_ref=observation.provenance.get('parent_source_ref') or observation.source_ref.split('#item:',1)[0]
+    conn.execute('INSERT INTO intelligence_observation_sources VALUES(?,?) ON CONFLICT(observation_id) DO UPDATE SET source_ref=excluded.source_ref',
+                 (observation.observation_id,root_ref))
     conn.execute(
         "DELETE FROM observation_projection_topics WHERE observation_id=?",
         (observation.observation_id,),
@@ -181,7 +248,17 @@ def upsert_observation_conn(
     # coupling the observation model to the GUI.
     from freqinout.core.ops_focus import index_observation_for_ops_focus
 
-    index_observation_for_ops_focus(conn, observation)
+    from freqinout.core.ops_focus import remove_observation_from_ops_focus
+    remove_observation_from_ops_focus(conn, observation.observation_id)
+    if intelligence_eligible(_traffic_context(observation)):
+        index_observation_for_ops_focus(conn, observation)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='intelligence_receipt_links'").fetchone():
+        from freqinout.core.intelligence_receipt_context import resolve_item_context, queue_context_reconciliation
+        resolved=resolve_item_context(conn,observation.provenance.get('parent_source_ref',observation.source_ref),
+                                      {'text':observation.provenance.get('item_text',observation.summary),'heading':observation.provenance.get('item_heading','')},
+                                      native_observation=observation)
+        if resolved and resolved['parent_id']:
+            queue_context_reconciliation(conn,resolved['parent_id'])
     return observation.observation_id
 
 
@@ -209,11 +286,23 @@ def list_observations(
     state: str = "",
     grid: str = "",
     since_utc: str = "",
+    until_utc: str = "",
     limit: int = 200,
     readonly: bool = False,
+    traffic_mode: str = "all",
 ) -> list[Observation]:
+    if traffic_mode not in ('normal', 'exercise', 'all'):
+        raise ValueError('traffic_mode must be normal, exercise or all')
     clauses: list[str] = []
     params: list[Any] = []
+    # Stored context is authoritative; legacy rows use the exercise flag.
+    context = "CASE WHEN json_valid(o.provenance_json) THEN o.provenance_json ELSE '{}' END"
+    kind = f"COALESCE(json_extract({context}, '$.traffic_context.kind'), CASE WHEN o.exercise_flag THEN 'exercise' ELSE 'unknown' END)"
+    conflict = f"COALESCE(json_extract({context}, '$.traffic_context.conflicted'), 0)"
+    if traffic_mode == 'normal':
+        clauses.append(f"({conflict}=0 AND o.exercise_flag=0 AND {kind} IN ('real','unknown'))")
+    elif traffic_mode == 'exercise':
+        clauses.append(f"({conflict}=0 AND ({kind}='exercise' OR (o.exercise_flag=1 AND {kind}='unknown')))")
     if source_family:
         clauses.append("o.source_family=?")
         params.append(str(source_family).strip())
@@ -237,11 +326,12 @@ def list_observations(
     if grid:
         clauses.append("o.grid=?")
         params.append(str(grid).strip().upper())
-    if since_utc:
+    if since_utc and not until_utc:
         clauses.append("COALESCE(o.event_utc, o.received_utc, '') >= ?")
         params.append(str(since_utc).strip())
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
-    params.append(max(1, int(limit or 200)))
+    if not until_utc:
+        params.append(max(1, int(limit or 200)))
     conn: sqlite3.Connection | None = None
     try:
         conn = (
@@ -264,6 +354,31 @@ def list_observations(
     try:
         if not readonly:
             ensure_observation_schema(conn)
+        from freqinout.core.intelligence_receipt_context import observation_visibility_predicate
+        predicate=observation_visibility_predicate(conn,traffic_mode=traffic_mode)
+        where += (' AND ' if where else ' WHERE ') + predicate
+        if until_utc:
+            from freqinout.core.observation_time import parse_observation_utc, candidate_date_bounds
+            as_of = parse_observation_utc(until_utc)
+            since = parse_observation_utc(since_utc) if since_utc else None
+            if as_of is None or (since_utc and since is None) or (since and since > as_of):
+                raise ValueError("Invalid observation UTC window")
+            low, high = candidate_date_bounds(since, as_of)
+            families = [str(source_family).strip()] if source_family else [
+                row[0] for row in conn.execute(
+                    "SELECT DISTINCT source_family FROM observation_projection INDEXED BY idx_obs_source"
+                ).fetchall()
+            ]
+            branches = []
+            for family in families:
+                branches.append("SELECT rowid FROM observation_projection INDEXED BY idx_obs_source "
+                                "WHERE source_family=? AND event_utc>=? AND event_utc<?")
+                params.extend((family, low, high))
+            branches.append("SELECT rowid FROM observation_projection INDEXED BY idx_obs_received "
+                            "WHERE received_utc>=? AND received_utc<? AND (event_utc IS NULL OR event_utc='')")
+            params.extend((low, high))
+            where += " AND o.rowid IN (" + " UNION ALL ".join(branches) + ")"
+        tail = "" if until_utc else "ORDER BY COALESCE(o.event_utc, o.received_utc, '') DESC, o.observation_id DESC LIMIT ?"
         rows = conn.execute(
             f"""
             SELECT
@@ -297,11 +412,22 @@ def list_observations(
                 provenance_json
             FROM observation_projection o
             {where}
-            ORDER BY COALESCE(o.event_utc, o.received_utc, '') DESC, o.observation_id DESC
-            LIMIT ?
+            {tail}
             """,
             tuple(params),
-        ).fetchall()
+        )
+        rows = rows.fetchmany(20001) if until_utc else rows.fetchall()
+        if until_utc:
+            if len(rows) > 20000:
+                raise sqlite3.OperationalError("Observation candidate row budget exceeded")
+            from freqinout.core.observation_time import observation_instant
+            eligible = []
+            for row in rows:
+                instant = observation_instant(row[6], row[5], as_of=as_of)
+                if instant is not None and (since is None or instant >= since):
+                    eligible.append((instant, str(row[0]), row))
+            eligible.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            rows = [item[2] for item in eligible[:max(1, int(limit or 200))]]
         return [_row_to_observation(row) for row in rows]
     except sqlite3.Error as exc:
         if readonly:
@@ -428,8 +554,8 @@ def delete_observations_by_source_refs(
     if not refs:
         return 0
     placeholders = ",".join("?" for _ in refs)
-    clauses = [f"source_ref IN ({placeholders})"]
-    params: list[Any] = list(refs)
+    clauses = [f"(source_ref IN ({placeholders}) OR observation_id IN (SELECT observation_id FROM intelligence_observation_sources WHERE source_ref IN ({placeholders})))"]
+    params: list[Any] = [*refs,*refs]
     if source_family:
         clauses.append("source_family=?")
         params.append(str(source_family or "").strip())
@@ -445,6 +571,11 @@ def delete_observations_by_source_refs(
             return 0
         id_placeholders = ",".join("?" for _ in ids)
         with conn:
+            from freqinout.core.ops_focus import remove_observation_from_ops_focus
+            for observation_id in ids:
+                remove_observation_from_ops_focus(conn,observation_id)
+            conn.execute(f'DELETE FROM intelligence_observation_sources WHERE observation_id IN ({id_placeholders})',tuple(ids))
+            conn.execute(f'DELETE FROM intelligence_observation_links WHERE observation_id IN ({id_placeholders})',tuple(ids))
             conn.execute(
                 f"DELETE FROM observation_projection_topics WHERE observation_id IN ({id_placeholders})",
                 tuple(ids),
@@ -554,3 +685,15 @@ def _json_mapping(value: object) -> Mapping[str, Any]:
     except Exception:
         return {}
     return loaded if isinstance(loaded, dict) else {}
+
+
+def retire_condition_alert_observations_conn(conn,parent_source_ref):
+    """Supersede derived rule matches without claiming reversal of applied conditions."""
+    cursor=conn.execute('''SELECT observation_id FROM observation_projection WHERE source_family='condition_alert'
+        AND (source_ref=? OR substr(source_ref,1,length(?)+6)=? || '#item:')''',
+        (parent_source_ref,parent_source_ref,parent_source_ref))
+    from freqinout.core.ops_focus import remove_observation_from_ops_focus
+    context=json.dumps({'kind':'unknown','conflicted':True,'reason':'superseded condition match','exercise_id':''})
+    for (observation_id,) in cursor.fetchall():
+        remove_observation_from_ops_focus(conn,observation_id)
+        conn.execute("UPDATE observation_projection SET provenance_json=json_set(provenance_json,'$.traffic_context',json(?)) WHERE observation_id=?",(context,observation_id))

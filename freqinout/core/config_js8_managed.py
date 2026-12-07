@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import configparser
-import io
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Sequence, Tuple
@@ -12,6 +10,10 @@ from freqinout.core.js8_storage import (
     native_managed_rig_name,
     qt_config_path_candidates,
     qt_data_root_candidates,
+)
+from freqinout.core.js8_ini_writer import (
+    apply_js8_values, apply_reviewed_js8_values, JS8IniSnapshot, JS8IniEdit,
+    patch_js8_ini, verify_js8_text, _read_snapshot,
 )
 
 
@@ -166,24 +168,12 @@ def render_js8call_multisettings_ini(
         raise ValueError(
             "A JS8Call rig identity owns one native settings file; render exactly one plan per file."
         )
-    parser = configparser.ConfigParser(interpolation=None)
-    parser.optionxform = str
-    if existing_ini_text.strip():
-        parser.read_string(existing_ini_text)
     # ``--rig-name`` already selects a distinct application/settings file.
     # JS8Call reads the active values from the root Configuration group.
     # MultiSettings/<name> is reserved for alternatives selected with the
     # separate ``--config`` option; writing only there leaves this launch's
     # prepared values inactive.
-    plan = plans[0]
-    section = "Configuration"
-    if not parser.has_section(section):
-        parser.add_section(section)
-    for key, value in plan.settings.items():
-        parser.set(section, key, str(value))
-    output = io.StringIO()
-    parser.write(output)
-    return output.getvalue()
+    return patch_js8_ini(existing_ini_text, plans[0].settings)
 
 
 def apply_js8call_multisettings_plan(
@@ -194,11 +184,7 @@ def apply_js8call_multisettings_plan(
     """Apply one managed JS8Call profile to an explicit JS8Call.ini path."""
 
     target = Path(ini_path).expanduser()
-    existing = target.read_text(encoding="utf-8") if target.exists() else ""
-    rendered = render_js8call_multisettings_ini(existing, (plan,))
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(rendered, encoding="utf-8")
-    return target
+    return apply_js8_values(target, plan.settings)
 
 
 def verify_js8call_multisettings_plan(
@@ -209,18 +195,17 @@ def verify_js8call_multisettings_plan(
     """Read back one exact MultiSettings section after a qualified write."""
 
     target = Path(ini_path).expanduser()
-    if not target.is_file():
-        return False
-    parser = configparser.ConfigParser(interpolation=None)
-    parser.optionxform = str
     try:
-        parser.read_string(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, configparser.Error):
+        data, identity, _ = _read_snapshot(target)
+        return identity is not None and verify_js8_text(data.decode("utf-8"), plan.settings)
+    except (OSError, UnicodeError, ValueError):
         return False
-    section = "Configuration"
-    if not parser.has_section(section):
-        return False
-    return all(parser.get(section, key, fallback=None) == str(value) for key, value in plan.settings.items())
+
+
+def apply_js8call_reviewed_plan(
+    plan: JS8CallManagedProfilePlan, *, ini_path: Path, expected: JS8IniSnapshot,
+) -> JS8IniEdit:
+    return apply_reviewed_js8_values(Path(ini_path).expanduser(), plan.settings, expected)
 
 
 def _ports_by_service(proposal: RadioInstanceProposal) -> Mapping[str, int]:

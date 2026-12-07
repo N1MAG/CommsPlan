@@ -773,7 +773,8 @@ def _upsert_commstat_statrep_artifact(
     subtype: str = "COMMSTAT_12",
     external_ids: Iterable[str] | None = None,
 ) -> None:
-    payload = {**payload, **brevity_metadata(remarks_text, payload.get("brevity_asset_dir"))}
+    payload = {**payload, 'status_payload': dict(status_payload or {}),
+               **brevity_metadata(remarks_text, payload.get("brevity_asset_dir"))}
     status_signature = _commstat_status_signature(status_payload)
     status_label = _commstat_status_label(status_payload)
     scope_txt = str(scope or "").strip()

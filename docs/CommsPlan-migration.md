@@ -403,9 +403,9 @@ migration marker of at least 1. It does not combine the single-rig conversion
 with a directory move. Native packages and other platforms are not qualified by
 this procedure. Database filenames remain `freqinout.db` and `freqinout_nets.db`.
 
-Use the **actual profile root containing `config/`**. The supplied Linux startup
-log confirmed `/home/bill/.freqinout`; the commands below use that selection.
-Other users must substitute their confirmed root. Close FIO/CommsPlan and every
+Use the **actual profile root containing `config/`**, confirmed from your
+launcher or startup log. The commands below illustrate the legacy
+`$HOME/.freqinout` root; substitute your confirmed root before running them. Close FIO/CommsPlan and every
 companion writer before planning or copying. The shared app lock cannot stop companion
 software, and old/new profiles have separate locks: never run both stations at
 once. Keep the original profile, original working application and recovery files.

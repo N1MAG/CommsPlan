@@ -1,0 +1,3329 @@
+{
+  "version": 1,
+  "sources": [
+    {
+      "key": "varac",
+      "label": "VarAC",
+      "url": "https://www.varac-hamradio.com/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": null
+    },
+    {
+      "key": "mmsn",
+      "label": "Maritime Mobile Service Network",
+      "url": "https://mmsn.org/about-us/about-us.html",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": null
+    },
+    {
+      "key": "mmsn-mode",
+      "label": "Maritime Mobile Service Network",
+      "url": "https://www.mmsn.org/tools/sailors_links.html",
+      "checked": "2026-12-01",
+      "revision": "September 2020",
+      "jurisdiction": null
+    },
+    {
+      "key": "omiss",
+      "label": "OMISS",
+      "url": "https://www.omiss.net/Facelift/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": null
+    },
+    {
+      "key": "sitrepnet-bdn",
+      "label": "Bulletin Distribution Net on The SitRepNet Project",
+      "url": "https://sitrepnet.com/dist-net/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US"
+    },
+    {
+      "key": "sitrepnet-bdn-card",
+      "label": "The SitRepNet Project",
+      "url": "https://sitrepnet.com/bulletin-distribution-net/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US"
+    },
+    {
+      "key": "sitrepnet-compact",
+      "label": "The SitRepNet Project",
+      "url": "https://sitrepnet.com/resourcefiles/SitRepNetDatabase-Compact.pdf",
+      "checked": "2026-12-01",
+      "revision": "2026-08-06",
+      "jurisdiction": "US"
+    },
+    {
+      "key": "sitrepnet",
+      "label": "The SitRepNet Project",
+      "url": "https://sitrepnet.com/homestead-america-net/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US"
+    },
+    {
+      "key": "seen",
+      "label": "SouthEast Emergency Network",
+      "url": "https://www.senetwork.us/seen-nets/hf-nets",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US"
+    },
+    {
+      "key": "colorado-ares",
+      "label": "Colorado Section ARES",
+      "url": "https://coloradoares.org/nets/",
+      "checked": "2026-12-01",
+      "revision": "As of 2025-12-15",
+      "jurisdiction": "US-CO"
+    },
+    {
+      "key": "co-ares-dec",
+      "label": "Colorado ARES District Emergency Coordinator",
+      "url": "https://aresdec.org/repeaters-and-gateways/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US-CO"
+    },
+    {
+      "key": "king-ares",
+      "label": "King County ARES/RACES",
+      "url": "https://www.kingcoares.org/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US-WA"
+    },
+    {
+      "key": "sfarc",
+      "label": "Sierra Foothills Amateur Radio Club",
+      "url": "https://www.w6ek.org/nets-page",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US-CA"
+    },
+    {
+      "key": "sfarc-repeater",
+      "label": "Sierra Foothills Amateur Radio Club",
+      "url": "https://www.w6ek.org/aboutsfarc/repeaters/2m_features",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US-CA"
+    },
+    {
+      "key": "ctarc",
+      "label": "Central Texas Amateur Radio Club",
+      "url": "https://ctarc.org/net",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US-TX"
+    },
+    {
+      "key": "tara",
+      "label": "Tonto Amateur Radio Association",
+      "url": "https://n7tar.org/tara-repeaters/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US-AZ"
+    },
+    {
+      "key": "payson-nrw",
+      "label": "Payson Neighborhood Radio Watch",
+      "url": "https://tontogmrs.org/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US-AZ"
+    },
+    {
+      "key": "hawaii-ares",
+      "label": "Hawaii ARES",
+      "url": "https://hawaiiares.net/index.php?id=exercises",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US-HI"
+    },
+    {
+      "key": "nm-ares",
+      "label": "Sandoval County ARES",
+      "url": "https://nmscares.org/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US-NM"
+    },
+    {
+      "key": "nm-arrl",
+      "label": "ARRL New Mexico Section report",
+      "url": "https://www.arrl.org/ntsletterissue?issue=2024-10-01",
+      "checked": "2026-12-01",
+      "revision": "2024-10-01",
+      "jurisdiction": "US-NM"
+    },
+    {
+      "key": "nm-conflict",
+      "label": "Northwest New Mexico EMCOMM Group",
+      "url": "https://www.nwnmemcomm.com/index.php/local-radio-info/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "US-NM"
+    },
+    {
+      "key": "alabama-arrl",
+      "label": "Alabama ARRL section",
+      "url": "https://alarrl.org/preamble.pdf",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "AL"
+    },
+    {
+      "key": "alaska-pacific-net",
+      "label": "Alaska-Pacific Emergency Preparedness Net",
+      "url": "https://alaskapacificnet.org/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "AK"
+    },
+    {
+      "key": "androscoggin-arc",
+      "label": "Androscoggin Amateur Radio Club",
+      "url": "https://www.w1npp.org/aarc-shared-items/7b3c2-homepage/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "ME"
+    },
+    {
+      "key": "ares-dc",
+      "label": "ARES DC",
+      "url": "https://aresdc.org/about/weekly-training-net/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "DC"
+    },
+    {
+      "key": "arrl-arkansas-phone-net",
+      "label": "ARRL NTS Arkansas Phone Net listing",
+      "url": "https://www.arrl.org/resources/nets/client/netdetail.html?mfind=127",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "AR"
+    },
+    {
+      "key": "baltimore-traffic-net",
+      "label": "Baltimore Traffic Net",
+      "url": "https://www.baltimoretraffic.net/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "MD"
+    },
+    {
+      "key": "central-dakota-arc",
+      "label": "Central Dakota Amateur Radio Club",
+      "url": "https://w0zrt.com/sunday-net-report/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "ND"
+    },
+    {
+      "key": "central-michigan-arc",
+      "label": "Central Michigan Amateur Radio Club net schedule",
+      "url": "https://www.centralmiarc.com/wp/nets/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "MI"
+    },
+    {
+      "key": "central-michigan-arc-repeaters",
+      "label": "Central Michigan Amateur Radio Club repeater listing",
+      "url": "https://www.centralmiarc.com/wp/repeaters/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "MI"
+    },
+    {
+      "key": "central-mississippi-ares",
+      "label": "Central Mississippi ARES",
+      "url": "https://msares.com/net-operations/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "MS"
+    },
+    {
+      "key": "central-mississippi-ares-coverage",
+      "label": "Central Mississippi ARES coverage",
+      "url": "https://msares.com/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "MS"
+    },
+    {
+      "key": "central-ohio-traffic-net",
+      "label": "Central Ohio Traffic Net",
+      "url": "https://www.cotn.us/home",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "OH"
+    },
+    {
+      "key": "delaware-arrl",
+      "label": "Delaware ARRL section",
+      "url": "https://www.arrl.org/Groups/view/Delaware",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "DE"
+    },
+    {
+      "key": "eastern-ma-arrl-nts",
+      "label": "Eastern Massachusetts ARRL NTS",
+      "url": "https://ema.arrl.org/national-traffic-system/net-schedule/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "MA/RI"
+    },
+    {
+      "key": "eastern-pa-arrl",
+      "label": "ARRL Eastern Pennsylvania Section",
+      "url": "https://epa-arrl.org/training-resources/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "PA"
+    },
+    {
+      "key": "georgia-ares",
+      "label": "Georgia ARES",
+      "url": "https://www.gaares.us/frequencies-gaares.php",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "GA"
+    },
+    {
+      "key": "greater-bridgeport-arc",
+      "label": "Greater Bridgeport Amateur Radio Club",
+      "url": "https://www.gbarc.net/nets.html",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "CT"
+    },
+    {
+      "key": "idaho-society-radio-amateurs",
+      "label": "Idaho Society of Radio Amateurs",
+      "url": "https://israboise.org/local-area-nets/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "ID"
+    },
+    {
+      "key": "illinois-arrl",
+      "label": "ARRL Illinois Section",
+      "url": "https://ilares.org/illinois-traffic-net/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "IL"
+    },
+    {
+      "key": "indiana-arrl",
+      "label": "ARRL Indiana Section",
+      "url": "https://www.inarrl.org/index.php/traffic/section-nets",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "IN"
+    },
+    {
+      "key": "kansas-arrl",
+      "label": "ARRL Kansas Section",
+      "url": "https://www.arrl.org/groups/view/kansas",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "KS"
+    },
+    {
+      "key": "lincoln-arc",
+      "label": "Lincoln Amateur Radio Club",
+      "url": "https://k0kkv.org/nightly-nets/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "NE"
+    },
+    {
+      "key": "louisiana-arrl",
+      "label": "Louisiana ARRL section",
+      "url": "https://laarrl.org/nets/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "LA"
+    },
+    {
+      "key": "mass-ri-arrl-nts-coverage",
+      "label": "Eastern Massachusetts ARRL NTS coverage",
+      "url": "https://ema.arrl.org/national-traffic-system/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "MA/RI"
+    },
+    {
+      "key": "montana-headwaters-arc",
+      "label": "Headwaters Amateur Radio Club",
+      "url": "https://harcmt.org/resources/area-nets/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "MT"
+    },
+    {
+      "key": "montana-headwaters-arc-calendar",
+      "label": "Headwaters Amateur Radio Club Hump Day Net calendar",
+      "url": "https://harcmt.org/mc-events/weekly-club-net/?mc_id=10",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "MT"
+    },
+    {
+      "key": "montana-traffic-net",
+      "label": "Montana Traffic Net",
+      "url": "https://montanatrafficnet.com/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "MT"
+    },
+    {
+      "key": "multnomah-ares",
+      "label": "Multnomah County ARES",
+      "url": "https://multnomahares.org/resources/nets/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "OR"
+    },
+    {
+      "key": "new-hampshire-arrl-nts",
+      "label": "New Hampshire ARRL NTS",
+      "url": "https://www.nh-arrl.org/national-traffic-system-nts",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "NH/VT"
+    },
+    {
+      "key": "nny-arrl-nts",
+      "label": "Northern New York ARRL NTS",
+      "url": "https://nnyarrl.org/nts/net-listing",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "NY"
+    },
+    {
+      "key": "north-carolina-arrl",
+      "label": "ARRL North Carolina Section",
+      "url": "https://www.ncarrl.org/nets/THEN/index.html",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "NC"
+    },
+    {
+      "key": "north-florida-arrl",
+      "label": "ARRL North Florida Section",
+      "url": "https://arrl-nfl.org/nets/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "FL"
+    },
+    {
+      "key": "northern-kentucky-arc",
+      "label": "Northern Kentucky Amateur Radio Club",
+      "url": "https://nkarc.org/Repeaters.html",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "KY"
+    },
+    {
+      "key": "ohio-arrl-february-2026",
+      "label": "ARRL Ohio Section Traffic Report, February 2026",
+      "url": "https://arrl-ohio.org/wp-content/uploads/2026/03/Ohio_Section_Traffic_Report-February-2026.pdf#page=4",
+      "checked": "2026-12-01",
+      "revision": "2026-02",
+      "jurisdiction": "OH"
+    },
+    {
+      "key": "oklahoma-arrl",
+      "label": "Oklahoma ARRL",
+      "url": "https://ok.arrl.org/nts/ntsnets/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "OK"
+    },
+    {
+      "key": "polk-ares-dmraa",
+      "label": "Polk County ARES via Des Moines Radio Amateurs Association",
+      "url": "https://dmraa.com/ares",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "IA"
+    },
+    {
+      "key": "saint-paul-radio-club",
+      "label": "Saint Paul Radio Club Ground Wave",
+      "url": "https://stpaulradioclub.org/wp-content/uploads/2025/10/Ground-WaveOct-25.pdf#page=1",
+      "checked": "2026-12-01",
+      "revision": "2025-10",
+      "jurisdiction": "MN"
+    },
+    {
+      "key": "south-carolina-ares",
+      "label": "South Carolina ARES",
+      "url": "https://ares-sc.org/local-ares-nets/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "SC"
+    },
+    {
+      "key": "south-dakota-link",
+      "label": "South Dakota Link",
+      "url": "https://sdlink.org/net/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "SD"
+    },
+    {
+      "key": "south-dakota-link-repeaters",
+      "label": "South Dakota Link repeater listing",
+      "url": "https://sdlink.org/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "SD"
+    },
+    {
+      "key": "southwest-missouri-skywarn",
+      "label": "Southwest Missouri Regional Skywarn",
+      "url": "https://n0nws.com/nets/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "MO"
+    },
+    {
+      "key": "tennessee-arrl",
+      "label": "ARRL Tennessee Section",
+      "url": "https://tnarrl.org/resources",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "TN"
+    },
+    {
+      "key": "university-wyoming-arc",
+      "label": "University of Wyoming Amateur Radio Club",
+      "url": "https://www.uwyo.edu/UARC/localnets.htm",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "WY"
+    },
+    {
+      "key": "utah-arc",
+      "label": "Utah Amateur Radio Club",
+      "url": "https://user.xmission.com/~uarc/activities.html",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "UT"
+    },
+    {
+      "key": "vermont-nets-local",
+      "label": "St. Albans Amateur Radio Club net schedule",
+      "url": "https://www.starc.org/nets-in-vermont/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "VT"
+    },
+    {
+      "key": "virginia-arrl-nts",
+      "label": "ARRL Virginia Section Traffic Nets",
+      "url": "https://www.arrlva.com/ntsnetslist.php",
+      "checked": "2026-12-01",
+      "revision": "2026-07",
+      "jurisdiction": "VA"
+    },
+    {
+      "key": "washoe-ares",
+      "label": "Washoe ARES",
+      "url": "https://www.washoeares.org/net-info-hf-propagation/net-information",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "NV"
+    },
+    {
+      "key": "west-essex-arc",
+      "label": "West Essex Amateur Radio Club social net schedule",
+      "url": "https://wearc.org/social-net/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "NJ"
+    },
+    {
+      "key": "west-virginia-arrl",
+      "label": "ARRL West Virginia Section",
+      "url": "https://wvarrl.com/vhf-uhf-nets/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "jurisdiction": "WV"
+    },
+    {
+      "key": "wisconsin-ares-races",
+      "label": "Wisconsin ARES/RACES communications reference plan",
+      "url": "https://wi-arrl.org/wp-content/uploads/2024/08/REF-Plan-July-2024.pdf#page=32",
+      "checked": "2026-12-01",
+      "revision": "2024-07",
+      "jurisdiction": "WI"
+    },
+    {
+      "key": "wisconsin-arrl-november-2025",
+      "label": "ARRL Wisconsin Section traffic net list",
+      "url": "https://wi-arrl.org/wp-content/uploads/2025/11/November-2025-Newsletter.pdf#page=12",
+      "checked": "2026-12-01",
+      "revision": "2025-09-22",
+      "jurisdiction": "WI"
+    }
+  ],
+  "entries": [
+    {
+      "key": "varac:weekly-broadcast",
+      "source_key": "varac",
+      "name": "VarAC weekly broadcast net",
+      "description": "Worldwide publisher listing",
+      "purpose": "digital",
+      "states": [],
+      "country": null,
+      "scope": "international",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "varac:weekly-broadcast:main",
+          "name": "VarAC weekly broadcast net",
+          "service": "AMATEUR",
+          "frequency_hz": 14108750,
+          "frequency_meaning": "dial",
+          "band": "20M",
+          "mode": "USB",
+          "application": "VarAC",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            6
+          ],
+          "start": "14:00",
+          "timezone": "UTC",
+          "time_basis": "fixed_utc",
+          "duration_minutes": 120,
+          "published_time": "Sunday 14:00–16:00 UTC",
+          "published_end": "16:00",
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "varac"
+          ],
+          "notes": "20 m Slot 15. Exact dial value differs from the 14.105 MHz calling reference."
+        }
+      ]
+    },
+    {
+      "key": "mmsn:maritime-mobile",
+      "source_key": "mmsn",
+      "name": "Maritime Mobile Service Net",
+      "description": "North America and Caribbean net controls serve maritime mobiles in multiple ocean regions",
+      "purpose": "maritime traffic",
+      "states": [],
+      "country": null,
+      "scope": "international",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "mmsn:maritime-mobile:daily",
+          "name": "Maritime Mobile Service Net",
+          "service": "AMATEUR",
+          "frequency_hz": 14300000,
+          "frequency_meaning": "dial",
+          "band": "20M",
+          "mode": "USB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "12:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": 600,
+          "published_time": "Every day, noon to 10 pm Eastern",
+          "published_end": "22:00",
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "mmsn",
+            "mmsn-mode"
+          ],
+          "notes": "Several nets use 14.300 MHz. That frequency alone does not identify this meeting. Related publisher evidence. https://www.mmsn.org/tools/sailors_links.html"
+        }
+      ]
+    },
+    {
+      "key": "omiss:worked-all-states",
+      "source_key": "omiss",
+      "name": "OMISS daily SSB nets",
+      "description": "Worked All States club, U.S. accessible",
+      "purpose": "club",
+      "states": [],
+      "country": null,
+      "scope": "international",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "omiss:worked-all-states:20m-daily",
+          "name": "OMISS 20m daily net",
+          "service": "AMATEUR",
+          "frequency_hz": 14290000,
+          "frequency_meaning": "dial",
+          "band": "20M",
+          "mode": "USB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "18:30",
+          "timezone": "UTC",
+          "time_basis": "fixed_utc",
+          "duration_minutes": null,
+          "published_time": "Daily 18:30Z",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "omiss"
+          ],
+          "notes": "Nominal frequency; publisher lists a working range. This is the regular daily session, separate from additional late and holiday sessions. SSB per publisher; sideband is operating convention."
+        },
+        {
+          "key": "omiss:worked-all-states:40m-daily",
+          "name": "OMISS 40m daily net",
+          "service": "AMATEUR",
+          "frequency_hz": 7194000,
+          "frequency_meaning": "dial",
+          "band": "40M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "01:00",
+          "timezone": "UTC",
+          "time_basis": "fixed_utc",
+          "duration_minutes": null,
+          "published_time": "Daily 01:00Z",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "omiss"
+          ],
+          "notes": "Nominal frequency; publisher lists a working range. This is the regular daily session, separate from additional late and holiday sessions. SSB per publisher; sideband is operating convention."
+        },
+        {
+          "key": "omiss:worked-all-states:80m-daily",
+          "name": "OMISS 80m daily net",
+          "service": "AMATEUR",
+          "frequency_hz": 3825000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "03:00",
+          "timezone": "UTC",
+          "time_basis": "fixed_utc",
+          "duration_minutes": null,
+          "published_time": "Daily 03:00Z",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "omiss"
+          ],
+          "notes": "Nominal frequency; publisher lists a working range. This is the regular daily session, separate from additional late and holiday sessions. SSB per publisher; sideband is operating convention."
+        }
+      ]
+    },
+    {
+      "key": "sitrepnet-bdn:bulletin-distribution",
+      "source_key": "sitrepnet-bdn",
+      "name": "Bulletin Distribution Net",
+      "description": "Primary organizer lists Northeastern and Southeastern stations; overall coverage unspecified",
+      "purpose": "digital bulletin",
+      "states": [],
+      "country": "US",
+      "scope": "unknown",
+      "legacy_aliases": [
+        "Bulletin Dist.",
+        "Bulletin Distribution Net",
+        "BDN"
+      ],
+      "requires_legacy_identity_review": true,
+      "sessions": [
+        {
+          "key": "sitrepnet-bdn:bulletin-distribution:weekly",
+          "name": "Bulletin Distribution Net",
+          "service": "AMATEUR",
+          "frequency_hz": 7121000,
+          "frequency_meaning": "dial",
+          "band": "40M",
+          "mode": "USB",
+          "application": "FLDIGI/FLAMP",
+          "mode_details": {
+            "opening": "Contestia 4/250",
+            "bulletin_payload": "MFSK32",
+            "payload_application": "FLAMP"
+          },
+          "recurrence": "weekly",
+          "weekdays": [
+            4
+          ],
+          "start": "21:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Friday 9 pm Eastern, DST observed",
+          "published_end": null,
+          "legacy_aliases": [
+            "Bulletin Dist.",
+            "Bulletin Distribution Net",
+            "BDN"
+          ],
+          "requires_legacy_identity_review": true,
+          "evidence_source_keys": [
+            "sitrepnet-bdn",
+            "sitrepnet-bdn-card",
+            "sitrepnet-compact"
+          ],
+          "notes": "The operator page gives Contestia 4/250 for the opening, then MFSK32 for the bulletin payload. The legacy one-hour window is an operator planning window. The recurring civil start is Saturday 02:00 UTC in standard time and 01:00 UTC in daylight time. USB appears in the publisher-hosted quick card labeled unofficial. The compact schedule corroborates the dial, MFSK32 and audio offset. Related publisher evidence. https://sitrepnet.com/bulletin-distribution-net/ https://sitrepnet.com/resourcefiles/SitRepNetDatabase-Compact.pdf",
+          "audio_offset_hz": 1000
+        }
+      ]
+    },
+    {
+      "key": "sitrepnet:homestead-america",
+      "source_key": "sitrepnet",
+      "name": "Homestead America Net",
+      "description": "RF coverage not specified",
+      "purpose": "digital",
+      "states": [],
+      "country": "US",
+      "scope": "unknown",
+      "legacy_aliases": [
+        "Homestead America",
+        "Homestead America Net"
+      ],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "sitrepnet:homestead-america:weekly",
+          "name": "Homestead America Net",
+          "service": "AMATEUR",
+          "frequency_hz": 7118000,
+          "frequency_meaning": "dial",
+          "band": "40M",
+          "mode": "USB",
+          "application": "JS8Call",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            3
+          ],
+          "start": "02:00",
+          "timezone": "UTC",
+          "time_basis": "fixed_utc",
+          "duration_minutes": null,
+          "published_time": "Thursday 0200Z",
+          "published_end": null,
+          "legacy_aliases": [
+            "Homestead America",
+            "Homestead America Net"
+          ],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "sitrepnet",
+            "sitrepnet-compact"
+          ],
+          "notes": "Publisher group address @HA. The calendar is fixed UTC and falls on Wednesday evenings in mainland U.S. civil zones. The dedicated net page gives 1800 Hz audio offset; the compact directory gives 1500 Hz. Keep the shared schedule and dial frequency, and leave the profile offset unset pending clarification. JS8 published; USB dial is JS8 operating convention. Related publisher evidence. https://sitrepnet.com/resourcefiles/SitRepNetDatabase-Compact.pdf"
+        }
+      ]
+    },
+    {
+      "key": "seen:hf-digital",
+      "source_key": "seen",
+      "name": "SouthEast Emergency Network HF Digital Net",
+      "description": "Southeastern U.S.; exact state boundaries unspecified",
+      "purpose": "emergency communications",
+      "states": [],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [
+        "SEEN",
+        "SEEN South Eastern Emergency Net"
+      ],
+      "requires_legacy_identity_review": true,
+      "sessions": [
+        {
+          "key": "seen:hf-digital:weekly",
+          "name": "SouthEast Emergency Network HF Digital Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3585000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "USB",
+          "application": "FLDIGI",
+          "mode_details": {
+            "opening": "Contestia 4/250",
+            "traffic": "MFSK32"
+          },
+          "recurrence": "weekly",
+          "weekdays": [
+            2
+          ],
+          "start": "19:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Wednesday 7 pm Central",
+          "published_end": null,
+          "legacy_aliases": [
+            "SEEN",
+            "SEEN South Eastern Emergency Net"
+          ],
+          "requires_legacy_identity_review": true,
+          "evidence_source_keys": [
+            "seen",
+            "sitrepnet-compact"
+          ],
+          "notes": "Contestia 4/250 opening; MFSK32 traffic. Earlier check-ins are separate from the formal meeting start. Related publisher evidence. https://sitrepnet.com/resourcefiles/SitRepNetDatabase-Compact.pdf",
+          "audio_offset_hz": 900
+        }
+      ]
+    },
+    {
+      "key": "colorado-ares:state-hf",
+      "source_key": "colorado-ares",
+      "name": "Colorado ARES State HF SSB Net",
+      "description": "Colorado ARES section",
+      "purpose": "ares",
+      "states": [
+        "CO"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "colorado-ares:state-hf:weekly",
+          "name": "Colorado ARES State HF SSB Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3810000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            6
+          ],
+          "start": "08:00",
+          "timezone": "America/Denver",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Sunday 0800 local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "colorado-ares",
+            "co-ares-dec"
+          ],
+          "notes": "No organizer end time. CP’s editable one-hour default belongs only in the reviewed draft. Related publisher evidence. https://aresdec.org/repeaters-and-gateways/"
+        }
+      ]
+    },
+    {
+      "key": "king-ares:king-county-weekly",
+      "source_key": "king-ares",
+      "name": "King County ARES/RACES weekly net",
+      "description": "King County",
+      "purpose": "ares",
+      "states": [
+        "WA"
+      ],
+      "country": "US",
+      "scope": "county",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "king-ares:king-county-weekly:primary",
+          "name": "King County ARES/RACES weekly net",
+          "service": "AMATEUR",
+          "frequency_hz": 147080000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": "FM",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            6
+          ],
+          "start": "20:00",
+          "timezone": "America/Los_Angeles",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Sundays 20:00 local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "king-ares"
+          ],
+          "notes": "Published offset sign only; leave input Hz unknown. Alternate repeater and simplex are fallback paths, not recurring meetings. Analog FM derived from named repeater with PL tone.",
+          "published_input_tone_hz": 103.5,
+          "published_access_site": "WW7ATS"
+        }
+      ]
+    },
+    {
+      "key": "sfarc:club-weekly",
+      "source_key": "sfarc",
+      "name": "Sierra Foothills ARC weekly club net",
+      "description": "Auburn and Northern California Sierra foothills",
+      "purpose": "club",
+      "states": [
+        "CA"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "sfarc:club-weekly:weekly",
+          "name": "Sierra Foothills ARC weekly club net",
+          "service": "AMATEUR",
+          "frequency_hz": 145430000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": "FM",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            3
+          ],
+          "start": "19:30",
+          "timezone": "America/Los_Angeles",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Thursday 7:30 pm Pacific",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "sfarc",
+            "sfarc-repeater"
+          ],
+          "notes": "Use the published start; end was not confirmed in the current readable organizer page. Related publisher evidence. https://www.w6ek.org/aboutsfarc/repeaters/2m_features",
+          "published_input_hz": 144830000,
+          "published_input_tone_hz": 162.2,
+          "published_access_site": "W6EK 2 m, Auburn"
+        }
+      ]
+    },
+    {
+      "key": "ctarc:radio-net",
+      "source_key": "ctarc",
+      "name": "Central Texas ARC and Bell County ARES net",
+      "description": "Bell County and Temple/Belton/Killeen area",
+      "purpose": "club/ares",
+      "states": [
+        "TX"
+      ],
+      "country": "US",
+      "scope": "county",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "ctarc:radio-net:weekly",
+          "name": "Central Texas ARC and Bell County ARES net",
+          "service": "AMATEUR",
+          "frequency_hz": 146820000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": "FM",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            2
+          ],
+          "start": "20:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Wednesday 8 pm Central",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "ctarc"
+          ],
+          "notes": "Weather may cause cancellation or use of the W5BEC backup. Do not generate separate weekly sessions for fallback channels. Analog FM derived from named repeater with PL tone.",
+          "published_input_hz": 146220000,
+          "published_input_tone_hz": 123.0,
+          "published_access_site": "W5LM Temple"
+        }
+      ]
+    },
+    {
+      "key": "tara:social",
+      "source_key": "tara",
+      "name": "Tonto Amateur Radio Association social net",
+      "description": "Payson / Gila County",
+      "purpose": "club",
+      "states": [
+        "AZ"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "tara:social:weekly",
+          "name": "Tonto Amateur Radio Association social net",
+          "service": "AMATEUR",
+          "frequency_hz": 147390000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": "FM",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            3
+          ],
+          "start": "20:00",
+          "timezone": "America/Phoenix",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Thursday 2000 Arizona time",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "tara"
+          ],
+          "notes": "Payson uses year-round MST. The operator gives both endpoints, resolving the offset-unit typo on the page. Analog FM derived from named repeater with tone squelch.",
+          "published_input_hz": 147990000,
+          "published_tone_squelch_hz": 100.0,
+          "published_access_site": "N7TAR VHF"
+        }
+      ]
+    },
+    {
+      "key": "payson-nrw:weekly-net",
+      "source_key": "payson-nrw",
+      "name": "Payson Neighborhood Radio Watch net",
+      "description": "Payson / Diamond Point",
+      "purpose": "community",
+      "states": [
+        "AZ"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "payson-nrw:weekly-net:diamond-point",
+          "name": "Payson Neighborhood Radio Watch net",
+          "service": "GMRS",
+          "frequency_hz": 462575000,
+          "frequency_meaning": "repeater_output",
+          "band": "UHF",
+          "mode": "FM",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            1
+          ],
+          "start": "19:00",
+          "timezone": "America/Phoenix",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Tuesdays 7 pm beginning May 5, 2026",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "payson-nrw",
+            "tara"
+          ],
+          "notes": "Organizer calls this GMRS channel 16R. Begin date 2026-05-05; no end time. Analog wide FM indicated by organizer's wide-band tone channel. Related publisher evidence. https://n7tar.org/tara-repeaters/",
+          "effective_start_date": "2026-05-05",
+          "published_input_hz": 467575000,
+          "published_tone_hz": 82.5,
+          "published_access_site": "Diamond Point"
+        }
+      ]
+    },
+    {
+      "key": "hawaii-ares:hf-net",
+      "source_key": "hawaii-ares",
+      "name": "Hawaii ARES HF Net",
+      "description": "Hawaii ARES statewide program",
+      "purpose": "ares",
+      "states": [
+        "HI"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "hawaii-ares:hf-net:weekly",
+          "name": "Hawaii ARES HF Net",
+          "service": "AMATEUR",
+          "frequency_hz": 7090000,
+          "frequency_meaning": "dial",
+          "band": "40M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            2
+          ],
+          "start": "18:30",
+          "timezone": "Pacific/Honolulu",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Wednesday 18:30 HST",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "hawaii-ares"
+          ],
+          "notes": "This repeating exercise is separate from activation-only ARES Watch Nets. Its UTC weekday is Thursday."
+        }
+      ]
+    },
+    {
+      "key": "nm-ares:roadrunner",
+      "source_key": "nm-ares",
+      "name": "New Mexico Roadrunner EMCOMM and Traffic Net",
+      "description": "ARRL New Mexico Section",
+      "purpose": "traffic/ares",
+      "states": [
+        "NM"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "nm-ares:roadrunner:daily",
+          "name": "New Mexico Roadrunner EMCOMM and Traffic Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3939000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "01:00",
+          "timezone": "UTC",
+          "time_basis": "fixed_utc",
+          "duration_minutes": null,
+          "published_time": "Daily 0100Z",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "nm-ares",
+            "nm-arrl",
+            "nm-conflict"
+          ],
+          "notes": "Sandoval County ARES and an ARRL section report agree on daily. Northwest New Mexico EMCOMM Group says Sunday only; retain that as a conflicting local listing, not an extra session. Related publisher evidence. https://www.arrl.org/ntsletterissue?issue=2024-10-01 https://www.nwnmemcomm.com/index.php/local-radio-info/"
+        }
+      ]
+    },
+    {
+      "key": "alaska-pacific-net:emergency-preparedness",
+      "source_key": "alaska-pacific-net",
+      "name": "Alaska-Pacific Emergency Preparedness Net",
+      "description": "Alaska-Pacific regional net. Alaska is the only state indexed from this source.",
+      "purpose": "emergency",
+      "states": [
+        "AK"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "alaska-pacific-net:emergency-preparedness:main",
+          "name": "Alaska-Pacific Emergency Preparedness Net",
+          "service": "AMATEUR",
+          "frequency_hz": 14292000,
+          "frequency_meaning": "dial",
+          "band": "20M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "start": "08:30",
+          "timezone": "America/Anchorage",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Monday–Friday at 0830 Alaska Time",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "alaska-pacific-net"
+          ],
+          "notes": "Organizer expressly fixes the Alaska civil start. The roster does not establish complete multi-state coverage."
+        }
+      ]
+    },
+    {
+      "key": "alabama-arrl:alabama-day-net",
+      "source_key": "alabama-arrl",
+      "name": "Alabama Day Net",
+      "description": "Alabama NTS section",
+      "purpose": "traffic",
+      "states": [
+        "AL"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "alabama-arrl:alabama-day-net:main",
+          "name": "Alabama Day Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3965000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "07:30",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily 7:30 AM local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "alabama-arrl"
+          ],
+          "notes": "Publisher labels this a directed section traffic net."
+        }
+      ]
+    },
+    {
+      "key": "arrl-arkansas-phone-net:arkansas-phone-net",
+      "source_key": "arrl-arkansas-phone-net",
+      "name": "Arkansas Phone Net",
+      "description": "Arkansas statewide emergency traffic listing",
+      "purpose": "traffic",
+      "states": [
+        "AR"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "arrl-arkansas-phone-net:arkansas-phone-net:main",
+          "name": "Arkansas Phone Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3987500,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "06:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Monday–Saturday 6:00 AM local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "arrl-arkansas-phone-net"
+          ],
+          "notes": "Use the complete local weekdays field. The winter UTC weekdays field is truncated."
+        }
+      ]
+    },
+    {
+      "key": "greater-bridgeport-arc:greater-bridgeport-weekly",
+      "source_key": "greater-bridgeport-arc",
+      "name": "Greater Bridgeport Amateur Radio Club Net — W1BPT",
+      "description": "Greater Bridgeport-area club net via the W1BPT repeater",
+      "purpose": "club",
+      "states": [
+        "CT"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "greater-bridgeport-arc:greater-bridgeport-weekly:main",
+          "name": "Greater Bridgeport Amateur Radio Club Net — W1BPT",
+          "service": "AMATEUR",
+          "frequency_hz": 146445000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            1
+          ],
+          "start": "20:30",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Tuesday at 8:30 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "greater-bridgeport-arc"
+          ],
+          "notes": "The club labels this analog VHF via W1BPT. The linked network is another path. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "ares-dc:dc-amateur-radio-net",
+      "source_key": "ares-dc",
+      "name": "DC Amateur Radio Net",
+      "description": "District of Columbia ARES public-service training",
+      "purpose": "ares",
+      "states": [
+        "DC"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "ares-dc:dc-amateur-radio-net:main",
+          "name": "DC Amateur Radio Net",
+          "service": "AMATEUR",
+          "frequency_hz": 145430000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            0
+          ],
+          "start": "20:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Monday at 8 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "ares-dc"
+          ],
+          "notes": "K3MRC primary repeater output. The published alternate is a fallback. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "delaware-arrl:kent-county-ares",
+      "source_key": "delaware-arrl",
+      "name": "Kent County ARES Net",
+      "description": "Kent County, Delaware",
+      "purpose": "ares",
+      "states": [
+        "DE"
+      ],
+      "country": "US",
+      "scope": "county",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "delaware-arrl:kent-county-ares:main",
+          "name": "Kent County ARES Net",
+          "service": "AMATEUR",
+          "frequency_hz": 146970000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            5
+          ],
+          "start": "09:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Saturday at 0900",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "delaware-arrl"
+          ],
+          "notes": "Publisher lists the repeater. Kent County emergency-coordination coverage, with no statewide claim. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "delaware-arrl:nanticoke-club-net",
+      "source_key": "delaware-arrl",
+      "name": "Nanticoke Club Net",
+      "description": "Seaford, Delaware",
+      "purpose": "club",
+      "states": [
+        "DE"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "delaware-arrl:nanticoke-club-net:main",
+          "name": "Nanticoke Club Net",
+          "service": "AMATEUR",
+          "frequency_hz": 146715000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            0
+          ],
+          "start": "20:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Monday at 8:00 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "delaware-arrl"
+          ],
+          "notes": "N3KNT repeater output. The publisher specifies analog voice, with no explicit modulation. A follow-on Fusion round is separate. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "north-florida-arrl:northern-florida-phone",
+      "source_key": "north-florida-arrl",
+      "name": "Northern Florida Phone Net",
+      "description": "Northern Florida section net",
+      "purpose": "traffic",
+      "states": [
+        "FL"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "north-florida-arrl:northern-florida-phone:main",
+          "name": "Northern Florida Phone Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3950000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "19:30",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 7:30 PM Eastern time",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "north-florida-arrl"
+          ],
+          "notes": "Published alternate frequencies are fallback choices."
+        }
+      ]
+    },
+    {
+      "key": "georgia-ares:georgia-ares-hf-voice",
+      "source_key": "georgia-ares",
+      "name": "Georgia Section ARES HF Voice Net",
+      "description": "Georgia section training and information",
+      "purpose": "ares",
+      "states": [
+        "GA"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "georgia-ares:georgia-ares-hf-voice:main",
+          "name": "Georgia Section ARES HF Voice Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3975000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            6
+          ],
+          "start": "22:00",
+          "timezone": "UTC",
+          "time_basis": "fixed_utc",
+          "duration_minutes": null,
+          "published_time": "Sunday 2200 UTC, 5 PM winter / 6 PM summer Eastern",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "georgia-ares"
+          ],
+          "notes": "The publisher explicitly specifies fixed UTC and both local seasonal equivalents."
+        }
+      ]
+    },
+    {
+      "key": "polk-ares-dmraa:iowa-section-cw-traffic",
+      "source_key": "polk-ares-dmraa",
+      "name": "Iowa Section Net",
+      "description": "Iowa statewide CW traffic section",
+      "purpose": "traffic",
+      "states": [
+        "IA"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "polk-ares-dmraa:iowa-section-cw-traffic:main",
+          "name": "Iowa Section Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3560000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "CW",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "18:30",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 6:30 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "polk-ares-dmraa"
+          ],
+          "notes": "The county ARES publisher names the Iowa section net. Time from its Central Iowa schedule. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "idaho-society-radio-amateurs:isra-weekly",
+      "source_key": "idaho-society-radio-amateurs",
+      "name": "ISRA weekly net",
+      "description": "Local Boise-area Idaho Society of Radio Amateurs net",
+      "purpose": "club",
+      "states": [
+        "ID"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "idaho-society-radio-amateurs:isra-weekly:main",
+          "name": "ISRA weekly net",
+          "service": "AMATEUR",
+          "frequency_hz": 146940000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            6
+          ],
+          "start": "19:00",
+          "timezone": "America/Boise",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Sundays at 7:00 PM local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "idaho-society-radio-amateurs"
+          ],
+          "notes": "K7BSE repeater output. Publisher specifies Mountain Time."
+        }
+      ]
+    },
+    {
+      "key": "illinois-arrl:illinois-sideband",
+      "source_key": "illinois-arrl",
+      "name": "Illinois Sideband Net",
+      "description": "Illinois section traffic net",
+      "purpose": "traffic",
+      "states": [
+        "IL"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "illinois-arrl:illinois-sideband:main",
+          "name": "Illinois Sideband Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3905000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "18:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 6 PM local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "illinois-arrl"
+          ],
+          "notes": "Organizer lists it among active Illinois NTS traffic nets."
+        }
+      ]
+    },
+    {
+      "key": "indiana-arrl:indiana-section-cw",
+      "source_key": "indiana-arrl",
+      "name": "Indiana Section CW Net",
+      "description": "Indiana section CW net with Eastern clock",
+      "purpose": "traffic",
+      "states": [
+        "IN"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "indiana-arrl:indiana-section-cw:main",
+          "name": "Indiana Section CW Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3535000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "CW",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "20:00",
+          "timezone": "America/Indiana/Indianapolis",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 20:00 EST or EDT",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "indiana-arrl"
+          ],
+          "notes": "Published UTC times are 01:00 EST season and 00:00 EDT season, both on the following UTC date."
+        }
+      ]
+    },
+    {
+      "key": "indiana-arrl:indiana-traffic-net",
+      "source_key": "indiana-arrl",
+      "name": "Indiana Traffic Net Evening",
+      "description": "Indiana section traffic net with Eastern clock",
+      "purpose": "traffic",
+      "states": [
+        "IN"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "indiana-arrl:indiana-traffic-net:main",
+          "name": "Indiana Traffic Net Evening",
+          "service": "AMATEUR",
+          "frequency_hz": 3910000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "18:00",
+          "timezone": "America/Indiana/Indianapolis",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily 18:00 EST or EDT",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "indiana-arrl"
+          ],
+          "notes": "Source prints 23:00 UTC in EST and 22:00 UTC in EDT. The separate morning meeting publishes a frequency range and is omitted."
+        }
+      ]
+    },
+    {
+      "key": "kansas-arrl:western-kansas-160",
+      "source_key": "kansas-arrl",
+      "name": "Western Kansas 160 Net",
+      "description": "Western Kansas ragchew",
+      "purpose": "club",
+      "states": [
+        "KS"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "kansas-arrl:western-kansas-160:main",
+          "name": "Western Kansas 160 Net",
+          "service": "AMATEUR",
+          "frequency_hz": 1960000,
+          "frequency_meaning": "dial",
+          "band": "160M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            1
+          ],
+          "start": "21:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Tuesdays at 9 PM Central / 8 PM Mountain",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "kansas-arrl"
+          ],
+          "notes": "Both publisher time labels describe the same local meeting. Central is the display clock."
+        }
+      ]
+    },
+    {
+      "key": "northern-kentucky-arc:nkarc-weekly",
+      "source_key": "northern-kentucky-arc",
+      "name": "Northern Kentucky Amateur Radio Club Net",
+      "description": "Northern Kentucky club net",
+      "purpose": "club",
+      "states": [
+        "KY"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "northern-kentucky-arc:nkarc-weekly:main",
+          "name": "Northern Kentucky Amateur Radio Club Net",
+          "service": "AMATEUR",
+          "frequency_hz": 146790000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            1
+          ],
+          "start": "20:30",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Tuesdays at 8:30 PM local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "northern-kentucky-arc"
+          ],
+          "notes": "Club-published repeater output. Use Northern Kentucky Eastern civil time."
+        }
+      ]
+    },
+    {
+      "key": "louisiana-arrl:louisiana-traffic",
+      "source_key": "louisiana-arrl",
+      "name": "Louisiana Traffic Net NTS",
+      "description": "Louisiana NTS traffic",
+      "purpose": "traffic",
+      "states": [
+        "LA"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "louisiana-arrl:louisiana-traffic:main",
+          "name": "Louisiana Traffic Net NTS",
+          "service": "AMATEUR",
+          "frequency_hz": 3910000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "18:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 6:00 PM local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "louisiana-arrl"
+          ],
+          "notes": "The published statewide net table explicitly labels local time."
+        }
+      ]
+    },
+    {
+      "key": "eastern-ma-arrl-nts:mass-rhode-island-cw",
+      "source_key": "eastern-ma-arrl-nts",
+      "name": "Massachusetts–Rhode Island CW Net",
+      "description": "Eastern and Western Massachusetts and Rhode Island ARRL sections",
+      "purpose": "traffic",
+      "states": [
+        "MA",
+        "RI"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "eastern-ma-arrl-nts:mass-rhode-island-cw:main",
+          "name": "Massachusetts–Rhode Island CW Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3565000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "CW",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "19:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 1900",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "eastern-ma-arrl-nts",
+            "mass-ri-arrl-nts-coverage"
+          ],
+          "notes": "Section NTS overview expressly names all three operating sections. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "baltimore-traffic-net:baltimore-traffic",
+      "source_key": "baltimore-traffic-net",
+      "name": "Baltimore Traffic Net",
+      "description": "Baltimore-area repeater coverage",
+      "purpose": "traffic",
+      "states": [
+        "MD"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "baltimore-traffic-net:baltimore-traffic:main",
+          "name": "Baltimore Traffic Net",
+          "service": "AMATEUR",
+          "frequency_hz": 146670000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "18:30",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 6:30 PM local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "baltimore-traffic-net"
+          ],
+          "notes": "Primary BARC repeater output. The Mobileers repeater is backup."
+        }
+      ]
+    },
+    {
+      "key": "androscoggin-arc:aarc-weekly",
+      "source_key": "androscoggin-arc",
+      "name": "Androscoggin Amateur Radio Club Net",
+      "description": "Auburn, Maine club net",
+      "purpose": "club",
+      "states": [
+        "ME"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "androscoggin-arc:aarc-weekly:main",
+          "name": "Androscoggin Amateur Radio Club Net",
+          "service": "AMATEUR",
+          "frequency_hz": 146610000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            3
+          ],
+          "start": "19:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Thursdays at 7:00 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "androscoggin-arc"
+          ],
+          "notes": "W1NPP 2-meter repeater output for the Lewiston–Auburn area. A distinct ARES/RACES net follows at 7:30 PM. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "central-michigan-arc:information-traders",
+      "source_key": "central-michigan-arc",
+      "name": "Mid-Michigan Information and Trader’s Net",
+      "description": "Greater Lansing-area repeater service, Michigan",
+      "purpose": "club",
+      "states": [
+        "MI"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "central-michigan-arc:information-traders:main",
+          "name": "Mid-Michigan Information and Trader’s Net",
+          "service": "AMATEUR",
+          "frequency_hz": 145390000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": "FM",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            2
+          ],
+          "start": "20:00",
+          "timezone": "America/Detroit",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Every Wednesday at 8:00 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "central-michigan-arc",
+            "central-michigan-arc-repeaters"
+          ],
+          "notes": "Club net schedule lists the 145.390 MHz repeater. The club repeater listing explicitly specifies FM. The local civil zone follows Greater Lansing. Published schedule and repeater evidence were checked on December 1, 2026."
+        }
+      ]
+    },
+    {
+      "key": "saint-paul-radio-club:saint-paul-weekly-vhf",
+      "source_key": "saint-paul-radio-club",
+      "name": "Saint Paul Radio Club VHF Net",
+      "description": "Saint Paul, Minnesota club service area",
+      "purpose": "club",
+      "states": [
+        "MN"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "saint-paul-radio-club:saint-paul-weekly-vhf:main",
+          "name": "Saint Paul Radio Club VHF Net",
+          "service": "AMATEUR",
+          "frequency_hz": 145310000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": "FM",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            2
+          ],
+          "start": "20:30",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Wednesday at 8:30 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "saint-paul-radio-club"
+          ],
+          "notes": "Club newsletter prints the 2-meter FM frequency. A 10-meter session is separately timed. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "southwest-missouri-skywarn:sw-missouri-skywarn-training",
+      "source_key": "southwest-missouri-skywarn",
+      "name": "Southwest Missouri Regional Skywarn Training Net — Fordland/Springfield",
+      "description": "Springfield-area Southwest Missouri training net, via the Fordland/Springfield repeater access path",
+      "purpose": "emergency",
+      "states": [
+        "MO"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "southwest-missouri-skywarn:sw-missouri-skywarn-training:main",
+          "name": "Southwest Missouri Regional Skywarn Training Net — Fordland/Springfield",
+          "service": "AMATEUR",
+          "frequency_hz": 145490000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            1
+          ],
+          "start": "19:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Tuesday at 7 PM Central",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "southwest-missouri-skywarn"
+          ],
+          "notes": "Fordland/Springfield repeater is a published access path. The organizer also lists other access paths and distinct unscheduled severe-weather activations."
+        }
+      ]
+    },
+    {
+      "key": "central-mississippi-ares:central-ms-vhf",
+      "source_key": "central-mississippi-ares",
+      "name": "Central Mississippi ARES VHF Net",
+      "description": "Central Mississippi ARES: Hinds, Madison, Rankin, Scott and Copiah counties",
+      "purpose": "ares",
+      "states": [
+        "MS"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "central-mississippi-ares:central-ms-vhf:main",
+          "name": "Central Mississippi ARES VHF Net",
+          "service": "AMATEUR",
+          "frequency_hz": 145390000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            0
+          ],
+          "start": "19:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Monday 7:00 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "central-mississippi-ares",
+            "central-mississippi-ares-coverage"
+          ],
+          "notes": "Pelahatchie primary repeater output. Publisher labels it phone/voice, with no explicit modulation. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "montana-headwaters-arc:harcmt-hump-day",
+      "source_key": "montana-headwaters-arc",
+      "name": "HARCMT Hump Day Net",
+      "description": "Gallatin Valley and southwest Montana club net",
+      "purpose": "club",
+      "states": [
+        "MT"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "montana-headwaters-arc:harcmt-hump-day:main",
+          "name": "HARCMT Hump Day Net",
+          "service": "AMATEUR",
+          "frequency_hz": 145390000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": "FM",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            2
+          ],
+          "start": "19:00",
+          "timezone": "America/Denver",
+          "time_basis": "civil",
+          "duration_minutes": 60,
+          "published_time": "Every Wednesday from 7:00 PM to 8:00 PM Mountain",
+          "published_end": "20:00",
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "montana-headwaters-arc",
+            "montana-headwaters-arc-calendar"
+          ],
+          "notes": "W7HWC repeater output. Publisher notes the corresponding Thursday UTC day in both seasons. Organizer recurring calendar publishes the 8:00 PM end."
+        }
+      ]
+    },
+    {
+      "key": "montana-traffic-net:montana-traffic",
+      "source_key": "montana-traffic-net",
+      "name": "Montana Traffic Net",
+      "description": "Montana traffic net with Western Relay affiliation",
+      "purpose": "traffic",
+      "states": [
+        "MT"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "montana-traffic-net:montana-traffic:main",
+          "name": "Montana Traffic Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3910000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "00:30",
+          "timezone": "UTC",
+          "time_basis": "fixed_utc",
+          "duration_minutes": null,
+          "published_time": "Daily at 00:30 UTC",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "montana-traffic-net",
+            "montana-headwaters-arc"
+          ],
+          "notes": "Headwaters ARC corroborates the published dial point and UTC basis. Local evening falls on the preceding civil date. The organizer describes the frequency as on or near the nominal point."
+        }
+      ]
+    },
+    {
+      "key": "north-carolina-arrl:tar-heel-emergency",
+      "source_key": "north-carolina-arrl",
+      "name": "Tar Heel Emergency Net",
+      "description": "North Carolina HF ARES section net",
+      "purpose": "ares",
+      "states": [
+        "NC"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "north-carolina-arrl:tar-heel-emergency:main",
+          "name": "Tar Heel Emergency Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3923000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "19:30",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Nightly at 7:30 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "north-carolina-arrl"
+          ],
+          "notes": "Published alternate is 7.232 MHz. Organizer gives a local-format schedule for North Carolina without an explicit time-zone label. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "central-dakota-arc:cwj-vhf-sunday",
+      "source_key": "central-dakota-arc",
+      "name": "CWJ VHF Sunday Night Net",
+      "description": "Bismarck–Mandan, North Dakota club area",
+      "purpose": "club",
+      "states": [
+        "ND"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "central-dakota-arc:cwj-vhf-sunday:main",
+          "name": "CWJ VHF Sunday Night Net",
+          "service": "AMATEUR",
+          "frequency_hz": 146850000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": "FM",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            6
+          ],
+          "start": "20:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Sunday at 8 PM Central",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "central-dakota-arc"
+          ],
+          "notes": "The club's net-control report identifies VHF FM. Other bands listed on the report are separate access paths or segments."
+        }
+      ]
+    },
+    {
+      "key": "lincoln-arc:eastern-nebraska-two-meter-ares",
+      "source_key": "lincoln-arc",
+      "name": "Eastern Nebraska Two Meter ARES Net",
+      "description": "Lincoln and eastern Nebraska ARES",
+      "purpose": "ares",
+      "states": [
+        "NE"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "lincoln-arc:eastern-nebraska-two-meter-ares:main",
+          "name": "Eastern Nebraska Two Meter ARES Net",
+          "service": "AMATEUR",
+          "frequency_hz": 146760000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "21:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Nightly 2100 local Central",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "lincoln-arc"
+          ],
+          "notes": "Primary K0KKV Lincoln repeater output."
+        }
+      ]
+    },
+    {
+      "key": "new-hampshire-arrl-nts:vermont-new-hampshire-cw",
+      "source_key": "new-hampshire-arrl-nts",
+      "name": "Vermont–New Hampshire CW Traffic Net",
+      "description": "Vermont–New Hampshire traffic net",
+      "purpose": "traffic",
+      "states": [
+        "NH",
+        "VT"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "new-hampshire-arrl-nts:vermont-new-hampshire-cw:main",
+          "name": "Vermont–New Hampshire CW Traffic Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3539000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "CW",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "19:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 7 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "new-hampshire-arrl-nts",
+            "vermont-nets-local"
+          ],
+          "notes": "Vermont club schedule independently labels this time local and reports the same dial frequency."
+        }
+      ]
+    },
+    {
+      "key": "west-essex-arc:community-social-newark",
+      "source_key": "west-essex-arc",
+      "name": "Community Amateur Radio Social Net — Newark (K2MFF)",
+      "description": "Essex County, NJ. This access path uses the Newark NJIT repeater.",
+      "purpose": "club",
+      "states": [
+        "NJ"
+      ],
+      "country": "US",
+      "scope": "county",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "west-essex-arc:community-social-newark:main",
+          "name": "Community Amateur Radio Social Net — Newark (K2MFF)",
+          "service": "AMATEUR",
+          "frequency_hz": 147225000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            1
+          ],
+          "start": "19:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Every Tuesday at 7:00 PM Eastern",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "west-essex-arc"
+          ],
+          "notes": "147.225 MHz is the Newark K2MFF access path. The club also lists a separate Livingston repeater access path and EchoLink for the same meeting. Check the published site choices for a usable local path."
+        }
+      ]
+    },
+    {
+      "key": "washoe-ares:northwest-nevada-district-ares",
+      "source_key": "washoe-ares",
+      "name": "Northwest Nevada District ARES Net — Reno/Sparks (Peavine Peak)",
+      "description": "Northwest Nevada district net via the Peavine Peak repeater serving Reno and Sparks",
+      "purpose": "ares",
+      "states": [
+        "NV"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "washoe-ares:northwest-nevada-district-ares:main",
+          "name": "Northwest Nevada District ARES Net — Reno/Sparks (Peavine Peak)",
+          "service": "AMATEUR",
+          "frequency_hz": 147210000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            3
+          ],
+          "start": "19:30",
+          "timezone": "America/Los_Angeles",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Thursday at 7:30 PM Pacific",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "washoe-ares"
+          ],
+          "notes": "One listed SNARS linked output for Reno and Sparks. The net is one meeting across its access paths."
+        }
+      ]
+    },
+    {
+      "key": "nny-arrl-nts:new-york-phone-traffic-evening",
+      "source_key": "nny-arrl-nts",
+      "name": "New York State Phone Traffic and Emergency Net",
+      "description": "New York state traffic and emergency net",
+      "purpose": "traffic",
+      "states": [
+        "NY"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "nny-arrl-nts:new-york-phone-traffic-evening:main",
+          "name": "New York State Phone Traffic and Emergency Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3925000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "18:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 18:00",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "nny-arrl-nts"
+          ],
+          "notes": "Section listing identifies a distinct 17:00 New York Public Operations Net on the same frequency. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "central-ohio-traffic-net:central-ohio-traffic",
+      "source_key": "central-ohio-traffic-net",
+      "name": "Central Ohio Traffic Net",
+      "description": "Columbus and Central Ohio",
+      "purpose": "traffic",
+      "states": [
+        "OH"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "central-ohio-traffic-net:central-ohio-traffic:main",
+          "name": "Central Ohio Traffic Net",
+          "service": "AMATEUR",
+          "frequency_hz": 146970000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "19:15",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 7:15 PM local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "central-ohio-traffic-net",
+            "ohio-arrl-february-2026"
+          ],
+          "notes": "The organizer publishes the time and the February 2026 Ohio section report corroborates 146.970 MHz."
+        }
+      ]
+    },
+    {
+      "key": "oklahoma-arrl:oklahoma-ares-hf",
+      "source_key": "oklahoma-arrl",
+      "name": "Oklahoma ARES Net",
+      "description": "Oklahoma ARES section net",
+      "purpose": "ares",
+      "states": [
+        "OK"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "oklahoma-arrl:oklahoma-ares-hf:main",
+          "name": "Oklahoma ARES Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3900000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            6
+          ],
+          "start": "16:30",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Sunday at 4:30 PM CT",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "oklahoma-arrl"
+          ],
+          "notes": "Section publishes this separately from the Oklahoma Phone Emergency Net."
+        }
+      ]
+    },
+    {
+      "key": "oklahoma-arrl:oklahoma-phone-emergency",
+      "source_key": "oklahoma-arrl",
+      "name": "Oklahoma Phone Emergency Net",
+      "description": "Oklahoma NTS emergency traffic",
+      "purpose": "traffic",
+      "states": [
+        "OK"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "oklahoma-arrl:oklahoma-phone-emergency:main",
+          "name": "Oklahoma Phone Emergency Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3903000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            6
+          ],
+          "start": "08:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Sunday at 8 AM CT",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "oklahoma-arrl"
+          ],
+          "notes": "Distinct from the Oklahoma ARES Net. Voice is indicated by the name and section context."
+        }
+      ]
+    },
+    {
+      "key": "multnomah-ares:multnomah-ares-races",
+      "source_key": "multnomah-ares",
+      "name": "Multnomah County ARES/RACES Net",
+      "description": "Multnomah County, Oregon",
+      "purpose": "ares",
+      "states": [
+        "OR"
+      ],
+      "country": "US",
+      "scope": "county",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "multnomah-ares:multnomah-ares-races:main",
+          "name": "Multnomah County ARES/RACES Net",
+          "service": "AMATEUR",
+          "frequency_hz": 146840000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            2
+          ],
+          "start": "19:00",
+          "timezone": "America/Los_Angeles",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Wednesdays at 19:00",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "multnomah-ares"
+          ],
+          "notes": "Portland Amateur Radio Club repeater output listed in the 2025 regional frequency template. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "eastern-pa-arrl:eastern-pa-cw",
+      "source_key": "eastern-pa-arrl",
+      "name": "Pennsylvania Traffic Net",
+      "description": "Eastern Pennsylvania section",
+      "purpose": "traffic",
+      "states": [
+        "PA"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "eastern-pa-arrl:eastern-pa-cw:main",
+          "name": "Pennsylvania Traffic Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3585000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "CW",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "19:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 7 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "eastern-pa-arrl"
+          ],
+          "notes": "The section publishes this separately from the phone and traffic net. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "eastern-pa-arrl:eastern-pa-emergency-phone",
+      "source_key": "eastern-pa-arrl",
+      "name": "Eastern Pennsylvania Emergency Phone and Traffic Net",
+      "description": "Eastern Pennsylvania section",
+      "purpose": "traffic",
+      "states": [
+        "PA"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "eastern-pa-arrl:eastern-pa-emergency-phone:main",
+          "name": "Eastern Pennsylvania Emergency Phone and Traffic Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3917000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "LSB",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "18:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 6 PM local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "eastern-pa-arrl"
+          ],
+          "notes": "The section gives a weekly-consistent civil time."
+        }
+      ]
+    },
+    {
+      "key": "south-carolina-ares:aiken-ares-training",
+      "source_key": "south-carolina-ares",
+      "name": "Aiken ARES 2m Training & Traffic Net",
+      "description": "Aiken County, South Carolina",
+      "purpose": "ares",
+      "states": [
+        "SC"
+      ],
+      "country": "US",
+      "scope": "county",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "south-carolina-ares:aiken-ares-training:main",
+          "name": "Aiken ARES 2m Training & Traffic Net",
+          "service": "AMATEUR",
+          "frequency_hz": 145350000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            3
+          ],
+          "start": "19:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Every Thursday at 7 PM local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "south-carolina-ares"
+          ],
+          "notes": "N2ZZ repeater output is published. Distinct statewide seasonal schedule is omitted."
+        }
+      ]
+    },
+    {
+      "key": "south-dakota-link:south-dakota-link-wednesday",
+      "source_key": "south-dakota-link",
+      "name": "SD Link Wednesday Night Net — Sioux Falls UHF",
+      "description": "South Dakota linked net via the Sioux Falls UHF repeater access path",
+      "purpose": "emergency",
+      "states": [
+        "SD"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "south-dakota-link:south-dakota-link-wednesday:main",
+          "name": "SD Link Wednesday Night Net — Sioux Falls UHF",
+          "service": "AMATEUR",
+          "frequency_hz": 444825000,
+          "frequency_meaning": "repeater_output",
+          "band": "70CM",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            2
+          ],
+          "start": "21:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Wednesday at 9 PM Central / 8 PM Mountain",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "south-dakota-link",
+            "south-dakota-link-repeaters"
+          ],
+          "notes": "Sioux Falls is one linked user-facing receive output. The network lists it as 444.825 MHz explicitly."
+        }
+      ]
+    },
+    {
+      "key": "tennessee-arrl:tennessee-cw-traffic",
+      "source_key": "tennessee-arrl",
+      "name": "Tennessee CW Traffic Net",
+      "description": "Tennessee section CW traffic",
+      "purpose": "traffic",
+      "states": [
+        "TN"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "tennessee-arrl:tennessee-cw-traffic:main",
+          "name": "Tennessee CW Traffic Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3562000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "CW",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "19:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Monday–Saturday at 7 PM Central",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "tennessee-arrl"
+          ],
+          "notes": "The publisher lists other seasonal phone schedules separately. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "utah-arc:utah-76ers",
+      "source_key": "utah-arc",
+      "name": "Utah 76ers Net",
+      "description": "Salt Lake City and nearby areas",
+      "purpose": "club",
+      "states": [
+        "UT"
+      ],
+      "country": "US",
+      "scope": "local",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "utah-arc:utah-76ers:main",
+          "name": "Utah 76ers Net",
+          "service": "AMATEUR",
+          "frequency_hz": 146760000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            2
+          ],
+          "start": "19:00",
+          "timezone": "America/Denver",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Wednesday at 7:00 PM",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "utah-arc"
+          ],
+          "notes": "Club-published repeater output. The 8:30/9:00 time discrepancy affects the separate Information Net only. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "virginia-arrl-nts:virginia-cw",
+      "source_key": "virginia-arrl-nts",
+      "name": "Virginia Net (CW)",
+      "description": "Virginia statewide CW traffic",
+      "purpose": "traffic",
+      "states": [
+        "VA"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "virginia-arrl-nts:virginia-cw:main",
+          "name": "Virginia Net (CW)",
+          "service": "AMATEUR",
+          "frequency_hz": 3553000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": "CW",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "19:00",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 19:00 EST and EDT",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "virginia-arrl-nts"
+          ],
+          "notes": "The organizer shows the same local civil time for both clock seasons."
+        }
+      ]
+    },
+    {
+      "key": "wisconsin-ares-races:wisconsin-ares-hf",
+      "source_key": "wisconsin-ares-races",
+      "name": "Wisconsin ARES/RACES HF Net",
+      "description": "Wisconsin ARES/RACES statewide HF",
+      "purpose": "ares",
+      "states": [
+        "WI"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "wisconsin-ares-races:wisconsin-ares-hf:main",
+          "name": "Wisconsin ARES/RACES HF Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3967000,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            6
+          ],
+          "start": "08:00",
+          "timezone": "America/Chicago",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Sunday at 8:00 AM Central",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "wisconsin-ares-races",
+            "wisconsin-arrl-november-2025"
+          ],
+          "notes": "The preamble gives a dial point and seasonal propagation alternatives. Section's 2025 traffic-net sheet corroborates the same regular frequency and start."
+        }
+      ]
+    },
+    {
+      "key": "west-virginia-arrl:eastern-panhandle-traffic",
+      "source_key": "west-virginia-arrl",
+      "name": "Eastern Panhandle Traffic Net",
+      "description": "Morgan, Berkeley and Jefferson counties, West Virginia",
+      "purpose": "traffic",
+      "states": [
+        "WV"
+      ],
+      "country": "US",
+      "scope": "regional",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "west-virginia-arrl:eastern-panhandle-traffic:main",
+          "name": "Eastern Panhandle Traffic Net",
+          "service": "AMATEUR",
+          "frequency_hz": 147255000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "daily",
+          "weekdays": [],
+          "start": "18:45",
+          "timezone": "America/New_York",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Daily at 1845",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "west-virginia-arrl"
+          ],
+          "notes": "Primary VHF channel, with an EchoLink route listed separately. IANA clock mapped from the publisher's local schedule and named service area. No UTC start is assigned."
+        }
+      ]
+    },
+    {
+      "key": "university-wyoming-arc:wyoming-ares-races",
+      "source_key": "university-wyoming-arc",
+      "name": "Wyoming ARES/RACES Net",
+      "description": "Wyoming statewide ARES/RACES net",
+      "purpose": "ares",
+      "states": [
+        "WY"
+      ],
+      "country": "US",
+      "scope": "state",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "university-wyoming-arc:wyoming-ares-races:main",
+          "name": "Wyoming ARES/RACES Net",
+          "service": "AMATEUR",
+          "frequency_hz": 3923500,
+          "frequency_meaning": "dial",
+          "band": "80M",
+          "mode": null,
+          "application": "",
+          "mode_details": {},
+          "recurrence": "weekly",
+          "weekdays": [
+            6
+          ],
+          "start": "08:30",
+          "timezone": "America/Denver",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Sunday at 8:30 AM local",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "university-wyoming-arc"
+          ],
+          "notes": "University club directory explicitly labels local days and time. Statewide name is explicit."
+        }
+      ]
+    },
+    {
+      "key": "sfarc:placer-ares-readiness",
+      "source_key": "sfarc",
+      "name": "Placer County ARES Readiness Net",
+      "description": "Placer County readiness meeting on the W6EK 2 m repeater system",
+      "purpose": "emergency",
+      "states": [
+        "CA"
+      ],
+      "country": "US",
+      "scope": "county",
+      "legacy_aliases": [],
+      "requires_legacy_identity_review": false,
+      "sessions": [
+        {
+          "key": "sfarc:placer-ares-readiness:third-sunday",
+          "name": "Placer County ARES Readiness Net",
+          "service": "AMATEUR",
+          "frequency_hz": 145430000,
+          "frequency_meaning": "repeater_output",
+          "band": "2M",
+          "mode": "FM",
+          "application": "",
+          "mode_details": {},
+          "recurrence": "periodic",
+          "weekdays": [
+            6
+          ],
+          "start": "19:30",
+          "timezone": "America/Los_Angeles",
+          "time_basis": "civil",
+          "duration_minutes": null,
+          "published_time": "Third Sunday at 7:30 pm Pacific",
+          "published_end": null,
+          "legacy_aliases": [],
+          "requires_legacy_identity_review": false,
+          "evidence_source_keys": [
+            "sfarc",
+            "sfarc-repeater"
+          ],
+          "notes": "Third Sunday follows the Pacific calendar, including daylight saving time. W6EK 2 m is the published access system; no duration was supplied.",
+          "published_input_hz": 144830000,
+          "published_input_tone_hz": 162.2,
+          "published_access_site": "W6EK 2 m, Auburn",
+          "month_weeks": [
+            3
+          ]
+        }
+      ]
+    }
+  ]
+}

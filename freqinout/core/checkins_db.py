@@ -15,6 +15,7 @@ from freqinout.core.operator_identity import (
     get_or_create_operator_identity,
 )
 from freqinout.core.sqlite_utils import connect_sqlite_readonly, table_exists
+from freqinout.core.operator_roles import normalize_operator_role
 
 ALLOWED_GROUP_ROLES = {"", "HUB", "HUB-ALT", "ALT-HUB", "NCS", "ANCS", "PEER"}
 GROUP_ROLE_ALIASES = {"ALT-HUB": "HUB-ALT"}
@@ -88,9 +89,7 @@ def _normalize_groups_list(values: List[object]) -> List[str]:
 
 
 def _normalize_group_role(value: object) -> str:
-    role = str(value or "").strip().upper()
-    role = GROUP_ROLE_ALIASES.get(role, role)
-    return role if role in ALLOWED_GROUP_ROLES else ""
+    return normalize_operator_role(value)
 
 
 def _db_path() -> Path:
@@ -152,8 +151,12 @@ def _repair_operator_checkins_data(cur: sqlite3.Cursor) -> None:
                     THEN 'HUB-ALT'
                 WHEN TRIM(UPPER(COALESCE(group_role, ''))) IN ('HUB','HUB-ALT','NCS','ANCS','PEER')
                     THEN TRIM(UPPER(COALESCE(group_role, '')))
-                ELSE ''
+                ELSE group_role
               END
+         WHERE TRIM(UPPER(COALESCE(group_role, ''))) IN ('HUB','HUB-ALT','ALT-HUB','NCS','ANCS','PEER')
+           AND group_role COLLATE BINARY IS NOT CASE
+                WHEN TRIM(UPPER(group_role)) = 'ALT-HUB' THEN 'HUB-ALT'
+                ELSE TRIM(UPPER(group_role)) END
         """
     )
     cur.execute(
@@ -167,6 +170,7 @@ def _repair_operator_checkins_data(cur: sqlite3.Cursor) -> None:
     cur.execute("SELECT callsign, group1, group2, group3, groups_json FROM operator_checkins")
     for callsign, group1, group2, group3, groups_json in cur.fetchall():
         groups: List[str] = []
+        parsed = None
         if groups_json:
             try:
                 parsed = json.loads(groups_json)
@@ -176,6 +180,14 @@ def _repair_operator_checkins_data(cur: sqlite3.Cursor) -> None:
                 pass
         groups.extend([group1, group2, group3])
         normalized = _normalize_groups_list(groups)
+        first_three = tuple(normalized[index] if index < len(normalized) else '' for index in range(3))
+        if ((group1, group2, group3) == first_three
+                and ((bool(normalized) and isinstance(groups_json, str)
+                      and isinstance(parsed, list) and parsed == normalized)
+                     or (groups_json is None and not normalized))):
+            # Compact/spaced JSON is equivalent. Preserve a correct saved row
+            # rather than firing source-change guards on every startup.
+            continue
         groups = json.dumps(normalized) if normalized else None
         cur.execute(
             """

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from freqinout.core.message_status import message_status_label
+
 from dataclasses import dataclass
 import datetime
 import json
@@ -156,7 +158,7 @@ def field_report_status_label(row: object) -> str:
     family = str(getattr(payload, "source_family", "") or "").strip().lower()
     if kind == "SitrepMessage":
         overall = str(getattr(payload, "overall_status", "") or "").strip()
-        return overall.upper() if overall else str(getattr(row, "status", "") or "")
+        return overall.upper() if overall else message_status_label(getattr(row, "status", ""))
     if kind == "ProjectedMessagePayload" and family in {"sitrep", "commstat"}:
         severity = str(getattr(payload, "severity", "") or "").strip().upper()
         if severity in {"CRITICAL", "WARNING", "WATCH"}:
@@ -165,7 +167,7 @@ def field_report_status_label(row: object) -> str:
         alert = str(getattr(payload, "alert_color", "") or "").strip().upper()
         if alert:
             return alert
-    return str(getattr(row, "status", "") or "")
+    return message_status_label(getattr(row, "status", ""))
 
 
 def field_report_group_label(row: object, display_to: Callable[[object, object | None], str] | None = None) -> str:

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QWidget,
     QVBoxLayout,
+    QBoxLayout,
     QHBoxLayout,
     QGridLayout,
     QLabel,
@@ -99,6 +100,7 @@ from freqinout.core.operational_projection import (
     build_operational_day_projection_from_refs,
 )
 from freqinout.utils.timezones import get_timezone
+from freqinout.gui.plan_week_workspace import PlanWeekWorkspace
 from freqinout.gui.planner_choice_model import PlannerChoiceCombo
 from freqinout.gui.responsive_geometry import WrappingControlLayout
 from freqinout.gui.plan_context_label import PLAN_CONTEXT_FALLBACK_TEXT, PlanContextLabel
@@ -168,13 +170,16 @@ class _PlanProjectionResult:
     selected_plan_refs: Tuple[Dict[str, Any], ...] = ()
     started_at: float = 0.0
     error: str = ""
+    canvas_week: Optional[object] = None
+    display_timezone: object = datetime.timezone.utc
+    focus_descriptors: Optional[dict] = None
 
 
 class _PlanProjectionEmitter(QObject):
     finished = Signal(object)
 
 
-class FreqPlannerTab(QWidget, PlannerGuardRules):
+class FreqPlannerTab(QWidget, PlannerGuardRules, PlanWeekWorkspace):
     """
     Frequency planner view.
 
@@ -679,7 +684,9 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             return
         old_model = self._catalog_model
         name_before = self.frequency_plan_combo.currentText()
-        retain_name = self._has_authoring_draft() if old_model is not None else False
+        # The name field is editable while the initial catalogue loads too.
+        # First publication is not consent to replace text entered meanwhile.
+        retain_name = self._has_authoring_draft()
         if model.acknowledged_mutation:
             selected_id = int(self.frequency_plan_combo.currentData() or 0)
             old_name = str((old_model.plan_index.get(selected_id, {}) if old_model else {}).get("name") or "")
@@ -936,7 +943,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         self.build_sop_layer_btn.clicked.connect(self._on_build_sop_layer_clicked)
         self.build_sop_layer_btn.setToolTip("Open SOP Builder to create or update what-to-do condition layers for this Frequency Plan.")
         self.review_rf_guard_btn.clicked.connect(self._on_review_rf_guard_clicked)
-        self.review_rf_guard_btn.setToolTip("Run RF Guard against the visible plan before saving or assigning.")
+        self.review_rf_guard_btn.setToolTip("Review the full plan, including activities hidden by filters, before saving or assigning.")
         self.resolve_rf_guard_btn.clicked.connect(self._on_resolve_rf_guard_clicked)
         self.resolve_rf_guard_btn.setEnabled(False)
         self.resolve_rf_guard_btn.setToolTip("Review RF Guard issues first, then open the radio assignment area to resolve them.")
@@ -1041,7 +1048,16 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             self.save_sop_plan_btn,
             self.build_sop_layer_btn,
         ]
-        layout.addLayout(source_workspace)
+        self.source_workspace_host = QWidget()
+        source_host_layout = QVBoxLayout(self.source_workspace_host)
+        source_host_layout.setContentsMargins(0, 0, 0, 0)
+        source_host_layout.addLayout(source_workspace)
+        # Source-link prose belongs to the disclosed source section as well.
+        # Its normal state refresh can then show a child without reopening it.
+        for control in (self.plan_source_link_label, self.relink_plan_btn):
+            plan_workspace.removeWidget(control)
+            source_host_layout.addWidget(control)
+        layout.addWidget(self.source_workspace_host)
 
         self.plan_ingredients_frame = QFrame()
         self.plan_ingredients_frame.setObjectName("freqPlannerPlanIngredients")
@@ -1108,6 +1124,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         self.planner_view_combo.addItem("Radio Windows", "radio")
         self.planner_view_combo.addItem("Week Grid", "blended")
         self.planner_view_combo.addItem("SOP Lanes", "operational")
+        self.planner_view_combo.addItem("Week canvas", "canvas")
         self.planner_view_combo.currentIndexChanged.connect(self._on_planner_view_changed)
         view_workspace.addWidget(self.time_toggle_btn)
         self.band_toggle_btn = QPushButton("Band/Freq: Band")
@@ -1224,7 +1241,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         self.plan_windows_header = QWidget()
         self.plan_windows_header.setObjectName("freqPlannerPlanWindowsHeader")
         window_header = WrappingControlLayout(self.plan_windows_header, alignment=Qt.AlignLeft)
-        self.plan_windows_heading = QLabel("Plan windows")
+        self.plan_windows_heading = QLabel("Plan View")
         self.plan_windows_heading.setObjectName("freqPlannerPlanWindowsHeading")
         self.plan_windows_heading.setStyleSheet(label_style("text", theme, weight=700))
         window_header.addWidget(self.plan_windows_heading)
@@ -1396,6 +1413,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         self._update_responsive_height_bounds()
         self.rf_guard_review_table.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._apply_responsive_layout(force=True)
+        self._init_week_workspace(layout)
 
     @staticmethod
     def _reflow_grid(layout: QGridLayout, placements: List[Tuple[QWidget, int, int, int, int]]) -> None:
@@ -1409,7 +1427,12 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         """Bound secondary surfaces without clipping Large Text."""
         line = max(18, int(self.fontMetrics().lineSpacing()))
         self.frequency_plan_action_hint_label.setMaximumHeight(max(48, line * 3 + 8))
-        self.selected_window_card.setMaximumHeight(max(76, line * 3 + 18))
+        # The selected source/action card must share the compact page's scroll
+        # owner; a horizontal row can exceed a narrow viewport at Large Text.
+        stacked = self._planner_view_mode() == "canvas" or getattr(self, "_responsive_layout_mode", "") == "compact"
+        self.selected_window_card.layout().setDirection(QBoxLayout.TopToBottom if stacked else QBoxLayout.LeftToRight)
+        self.selected_window_title_label.setWordWrap(stacked)
+        self.selected_window_card.setMaximumHeight(16777215)
         self.rf_guard_review_table.setMaximumHeight(max(190, line * 7 + 36))
         self._update_toolbar_height_bounds()
         self._update_inline_editor_height_bounds()
@@ -1671,6 +1694,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             self._reflow_grid(self.inline_identity_row, inline_identity)
             self._reflow_grid(self.inline_timing_row, inline_timing)
         self._fit_assignment_button_text()
+        self._apply_canvas_inspector_layout()
         self._update_responsive_height_bounds()
         if mode == "compact":
             self.frequency_plan_action_hint_label.setMaximumHeight(
@@ -1826,6 +1850,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             self.radio_window_radio_combo.setVisible(radio_visible)
             if radio_visible:
                 self._refresh_radio_window_radio_combo(self._selected_frequency_plan_row())
+        self._canvas_update_visibility()
         self.rebuild_table()
 
     def _on_radio_window_radio_changed(self, *_args: Any) -> None:
@@ -1862,7 +1887,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         if not hasattr(self, "planner_view_combo"):
             return "effective"
         mode = str(self.planner_view_combo.currentData() or "").strip().lower()
-        return mode if mode in {"effective", "patterns", "radio", "blended", "operational"} else "effective"
+        return mode if mode in {"effective", "patterns", "radio", "blended", "operational", "canvas"} else "effective"
 
     def _selected_operational_day(self) -> str:
         if not hasattr(self, "operational_day_combo"):
@@ -3094,7 +3119,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             self.frequency_plan_action_hint_label.setText(layer_hint)
         elif assignment_hint:
             self.frequency_plan_action_hint_label.setText(assignment_hint)
-        if loaded_sources or self._planner_view_mode() == "operational":
+        if loaded_sources or self._planner_view_mode() in {"operational", "canvas"}:
             self._input_retry_after = 0.0
             self._input_retry_attempt = 0
             self._input_missing_source = False
@@ -3265,6 +3290,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             self._assignment_controller.submit('context', dict(self._assignment_request))
 
     def _assignment_operation_changed(self, operation):
+        self._cancel_window_source_load()
         self._assignment_request['operation'] = operation
         self._load_assignment_context()
 
@@ -3337,6 +3363,13 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
                 self._request_input_catalog(force=True)
                 self.schedule_saved.emit()
             return
+        if operation == 'context' and getattr(self, '_window_source_load', None):
+            # A background catalog refresh may return the same assignment while
+            # its source editor is loading. Republishing the review emits a
+            # recheck and cancels that handoff. Keep the reviewed panel stable;
+            # returning from the editor requests fresh context normally. Explicit
+            # selection/operation/review changes still cancel the pending route.
+            return
         if message.get('error'):
             if operation == 'save_draft':
                 self._plan_draft_saving = False
@@ -3356,11 +3389,16 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             if not self._assignment_controller._write_pending:
                 self._plan_draft_saving = False
             plan_id = int((result.get('plan') or {}).get('id') or 0)
-            self._assignment_request['plan_id'] = plan_id
             self._saved_plan_drafts[plan_id] = result.get('draft')
-            self.discard_saved_plan_changes_btn.setVisible(bool(result.get('plan_draft') and result.get('operation') == 'apply'))
             selected_id = int((self._selected_frequency_plan_row() or {}).get('id') or 0)
             repair_plan_id = int(getattr(self, '_assignment_source_repair_plan_id', 0) or 0)
+            # A background draft/context reply may outlive an explicit plan
+            # selection (including inspect-only navigation). Cache its draft,
+            # but never let it steal focus from that selected record.
+            if not self._assignment_open and selected_id and plan_id != selected_id:
+                return
+            self._assignment_request['plan_id'] = plan_id
+            self.discard_saved_plan_changes_btn.setVisible(bool(result.get('plan_draft') and result.get('operation') == 'apply'))
             if (not self._assignment_open and plan_id and self._catalog_model is not None and plan_id != selected_id
                     and not self._has_authoring_draft() and plan_id != repair_plan_id):
                 self.focus_frequency_plan(plan_id, device_profile_id=int(self._assignment_request.get('device_profile_id') or 0))
@@ -4153,6 +4191,13 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         selected_plan = self._selected_frequency_plan_row()
         existing_id = int(selected_plan.get("id", 0) or 0) if selected_plan else 0
         name = self._current_frequency_plan_name()
+        if self._planner_view_mode() == "canvas" and self._canvas_uses_saved_snapshot():
+            refs = self._schedule_refs_from_plan_row(selected_plan)
+            if not refs:
+                return None, 0, "This saved plan snapshot has no windows to review."
+            # Review exactly the saved record on screen, including its cached
+            # guard identity; never substitute previously selected sources.
+            return dict(selected_plan), len(refs), "Saved plan snapshot"
         if self._planner_view_mode() == "operational":
             projection = self._build_operational_projection()
             refs = projection.schedule_refs()
@@ -4679,6 +4724,9 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
                 and not self._creating_new_frequency_plan and not self._has_unsaved_authoring_draft()
                 and not self._source_dependency_block_text()):
             self._set_action_feedback('Plan saved. No new changes to save. Earlier pending changes, if any, can be reviewed separately.')
+            return
+        if self._planner_view_mode() == "canvas" and self._canvas_uses_saved_snapshot():
+            self._set_action_feedback('This saved plan is a snapshot. Use Rename for its name, or link the intended source schedules before rebuilding and saving. Existing windows are preserved.')
             return
         if self._plan_save_pending:
             return
@@ -6064,6 +6112,8 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
 
     def _open_selected_inline_editor(self):
         self._inline_editor_open_segment = self._inline_edit_segment
+        if self._planner_view_mode() == 'canvas' and getattr(self, '_responsive_layout_mode', '') == 'compact':
+            self.canvas_details_btn.setChecked(True)
         self.inline_editor_card.show()
         self.planner_scroll.ensureWidgetVisible(self.inline_editor_card)
         self.inline_group_edit.setFocus(Qt.OtherFocusReason)
@@ -6074,6 +6124,8 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         if hasattr(self, "selected_window_detail_label"):
             self.selected_window_detail_label.setText(str(detail or "Click a row to review or edit its source."))
         self.selected_window_card.show()
+        if hasattr(self, 'canvas_details_btn'):
+            self._update_canvas_details_label()
         self._refresh_window_edit_actions()
         self._queue_geometry_settle()
 
@@ -6512,6 +6564,8 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             self._on_schedule_cell_clicked(row, column)
 
     def _on_schedule_cell_clicked(self, row: int, col: int) -> None:
+        self._plan_hidden_table_selection = None
+        self._plan_hidden_table_mode = None
         self._cancel_window_source_load()
         if self._inline_draft_dirty():
             choice = QMessageBox.question(self, "Retain window edits",
@@ -6608,6 +6662,8 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             tab.cancel_plan_destination_load(request_id)
 
     def _request_window_source(self, owner, source_id, target, *, review=False, source_name="", instructions=""):
+        if getattr(self, "_canvas_route_note", ""):
+            instructions = self._canvas_route_note + " " + instructions
         routes = {
             'HF': ('HF Schedule', 'hf_schedule_tab', 'HF Daily'),
             'NET': ('Net Schedule', 'net_tab', 'HF Nets'),
@@ -6721,6 +6777,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
                                repair_context={'returning_to_review': True, 'recheck_on_return': True})
                 else:
                     self._navigate_to_tab('FreqPlanner')
+                    self._set_action_feedback('Returned to Plan Builder. Review the activities; source edits apply only after an explicit Save.')
 
             button.clicked.connect(back)
         button.setText('Return to assignment review' if review else 'Return to Plan Builder')
@@ -6808,6 +6865,8 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         started_at: float,
         configured_groups: frozenset = frozenset(),
         assignments: tuple = (), devices: tuple = (), selected_radio: int = 0,
+        canvas_local: bool = False, canvas_timezone: str = "UTC", canvas_offset: int = 0,
+        canvas_reference: Optional[datetime.datetime] = None, canvas_local_entries: tuple = (),
     ) -> _PlanProjectionResult:
         try:
             if mode == "operational":
@@ -6842,13 +6901,35 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
                     [dict(row) for row in policy_rows],
                     week_start_utc=week_sunday,
                 )
+            canvas_week = None
+            if mode == "canvas":
+                from freqinout.core.planner_week_canvas import build_week_canvas
+                canvas_hf, canvas_net, canvas_sop, canvas_policy = hf_sched, net_sched, sop_sched, policy_rows
+                saved_snapshot = bool(selected_plan and selected_plan.get('_canvas_saved_snapshot'))
+                if saved_snapshot:
+                    canvas_hf = tuple(row for row in selected_plan_refs if str(row.get('source') or 'HF').upper() == 'HF')
+                    canvas_net = tuple(row for row in selected_plan_refs if str(row.get('source') or '').upper() == 'NET')
+                    canvas_sop = tuple(row for row in selected_plan_refs if str(row.get('source') or '').upper() == 'SOP')
+                    canvas_policy = ()
+                canvas_week = build_week_canvas(canvas_hf, canvas_net, canvas_sop, canvas_policy,
+                    reference_utc=canvas_reference or datetime.datetime.combine(week_sunday, datetime.time(12), datetime.timezone.utc),
+                    timezone_name=canvas_timezone, show_local=canvas_local, week_offset=canvas_offset, base_projection=None if saved_snapshot else projection, local_entries=canvas_local_entries)
+                if saved_snapshot:
+                    for activity in canvas_week.activities:
+                        if activity.get('owner') == 'LOCAL':
+                            continue
+                        activity.update(editable=False, source_label='Saved plan window',
+                            reason='Saved plan snapshot. Review Radio Windows or link the intended source schedules before editing shared activities.')
             cells = ()
-            if mode in {"effective", "patterns"}:
+            if mode in {"effective", "patterns", "canvas"}:
                 segments = projection.effective_segments
-                if mode == "effective":
+                if mode in {"effective", "canvas"}:
                     segments = segments[:FreqPlannerTab.MAX_PROJECTION_TABLE_ROWS]
                 cells = tuple(FreqPlannerTab._effective_window_cell_for_segment(segment, projection)
                               for segment in segments)
+            from freqinout.core.plan_view_focus import prepare_focus_descriptors
+            focus_descriptors = (prepare_focus_descriptors(None,cells,week_sunday) if mode in {'effective','patterns'}
+                                 else prepare_focus_descriptors(projection,(),week_sunday) if mode != 'canvas' else {})
             return _PlanProjectionResult(
                 request_id=request_id,
                 mode=mode,
@@ -6860,6 +6941,9 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
                 week_sunday=week_sunday,
                 projection=projection,
                 window_cells=cells,
+                canvas_week=canvas_week,
+                display_timezone=get_timezone(canvas_timezone) if canvas_local else datetime.timezone.utc,
+                focus_descriptors=focus_descriptors,
                 selected_plan=dict(selected_plan) if isinstance(selected_plan, dict) else None,
                 selected_plan_refs=selected_plan_refs,
                 started_at=started_at,
@@ -6895,11 +6979,14 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         self._projection_request_id += 1
         request_id = int(self._projection_request_id)
         self._projection_pending = True
-        selected_plan = (self._selected_frequency_plan_row() if mode == "radio"
+        selected_plan = (self._selected_frequency_plan_row() if mode in {"radio", "canvas"}
                          else self._selected_sop_schedule_plan_row() if mode == "operational" else None)
         selected_plan_refs: Tuple[Dict[str, Any], ...] = ()
         net_resources: Tuple[Dict[str, Any], ...] = ()
         worker_hf, worker_net, worker_sop, worker_policy = hf_sched, net_sched, sop_sched, policy_rows
+        if mode == "canvas" and selected_plan:
+            selected_plan = dict(selected_plan, _canvas_saved_snapshot=self._canvas_uses_saved_snapshot())
+            selected_plan_refs = self._schedule_refs_from_plan_row(selected_plan)
         if mode == "operational":
             if selected_plan:
                 selected_plan_refs = self._schedule_refs_from_plan_row(selected_plan)
@@ -6911,7 +6998,10 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             request_id, mode, snapshot, worker_hf, worker_net, worker_sop,
             worker_policy, net_resources, week_sunday, selected_plan,
             selected_plan_refs, started_at, frozenset(self._configured_operating_group_names()),
-            self._catalog_model.assignments, self._catalog_model.devices, self._selected_radio_window_radio_id())
+            self._catalog_model.assignments, self._catalog_model.devices, self._selected_radio_window_radio_id(),
+            self._show_local, str(self.settings.get("timezone", "UTC") or "UTC"),
+            getattr(self, "_canvas_week_offset", 0), datetime.datetime.now(datetime.timezone.utc),
+            self._catalog_model.local_entries if getattr(self, "canvas_local_check", None) is None or self.canvas_local_check.isChecked() else ())
         if self._projection_future is None:
             self._submit_latest_projection()
 
@@ -6982,6 +7072,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
     def _restore_table_display(self, display: tuple) -> None:
         rows, columns, headers, cells, spans, vertical, horizontal, current_row, current_column, selection = display
         table = self.table
+        self._invalidate_plan_item_focus()
         blocked = table.blockSignals(True)
         table.setSortingEnabled(False)
         table.clearContents()
@@ -6990,9 +7081,11 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         table.setColumnCount(columns)
         for column, header in enumerate(headers):
             if header is not None:
-                table.setHorizontalHeaderItem(column, header)
+                table.setHorizontalHeaderItem(column, header.clone())
         for row, column, item in cells:
-            table.setItem(row, column, item)
+            # Qt owns inserted items and destroys them on the next rebuild.
+            # Keep the retained display/selection snapshots Python-owned.
+            table.setItem(row, column, item.clone())
         for row, column, row_span, column_span in spans:
             table.setSpan(row, column, row_span, column_span)
         table.setCurrentCell(current_row, current_column)
@@ -7003,6 +7096,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         table.verticalScrollBar().setValue(vertical)
         table.horizontalScrollBar().setValue(horizontal)
         table.setEnabled(False)
+        self._restore_plan_item_focus()
 
     def _restore_equivalent_table_position(self, display: tuple) -> None:
         _rows, columns, _headers, cells, _spans, vertical, horizontal, current_row, current_column, _selection = display
@@ -7029,6 +7123,22 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
                     break
         self.table.verticalScrollBar().setValue(vertical)
         self.table.horizontalScrollBar().setValue(horizontal)
+
+    def _set_projection_header_resize_mode(self, column, mode) -> None:
+        """Defer content measurement while a projection table is populated."""
+        pending = getattr(self, "_projection_header_modes", None)
+        if pending is not None:
+            pending[column] = mode
+            if mode == QHeaderView.ResizeToContents:
+                self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.Interactive)
+                return
+        self.table.horizontalHeader().setSectionResizeMode(column, mode)
+
+    def _restore_projection_header_modes(self, modes) -> None:
+        header = self.table.horizontalHeader()
+        for column, mode in enumerate(modes):
+            if column < header.count():
+                header.setSectionResizeMode(column, mode)
 
     def _on_projection_ready(self, result: object) -> None:
         self._projection_future = None
@@ -7072,8 +7182,16 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             )
             if len(self._window_view_positions) > 16:
                 self._window_view_positions.pop(next(iter(self._window_view_positions)))
+        header = self.table.horizontalHeader()
+        old_header_modes = [header.sectionResizeMode(column) for column in range(header.count())]
+        self._projection_header_modes = {}
+        self._render_plan_focus_descriptors = result.focus_descriptors or {}
         self.table.setUpdatesEnabled(False)
         try:
+            for column, mode in enumerate(old_header_modes):
+                if mode == QHeaderView.ResizeToContents:
+                    header.setSectionResizeMode(column, QHeaderView.Interactive)
+            self._invalidate_plan_item_focus()
             self.table.setSortingEnabled(False)
             self.table.clearContents()
             self.table.clearSpans()
@@ -7091,7 +7209,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
                     projection=result.projection if isinstance(result.projection, OperationalDayProjection) else None,
                     selected_plan=result.selected_plan,
                 )
-            elif result.mode == "effective":
+            elif result.mode in {"effective", "canvas"}:
                 self._rebuild_effective_windows_table(
                     hf_sched,
                     net_sched,
@@ -7123,11 +7241,20 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
                     theme,
                     projection=result.projection if isinstance(result.projection, BlendedScheduleProjection) else None,
                 )
+            # Preserve modes on sections that this renderer leaves unspecified.
+            for column, mode in enumerate(old_header_modes):
+                if column < header.count() and column not in self._projection_header_modes:
+                    header.setSectionResizeMode(column, mode)
+            for column, mode in self._projection_header_modes.items():
+                if column < header.count():
+                    header.setSectionResizeMode(column, mode)
         except Exception as exc:
             self._restore_table_display(retained_display)
+            self._restore_projection_header_modes(old_header_modes)
             self._handle_plan_input_failure(exc)
             return
         finally:
+            self._projection_header_modes = None
             self.table.setUpdatesEnabled(True)
         remembered = self._window_view_positions.get(view_identity)
         if remembered is not None:
@@ -7136,13 +7263,20 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             self._restore_equivalent_table_position(retained_display)
         if failure_generation != getattr(self, "_input_failure_generation", 0):
             self._restore_table_display(retained_display)
+            self._restore_projection_header_modes(old_header_modes)
             return
         if not self._clear_plan_input_failure():
             self._restore_table_display(retained_display)
+            self._restore_projection_header_modes(old_header_modes)
             return
         self._published_window_view = view_identity
         self._window_view_results[view_identity[0]] = result
         self.table.setEnabled(True)
+        if result.mode == "canvas":
+            self._canvas_publish(result)
+        self._canvas_update_visibility()
+        self._prepare_plan_table_focus(result)
+        self._refresh_plan_time_focus()
         if self._operation_feedback and not self._catalog_review_required:
             self.frequency_plan_action_hint_label.setText(self._operation_feedback)
         self._update_clock_labels()
@@ -7197,10 +7331,10 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             headers.append("SOP Lanes")
         self.table.setHorizontalHeaderLabels(headers)
         hv = self.table.horizontalHeader()
-        hv.setSectionResizeMode(self.COL_UTC, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(self.COL_LOCAL, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(self.COL_UTC, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(self.COL_LOCAL, QHeaderView.ResizeToContents)
         for col in range(self.COL_DAY_OFFSET, column_count):
-            hv.setSectionResizeMode(col, QHeaderView.Stretch)
+            self._set_projection_header_resize_mode(col, QHeaderView.Stretch)
         tz_name_cfg, tz = self._current_timezone()
         try:
             day_index = DAY_NAMES.index(selected_day)
@@ -7283,13 +7417,13 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         self.table.setColumnCount(len(headers))
         self.table.setHorizontalHeaderLabels(headers)
         hv = self.table.horizontalHeader()
-        hv.setSectionResizeMode(0, QHeaderView.Stretch)
-        hv.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(6, QHeaderView.Stretch)
+        self._set_projection_header_resize_mode(0, QHeaderView.Stretch)
+        self._set_projection_header_resize_mode(1, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(2, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(3, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(4, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(5, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(6, QHeaderView.Stretch)
         if not projection.effective_segments:
             self.table.setRowCount(1)
             item = QTableWidgetItem("No patterns available")
@@ -7339,8 +7473,13 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
                     "days": set(),
                     "cell": source_cell,
                     "band": segment.band,
+                    "focus_windows": [],
                 },
             )
+            from freqinout.core.plan_view_focus import focus_key, prepare_focus_descriptor
+            descriptor = getattr(self,'_render_plan_focus_descriptors',{}).get(focus_key(source_cell))
+            if descriptor is None:descriptor=prepare_focus_descriptor(source_cell,week_sunday)
+            bucket["focus_windows"].extend(descriptor[1][(False,False)][0])
             bucket["days"].add(day_label)
             if segment.band:
                 visible_bands.update(part.strip().lower() for part in str(segment.band).split("/") if part.strip())
@@ -7372,6 +7511,8 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
                 item = QTableWidgetItem(str(value or ""))
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 item.setData(Qt.UserRole, source_cell)
+                from freqinout.gui.plan_view_focus import PLAN_BOUNDS_ROLE
+                item.setData(PLAN_BOUNDS_ROLE,tuple(item_data['focus_windows']))
                 item.setToolTip(self._projection_window_tooltip(source_cell))
                 if item_data["source"] == "HF" and item_data["band"]:
                     primary_band = str(item_data["band"]).split("/")[0].strip()
@@ -7424,13 +7565,13 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         self.table.setColumnCount(len(headers))
         self.table.setHorizontalHeaderLabels(headers)
         hv = self.table.horizontalHeader()
-        hv.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(1, QHeaderView.Stretch)
-        hv.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(6, QHeaderView.Stretch)
+        self._set_projection_header_resize_mode(0, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(1, QHeaderView.Stretch)
+        self._set_projection_header_resize_mode(2, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(3, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(4, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(5, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(6, QHeaderView.Stretch)
         all_segments = projection.effective_segments
         visible_segments = all_segments[: self.MAX_PROJECTION_TABLE_ROWS]
         self.table.setRowCount(max(1, len(visible_segments)))
@@ -7533,15 +7674,15 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         self.table.setColumnCount(len(headers))
         self.table.setHorizontalHeaderLabels(headers)
         hv = self.table.horizontalHeader()
-        hv.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(6, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(7, QHeaderView.ResizeToContents)
-        hv.setSectionResizeMode(8, QHeaderView.Stretch)
+        self._set_projection_header_resize_mode(0, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(1, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(2, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(3, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(4, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(5, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(6, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(7, QHeaderView.ResizeToContents)
+        self._set_projection_header_resize_mode(8, QHeaderView.Stretch)
         visible_bands: set[str] = set()
         selected_radio_id = self._selected_radio_window_radio_id()
         total_radio_refs = prepared["total"]
@@ -7674,10 +7815,10 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         self.table.setRowCount(24)
         self.table.setHorizontalHeaderLabels(headers)
         hv = self.table.horizontalHeader()
-        hv.setSectionResizeMode(self.COL_UTC, QHeaderView.Stretch)
-        hv.setSectionResizeMode(self.COL_LOCAL, QHeaderView.Stretch)
+        self._set_projection_header_resize_mode(self.COL_UTC, QHeaderView.Stretch)
+        self._set_projection_header_resize_mode(self.COL_LOCAL, QHeaderView.Stretch)
         for col in range(self.COL_DAY_OFFSET, 9):
-            hv.setSectionResizeMode(col, QHeaderView.Stretch)
+            self._set_projection_header_resize_mode(col, QHeaderView.Stretch)
         projection = projection or build_blended_schedule_projection(
             hf_sched,
             net_sched,
@@ -7790,6 +7931,9 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             if button is not None:
                 button.setEnabled(False)
         detail = str(getattr(self, "_input_read_error", ""))
+        if hasattr(self, "week_canvas"):
+            self.week_canvas.setEnabled(False)
+            self.week_canvas.set_status("Inputs unavailable. Previous activities and entered work are retained; choose Retry inputs.")
         self.frequency_plan_action_hint_label.setText(
             "Plan Builder inputs unavailable; previous rows retained; entered work retained. "
             "Unable to verify current inputs. Repair the source or choose Retry inputs. "
@@ -7859,6 +8003,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         """
         if getattr(self, "_revision_closed", False) or not getattr(self, "_tab_active", True):
             return
+        self._canvas_update_visibility()
         if getattr(self, "_input_read_error", "") and not self._input_retry_ready():
             return
         perf_start = time.perf_counter()
@@ -7908,9 +8053,12 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         week_sunday = self._week_start_sunday_utc(now_utc)
         mode = self._planner_view_mode()
-        if mode not in {"radio", "operational", "effective", "patterns"}:
+        if mode not in {"radio", "operational", "effective", "patterns", "canvas"}:
             mode = "shared"
         self.table.setEnabled(False)
+        if hasattr(self, "week_canvas"):
+            self.week_canvas.setEnabled(False)
+            self.week_canvas.set_status("Updating week… Previous activities remain visible.")
         self.window_edit_button.hide()
         self.other_window_layers.hide()
         for name in ("edit_hf_daily_btn", "edit_hf_net_btn", "inline_update_plan_btn", "inline_update_hf_daily_btn", "edit_sop_plan_entry_btn"):
@@ -7947,6 +8095,10 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
             "net": self.hf_net_source_combo.currentData(),
             "sop": self.sop_plan_source_combo.currentData(),
             "radio": self.radio_window_radio_combo.currentData(),
+            "canvas_local": self.canvas_local_check.isChecked() if hasattr(self, "canvas_local_check") else True,
+            "canvas_saved_snapshot": self._canvas_uses_saved_snapshot() if self._planner_view_mode() == "canvas" else False,
+            "canvas_offset": getattr(self, "_canvas_week_offset", 0) if self._planner_view_mode() == "canvas" else 0,
+            "canvas_date": datetime.datetime.now(datetime.timezone.utc).astimezone(self._current_timezone()[1] if self._show_local else datetime.timezone.utc).date().isoformat() if self._planner_view_mode() == "canvas" else "",
         }
         return json.dumps(state, sort_keys=True, default=str, separators=(",", ":"))
 
@@ -8049,6 +8201,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
 
     def _on_clock_tick(self):
         self._update_clock_labels()
+        self._refresh_plan_time_focus()
         now_ts = time.time()
         if now_ts - self._last_rebuild_check_ts >= 2.0:
             self._last_rebuild_check_ts = now_ts
@@ -8079,6 +8232,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
                 self._clock_timer.start(1000)
             self._update_clock_labels()
             self._maybe_rebuild_if_changed()
+            self._refresh_plan_time_focus()
             return
         if self._clock_timer and self._clock_timer.isActive():
             self._clock_timer.stop()
@@ -8253,6 +8407,7 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
         self._update_plan_action_styles(theme=theme)
         self._render_band_legend()
         self._refresh_font_layout()
+        self._canvas_apply_theme()
 
     def _refresh_plan_builder_theme_styles(self, theme: Dict[str, str]) -> None:
         """Refresh Plan Builder cards and ingredient chips from the shared palette."""
@@ -8309,6 +8464,10 @@ class FreqPlannerTab(QWidget, PlannerGuardRules):
     # ------------- Qt events ------------- #
 
     def eventFilter(self, watched, event) -> bool:
+        if (hasattr(self, 'selected_window_card') and watched is self.selected_window_card
+                and event.type() in (QEvent.ShowToParent, QEvent.HideToParent)
+                and hasattr(self, 'canvas_details_btn')):
+            QTimer.singleShot(0, self._update_canvas_details_label)
         if (hasattr(self, "planner_scroll") and watched is self.planner_scroll.viewport()
                 and event.type() == QEvent.Resize):
             self._queue_geometry_settle()

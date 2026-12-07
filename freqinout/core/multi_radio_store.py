@@ -32,6 +32,7 @@ from freqinout.core.radio_hardware_binding import (
 )
 from freqinout.core.receiver_software_stack import RECEIVE_ONLY_EXECUTION_SCOPE
 from freqinout.core.software_instance_manifest import (
+    EndpointClaim,
     find_manifest_conflicts,
     manifest_from_mapping,
     manifest_to_record,
@@ -195,6 +196,10 @@ MIRRORED_LEGACY_KEYS = frozenset(
         "freq_prompt_interval",
         "fldigi_enforcement_mode",
         "fldigi_prompt_interval",
+        "fldigi_quiet_minutes",
+        "fldigi_rx_clear_hours",
+        "fldigi_rx_clear_before_net",
+        "fldigi_rx_clear_lead_minutes",
         "js8_enforcement_mode",
         "js8_prompt_interval",
     }
@@ -327,6 +332,10 @@ SETTINGS_TABLE_SPECS: Dict[str, Dict[str, object]] = {
             freq_prompt_interval TEXT NOT NULL DEFAULT 'Hourly',
             fldigi_enforcement_mode TEXT NOT NULL DEFAULT 'On Schedule Change',
             fldigi_prompt_interval TEXT NOT NULL DEFAULT 'Hourly',
+            fldigi_quiet_minutes INTEGER NOT NULL DEFAULT 5,
+            fldigi_rx_clear_hours INTEGER NOT NULL DEFAULT 0,
+            fldigi_rx_clear_before_net INTEGER NOT NULL DEFAULT 0,
+            fldigi_rx_clear_lead_minutes INTEGER NOT NULL DEFAULT 5,
             js8_enforcement_mode TEXT NOT NULL DEFAULT 'On Schedule Change',
             js8_prompt_interval TEXT NOT NULL DEFAULT 'Hourly',
             launch_enabled INTEGER NOT NULL DEFAULT 0,
@@ -439,6 +448,10 @@ SETTINGS_TABLE_SPECS: Dict[str, Dict[str, object]] = {
             "freq_prompt_interval": "TEXT NOT NULL DEFAULT 'Hourly'",
             "fldigi_enforcement_mode": "TEXT NOT NULL DEFAULT 'On Schedule Change'",
             "fldigi_prompt_interval": "TEXT NOT NULL DEFAULT 'Hourly'",
+            "fldigi_quiet_minutes": "INTEGER NOT NULL DEFAULT 5",
+            "fldigi_rx_clear_hours": "INTEGER NOT NULL DEFAULT 0",
+            "fldigi_rx_clear_before_net": "INTEGER NOT NULL DEFAULT 0",
+            "fldigi_rx_clear_lead_minutes": "INTEGER NOT NULL DEFAULT 5",
             "js8_enforcement_mode": "TEXT NOT NULL DEFAULT 'On Schedule Change'",
             "js8_prompt_interval": "TEXT NOT NULL DEFAULT 'Hourly'",
             "launch_enabled": "INTEGER NOT NULL DEFAULT 0",
@@ -1437,6 +1450,22 @@ def _coerce_text(value: Any, default: str = "") -> str:
         return str(value if value is not None else default).strip()
     except Exception:
         return str(default or "").strip()
+
+
+def _normalize_fldigi_quiet_minutes(value: Any) -> int:
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        return 5
+    return minutes if minutes in (5, 10, 15) else 5
+
+
+def _normalize_rx_clear_value(value: Any, choices: tuple[int, ...], default: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number in choices else default
 
 
 def _coerce_int(value: Any, default: int) -> int:
@@ -2746,8 +2775,9 @@ def _device_has_varac_cluster_membership(conn: sqlite3.Connection, device_profil
     return cur.fetchone() is not None
 
 
-def _sync_varac_cluster_member_enabled_flags_conn(conn: sqlite3.Connection) -> None:
-    ensure_multi_radio_settings_schema(conn)
+def _sync_varac_cluster_member_enabled_flags_conn(conn: sqlite3.Connection, *, schema_ready: bool = False) -> None:
+    if not schema_ready:
+        ensure_multi_radio_settings_schema(conn)
     conn.execute(
         """
         UPDATE device_profiles
@@ -2762,8 +2792,9 @@ def _sync_varac_cluster_member_enabled_flags_conn(conn: sqlite3.Connection) -> N
     )
 
 
-def _list_varac_clusters_conn(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    ensure_multi_radio_settings_schema(conn)
+def _list_varac_clusters_conn(conn: sqlite3.Connection, *, schema_ready: bool = False) -> List[Dict[str, Any]]:
+    if not schema_ready:
+        ensure_multi_radio_settings_schema(conn)
     rows = conn.execute(
         """
         SELECT
@@ -2852,8 +2883,10 @@ def _list_varac_cluster_members_conn(
     *,
     cluster_id: Optional[int] = None,
     device_profile_id: Optional[int] = None,
+    schema_ready: bool = False,
 ) -> List[Dict[str, Any]]:
-    ensure_multi_radio_settings_schema(conn)
+    if not schema_ready:
+        ensure_multi_radio_settings_schema(conn)
     where: List[str] = []
     params: List[Any] = []
     if cluster_id is not None:
@@ -2928,8 +2961,10 @@ def _sync_pair_coordination_policies_conn(
     *,
     policy_type: str,
     expected: Mapping[tuple[int, int], Dict[str, Any]],
+    schema_ready: bool = False,
 ) -> List[Dict[str, Any]]:
-    ensure_multi_radio_settings_schema(conn)
+    if not schema_ready:
+        ensure_multi_radio_settings_schema(conn)
     existing_rows = _fetchall_dicts(
         conn,
         """
@@ -3010,8 +3045,9 @@ def _sync_pair_coordination_policies_conn(
     return [_coordination_policy_from_row(row) for row in refreshed]
 
 
-def _sync_shared_ptt_policies_conn(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    ensure_multi_radio_settings_schema(conn)
+def _sync_shared_ptt_policies_conn(conn: sqlite3.Connection, *, schema_ready: bool = False) -> List[Dict[str, Any]]:
+    if not schema_ready:
+        ensure_multi_radio_settings_schema(conn)
     rows = _fetchall_dicts(
         conn,
         """
@@ -3058,12 +3094,13 @@ def _sync_shared_ptt_policies_conn(conn: sqlite3.Connection) -> List[Dict[str, A
     return _sync_pair_coordination_policies_conn(
         conn,
         policy_type=SHARED_PTT_POLICY_TYPE,
-        expected=expected,
+        expected=expected, schema_ready=True,
     )
 
 
-def _sync_rf_conflict_policies_conn(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    ensure_multi_radio_settings_schema(conn)
+def _sync_rf_conflict_policies_conn(conn: sqlite3.Connection, *, schema_ready: bool = False) -> List[Dict[str, Any]]:
+    if not schema_ready:
+        ensure_multi_radio_settings_schema(conn)
     rows = _fetchall_dicts(
         conn,
         """
@@ -3241,12 +3278,13 @@ def _sync_rf_conflict_policies_conn(conn: sqlite3.Connection) -> List[Dict[str, 
     return _sync_pair_coordination_policies_conn(
         conn,
         policy_type=RF_CONFLICT_POLICY_TYPE,
-        expected=expected,
+        expected=expected, schema_ready=True,
     )
 
 
-def _sync_sdr_follow_policies_conn(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    ensure_multi_radio_settings_schema(conn)
+def _sync_sdr_follow_policies_conn(conn: sqlite3.Connection, *, schema_ready: bool = False) -> List[Dict[str, Any]]:
+    if not schema_ready:
+        ensure_multi_radio_settings_schema(conn)
     rows = _fetchall_dicts(
         conn,
         """
@@ -3309,14 +3347,15 @@ def _sync_sdr_follow_policies_conn(conn: sqlite3.Connection) -> List[Dict[str, A
     return _sync_pair_coordination_policies_conn(
         conn,
         policy_type=SDR_FOLLOW_POLICY_TYPE,
-        expected=expected,
+        expected=expected, schema_ready=True,
     )
 
 
-def _sync_gateway_exclusive_policies_conn(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    ensure_multi_radio_settings_schema(conn)
+def _sync_gateway_exclusive_policies_conn(conn: sqlite3.Connection, *, schema_ready: bool = False) -> List[Dict[str, Any]]:
+    if not schema_ready:
+        ensure_multi_radio_settings_schema(conn)
     expected: Dict[tuple[int, int], Dict[str, Any]] = {}
-    for cluster in _list_varac_clusters_conn(conn):
+    for cluster in _list_varac_clusters_conn(conn, schema_ready=True):
         cluster_db_id = int(cluster.get("id", 0) or 0)
         gateway_id = (
             int(cluster.get("gateway_handler_device_id", 0) or 0)
@@ -3328,7 +3367,7 @@ def _sync_gateway_exclusive_policies_conn(conn: sqlite3.Connection) -> List[Dict
         gateway_row = next(
             (
                 row
-                for row in _list_varac_cluster_members_conn(conn, cluster_id=cluster_db_id)
+                for row in _list_varac_cluster_members_conn(conn, cluster_id=cluster_db_id, schema_ready=True)
                 if int(row.get("device_profile_id", 0) or 0) == gateway_id and int(row.get("enabled", 1) or 0) == 1
             ),
             None,
@@ -3338,7 +3377,7 @@ def _sync_gateway_exclusive_policies_conn(conn: sqlite3.Connection) -> List[Dict
         gateway_name = _coerce_text(gateway_row.get("device_name", f"Device {gateway_id}"), f"Device {gateway_id}")
         cluster_name = _coerce_text(cluster.get("name", f"Cluster {cluster_db_id}"), f"Cluster {cluster_db_id}")
         cluster_public_id = _coerce_text(cluster.get("cluster_id", ""), "")
-        for member in _list_varac_cluster_members_conn(conn, cluster_id=cluster_db_id):
+        for member in _list_varac_cluster_members_conn(conn, cluster_id=cluster_db_id, schema_ready=True):
             member_id = int(member.get("device_profile_id", 0) or 0)
             if member_id <= 0 or member_id == gateway_id or int(member.get("enabled", 1) or 0) != 1:
                 continue
@@ -3374,16 +3413,20 @@ def _sync_gateway_exclusive_policies_conn(conn: sqlite3.Connection) -> List[Dict
     return _sync_pair_coordination_policies_conn(
         conn,
         policy_type=GATEWAY_EXCLUSIVE_POLICY_TYPE,
-        expected=expected,
+        expected=expected, schema_ready=True,
     )
 
 
-def _sync_derived_coordination_policies_conn(conn: sqlite3.Connection) -> None:
-    _sync_varac_cluster_member_enabled_flags_conn(conn)
-    _sync_shared_ptt_policies_conn(conn)
-    _sync_rf_conflict_policies_conn(conn)
-    _sync_sdr_follow_policies_conn(conn)
-    _sync_gateway_exclusive_policies_conn(conn)
+def _sync_derived_coordination_policies_conn(conn: sqlite3.Connection, *, schema_ready: bool = False) -> None:
+    # The operation's schema owner validates once; nested policy derivation
+    # preserves all writes while avoiding repeated full DDL/column walks.
+    if not schema_ready:
+        ensure_multi_radio_settings_schema(conn)
+    _sync_varac_cluster_member_enabled_flags_conn(conn, schema_ready=True)
+    _sync_shared_ptt_policies_conn(conn, schema_ready=True)
+    _sync_rf_conflict_policies_conn(conn, schema_ready=True)
+    _sync_sdr_follow_policies_conn(conn, schema_ready=True)
+    _sync_gateway_exclusive_policies_conn(conn, schema_ready=True)
 
 
 def ensure_multi_radio_settings_schema(conn: sqlite3.Connection) -> None:
@@ -3565,11 +3608,11 @@ def _save_simple_record(
 
 def _save_js8_instance_conn(conn: sqlite3.Connection, values: Mapping[str, Any]) -> Dict[str, Any]:
     payload = dict(values)
-    payload.setdefault("host", "127.0.0.1")
-    payload.setdefault("port", 2442)
     record_id = _coerce_optional_int(payload.get("id"))
     existing = _record_by_id(conn, "js8_instances", record_id) if record_id is not None else None
     if not existing:
+        payload.setdefault("host", "127.0.0.1")
+        payload.setdefault("port", 2442)
         payload.setdefault("variant_family", "unknown")
         payload.setdefault("storage_mode", "unverified")
         payload.setdefault("received_files_enabled", 0)
@@ -3599,7 +3642,13 @@ def _save_js8_instance_conn(conn: sqlite3.Connection, values: Mapping[str, Any])
         if choice not in {"review", "new"}:
             raise ValueError("Choose review existing files or monitor new files.")
         payload["received_files_existing"] = choice
-    if payload.get("received_files_enabled", (existing or {}).get("received_files_enabled", 0)) and not payload.get("received_files_path", (existing or {}).get("received_files_path", "")):
+    prior = existing or {}
+    monitoring_fields = ("received_files_enabled", "received_files_path", "received_files_existing")
+    monitoring_changed = not existing or any(
+        field in payload and payload[field] != prior.get(field) for field in monitoring_fields
+    )
+    if (monitoring_changed and payload.get("received_files_enabled", prior.get("received_files_enabled", 0))
+            and not payload.get("received_files_path", prior.get("received_files_path", ""))):
         raise ValueError("Choose a received files directory before enabling monitoring.")
     return _save_simple_record(
         conn,
@@ -3637,9 +3686,11 @@ def _save_js8_instance_conn(conn: sqlite3.Connection, values: Mapping[str, Any])
 
 def _save_fast_light_config_conn(conn: sqlite3.Connection, values: Mapping[str, Any]) -> Dict[str, Any]:
     payload = dict(values)
-    payload.setdefault("flrig_host", "127.0.0.1")
-    payload.setdefault("flrig_port", 12345)
-    payload.setdefault("fldigi_port", 7362)
+    record_id = _coerce_optional_int(payload.get("id"))
+    if record_id is None or not _record_by_id(conn, "fast_light_configs", record_id):
+        payload.setdefault("flrig_host", "127.0.0.1")
+        payload.setdefault("flrig_port", 12345)
+        payload.setdefault("fldigi_port", 7362)
     return _save_simple_record(
         conn,
         "fast_light_configs",
@@ -3697,7 +3748,7 @@ def _save_varac_node_conn(conn: sqlite3.Connection, values: Mapping[str, Any]) -
     )
 
 
-def _fast_light_endpoint_components_conn(conn, values, evidence=None) -> set[str]:
+def _fast_light_endpoint_components_conn(conn, values, evidence=None, *, existing_claim=False) -> set[str]:
     """Required typed default ports are not proof that an app was selected."""
     def selected(data):
         operator = data.get('operator_values')
@@ -3713,9 +3764,21 @@ def _fast_light_endpoint_components_conn(conn, values, evidence=None) -> set[str
         explicit = selected(evidence)
         if explicit is not None:
             return explicit
-    radios = (conn.execute('SELECT use_flrig, use_fldigi FROM device_profiles WHERE fast_light_config_id=?',
+    radios = (conn.execute('SELECT enabled, runtime_active, use_flrig, use_fldigi, control_backend '
+                           'FROM device_profiles WHERE fast_light_config_id=?',
                            (values['id'],)).fetchall() if values.get('id') else [])
-    active = {name for name in ('flrig', 'fldigi') if any(row[f'use_{name}'] for row in radios)}
+    if existing_claim:
+        if radios:
+            return {name for name in ('flrig', 'fldigi') if any(
+                row['enabled'] and row['runtime_active'] and (
+                    row[f'use_{name}'] or (name == 'flrig' and row['control_backend'] == 'flrig')
+                ) for row in radios)}
+        if not values.get('enabled'):
+            return set()
+    active = {name for name in ('flrig', 'fldigi') if any(
+        row[f'use_{name}'] or (name == 'flrig' and row['control_backend'] == 'flrig')
+        for row in radios
+    )}
     if values.get('system_key'):
         claims = []
         for row in conn.execute("SELECT evidence_json FROM software_instance_manifests WHERE family_key='fast_light' AND application_system_key=?",
@@ -3733,9 +3796,11 @@ def _fast_light_endpoint_components_conn(conn, values, evidence=None) -> set[str
         return paths | active
     if radios:
         return active
-    # An older unassigned endpoint-only record has no selected-set evidence.
-    # Preserve conservative ownership rather than making its endpoints free.
-    return {'flrig', 'fldigi'}
+    # Default ports on a saved shell do not reserve either endpoint. A caller
+    # creating an assignment can explicitly supply the ports it wants to use.
+    return set() if existing_claim or (values.get('id') and not evidence) else {
+        name for name in ('flrig', 'fldigi') if f'{name}_port' in values
+    }
 
 
 def _validate_software_application_claims_conn(
@@ -3760,27 +3825,36 @@ def _validate_software_application_claims_conn(
         same_claim = bool(prior and record_id == reviewed_existing_id
                           and host_key == ('127.0.0.1' if str(prior.get('host') or '127.0.0.1').strip().lower() == 'localhost' else str(prior.get('host') or '127.0.0.1').strip().lower())
                           and port == int(prior.get('port') or 2442))
-        row = conn.execute(
+        candidates = conn.execute(
             """
-            SELECT name FROM js8_instances
+            SELECT * FROM js8_instances
              WHERE (CASE WHEN LOWER(TRIM(COALESCE(host, '127.0.0.1')))='localhost'
                          THEN '127.0.0.1' ELSE LOWER(TRIM(COALESCE(host, '127.0.0.1'))) END)=? AND port=?
                AND (enabled<>0 OR EXISTS (SELECT 1 FROM device_profiles d WHERE d.js8_instance_id=js8_instances.id))
-               AND (? IS NULL OR id<>?) LIMIT 1
+               AND (? IS NULL OR id<>?)
             """,
             (host_key, port, record_id, record_id),
-        ).fetchone()
-        if same_claim:
-            # Retained unassigned rows cannot veto review of an unchanged
-            # endpoint already owned by this radio. Another radio still can.
-            row = conn.execute('''SELECT j.name FROM js8_instances j
-                JOIN device_profiles d ON d.js8_instance_id=j.id
-                WHERE j.id<>? AND
-                (CASE WHEN LOWER(TRIM(COALESCE(j.host,'127.0.0.1')))='localhost' THEN '127.0.0.1'
-                 ELSE LOWER(TRIM(COALESCE(j.host,'127.0.0.1'))) END)=? AND j.port=? LIMIT 1''',
-                (record_id, host_key, port)).fetchone()
-        if row is not None:
-            raise ValueError(f"JS8Call TCP endpoint {host}:{port} is already used by {row[0]}.")
+        ).fetchall()
+        for candidate in candidates:
+            radios = conn.execute(
+                "SELECT enabled, runtime_active, use_js8call, control_backend FROM device_profiles WHERE js8_instance_id=?",
+                (candidate["id"],),
+            ).fetchall()
+            if radios:
+                owns_endpoint = any(radio["enabled"] and radio["runtime_active"]
+                                    and (radio["use_js8call"] or radio["control_backend"] == "js8call")
+                                    for radio in radios)
+            else:
+                owns_endpoint = not same_claim and (
+                    any(_coerce_text(candidate[field], "") for field in ("install_path", "profile_path", "rig_name"))
+                    or conn.execute(
+                        "SELECT 1 FROM software_instance_manifests WHERE family_key='js8call' AND application_system_key=?",
+                        (candidate["system_key"],),
+                    ).fetchone() is not None
+                )
+            if owns_endpoint:
+                raise ValueError(f"JS8Call TCP endpoint {host}:{port} is already used by {candidate['name']}. "
+                                 "Change the JS8Call host or port and save again.")
         return
     if family == "fast_light":
         selected_components = _fast_light_endpoint_components_conn(conn, payload, fast_light_evidence)
@@ -3832,8 +3906,9 @@ def _validate_software_application_claims_conn(
                      ELSE LOWER(TRIM(COALESCE(a.{host_column},'127.0.0.1'))) END)=? AND a.{port_column}=?''',
                     (record_id, host_key, port)).fetchall()
             for candidate in row:
-                if label.lower() in _fast_light_endpoint_components_conn(conn, dict(candidate)):
-                    raise ValueError(f"{label} endpoint {host}:{port} is already used by {candidate['name']}.")
+                if label.lower() in _fast_light_endpoint_components_conn(conn, dict(candidate), existing_claim=True):
+                    raise ValueError(f"{label} endpoint {host}:{port} is already used by {candidate['name']}. "
+                                     f"Change the {label} host or port and save again.")
         return
     if family == "varac":
         for label, column, value in (
@@ -3860,7 +3935,8 @@ def _validate_software_application_claims_conn(
                 (path, record_id, record_id),
             ).fetchone()
             if row is not None:
-                raise ValueError(f"{label} is already assigned to {row[0]}.")
+                raise ValueError(f"{label} is already assigned to {row[0]}. "
+                                 "Choose a different path or review the owner in Software → VarAC → Manage instances.")
 
 
 def _software_instance_manifest_row(row: Mapping[str, Any]) -> Dict[str, Any]:
@@ -4010,17 +4086,16 @@ def _save_software_instance_manifest_conn(
         raise ValueError("The linked application instance does not exist.")
 
     existing = []
+    owner_names = {}
     for row in _list_software_instance_manifests_conn(conn):
-        candidate = manifest_from_mapping(row)
-        candidate_table = {
-            "js8call": "js8_instances",
-            "fast_light": "fast_light_configs",
-            "varac": "varac_nodes",
-        }[candidate.family_key]
+        family = _coerce_text(row["family_key"], "").casefold()
+        if family not in _SOFTWARE_INSTANCE_ASSIGNMENTS:
+            continue
+        link_column, candidate_table, _label = _SOFTWARE_INSTANCE_ASSIGNMENTS[family]
         candidate_owner = _record_by_system_key(
             conn,
             candidate_table,
-            candidate.application_system_key,
+            _coerce_text(row["application_system_key"], ""),
         )
         if candidate_owner is None:
             # Interrupted saves from older builds can leave FIO-only manifest
@@ -4030,16 +4105,27 @@ def _save_software_instance_manifest_conn(
             # recovery transaction.
             continue
         if not int(candidate_owner.get('enabled', 1) or 0):
-            link_column = _SOFTWARE_INSTANCE_ASSIGNMENTS[candidate.family_key][0]
             if conn.execute(f'SELECT 1 FROM device_profiles WHERE {link_column}=? LIMIT 1',
                             (candidate_owner['id'],)).fetchone() is None:
                 # Retired unassigned evidence remains available but cannot
                 # reserve an endpoint against an explicit reviewed assignment.
                 continue
+        candidate = manifest_from_mapping(row)
+        if candidate.family_key in {'fast_light', 'js8call'}:
+            radios = conn.execute(f'SELECT enabled, runtime_active FROM device_profiles WHERE {link_column}=?',
+                                  (candidate_owner['id'],)).fetchall()
+            if radios and not any(radio['enabled'] and radio['runtime_active'] for radio in radios):
+                candidate = replace(candidate, ports=())
         existing.append(candidate)
+        owner_names[candidate.instance_key] = candidate_owner["name"]
     conflicts = find_manifest_conflicts(manifest, existing)
     if conflicts:
-        raise ValueError(conflicts[0].message)
+        conflict = conflicts[0]
+        owner = owner_names.get(conflict.other_instance_key)
+        if conflict.code in {"endpoint_collision", "resource_collision"} and owner:
+            raise ValueError(f"{conflict.message} Owner: {owner}. "
+                             "Change the conflicting setting or review the owner under Software → Manage instances.")
+        raise ValueError(conflict.message)
 
     record = manifest_to_record(manifest)
     now_iso = _utc_now_iso()
@@ -4408,6 +4494,61 @@ def _activate_software_application_conn(
         (now_iso, family, str(application.get("system_key", "") or ""), _UNASSIGNED_SOFTWARE_SUMMARY),
     )
     return _record_by_id(conn, application_table, int(application_id)) or application
+
+
+def _validate_radio_endpoint_activation_conn(conn, device):
+    """Check saved endpoints before a stopped radio starts using them again."""
+    if not (device.get("fast_light_config_id") or device.get("js8_instance_id")):
+        return
+
+    def saved_ports(family, table, app_id):
+        row = _record_by_id(conn, table, app_id)
+        if row:
+            for manifest in conn.execute(
+                "SELECT * FROM software_instance_manifests WHERE family_key=? AND application_system_key=?",
+                (family, row["system_key"]),
+            ):
+                yield from manifest_from_mapping(dict(manifest)).ports
+
+    def endpoints(profile):
+        for component, default_port in (("flrig", 12345), ("fldigi", 7362)):
+            selected = profile.get(f"use_{component}") or (
+                component == "flrig" and profile.get("control_backend") == "flrig"
+            )
+            # A bare radio shell has no saved endpoint to reclaim.
+            if selected and profile.get(f"{component}_port"):
+                host = _coerce_text(profile.get(f"{component}_host"), "127.0.0.1")
+                yield EndpointClaim({"flrig": "FLRig", "fldigi": "FLDigi"}[component], "tcp", host, _coerce_int(
+                    profile[f"{component}_port"], default_port
+                ))
+        if profile.get("fast_light_config_id") and profile.get("use_flamp") and profile.get("use_fldigi"):
+            for claim in saved_ports("fast_light", "fast_light_configs", profile["fast_light_config_id"]):
+                if "arq" in claim.name.casefold():
+                    yield claim
+        if profile.get("js8_instance_id") and (profile.get("use_js8call") or profile.get("control_backend") == "js8call"):
+            yield EndpointClaim("JS8Call", "tcp", profile.get("js8_host") or "127.0.0.1", profile["js8_port"])
+            for claim in saved_ports("js8call", "js8_instances", profile["js8_instance_id"]):
+                if claim.protocol == "udp":
+                    yield EndpointClaim("JS8Call UDP", claim.protocol, claim.host, claim.port)
+
+    owner = _resolve_device_profile_links_conn(conn, device)
+    claims = {claim.collision_key: claim for claim in endpoints(owner)
+              if claim.name.startswith("JS8Call") or owner.get("fast_light_config_id")}
+    if not claims:
+        return
+    for row in conn.execute("SELECT * FROM device_profiles WHERE enabled=1 AND runtime_active=1 AND id<>?",
+                            (device.get("id") or 0,)):
+        other = _resolve_device_profile_links_conn(conn, dict(row))
+        for active in endpoints(other):
+            claim = claims.get(active.collision_key)
+            if claim:
+                repair = (
+                    f"Open Fast Light setup for {device['name']} and use Add/Replace instance to change its ARQ port."
+                    if "arq" in claim.name.casefold()
+                    else f"Open Edit Apps for {device['name']} and change its {claim.name} host or port."
+                )
+                raise ValueError(f"{claim.name} endpoint {claim.host}:{claim.port} is already used by {other['name']}. "
+                                 f"{repair} Then choose Use Radio again.")
 
 
 def _save_operating_profile_conn(conn: sqlite3.Connection, values: Mapping[str, Any]) -> Dict[str, Any]:
@@ -5025,12 +5166,28 @@ def _ensure_effective_assignment_for_device(conn: sqlite3.Connection, device_id:
 
 def _resolve_device_profile_links_conn(conn: sqlite3.Connection, profile: Mapping[str, Any]) -> Dict[str, Any]:
     data = dict(profile)
+    spotter_rows = conn.execute(
+        "SELECT instance_key,path_override,readiness_json,enabled FROM radio_launch_bundle_items "
+        "WHERE radio_profile_id=? AND app_name='JS8Spotter' ORDER BY instance_key",
+        (data.get("id"),),
+    ).fetchall()
+    spotter_token = []
+    for row in spotter_rows:
+        try:
+            readiness = json.loads(row[2] or '{}')
+        except (ValueError, TypeError):
+            readiness = {}
+        executable = readiness.get('executable') if isinstance(readiness, dict) else None
+        spotter_token.append((str(row[0]), str(row[1] or ''), str(executable or '')))
+    data['_external_spotter_launch_token'] = tuple(spotter_token)
     js8_instance_id = _coerce_optional_int(data.get("js8_instance_id"))
     if js8_instance_id is not None:
         js8_row = _record_by_id(conn, "js8_instances", int(js8_instance_id))
         if js8_row:
             data["js8_instance_system_key"] = _coerce_text(js8_row.get("system_key", ""), "")
             data["js8_instance_name"] = _coerce_text(js8_row.get("name", ""), "")
+            data["saved_js8_host"] = js8_row.get("host")
+            data["saved_js8_port"] = js8_row.get("port")
             data["js8_host"] = _coerce_text(js8_row.get("host", ""), "127.0.0.1") or "127.0.0.1"
             data["js8_port"] = _coerce_optional_int(js8_row.get("port"), 2442)
             data["js8_offset_hz"] = _coerce_optional_int(js8_row.get("offset_hz"), 0)
@@ -5057,10 +5214,34 @@ def _resolve_device_profile_links_conn(conn: sqlite3.Connection, profile: Mappin
             if _coerce_text(data.get("control_backend", ""), "").lower() == "js8call":
                 data["launch_path"] = data["js8_install_path"]
 
+    identity = conn.execute(
+        "SELECT record_json FROM radio_software_identity_records "
+        "WHERE radio_profile_id=? AND family_key='external_js8spotter'",
+        (data.get("id"),),
+    ).fetchone()
+    if identity:
+        try:
+            record = json.loads(identity[0])
+            component = next(
+                (item for item in record.get("components", ())
+                 if item.get("component_id") == "external-js8spotter"), None
+            )
+            if component is not None:
+                data["spotter_launch_path"] = str((component.get("argv") or [""])[0] or "")
+        except (TypeError, ValueError, AttributeError):
+            pass
+    if js8_instance_id is None and "spotter_launch_path" not in data:
+        active = [row for row in spotter_rows if row[3]]
+        selected = active[0] if len(active) == 1 else spotter_rows[0] if len(spotter_rows) == 1 else None
+        if selected is not None:
+            data["spotter_launch_path"] = str(selected[1] or "")
+
     fast_light_config_id = _coerce_optional_int(data.get("fast_light_config_id"))
     if fast_light_config_id is not None:
         fast_light_row = _record_by_id(conn, "fast_light_configs", int(fast_light_config_id))
         if fast_light_row:
+            data["saved_flrig_host"] = fast_light_row.get("flrig_host")
+            data["saved_flrig_port"] = fast_light_row.get("flrig_port")
             data["flrig_host"] = _coerce_text(fast_light_row.get("flrig_host", ""), "127.0.0.1") or "127.0.0.1"
             data["flrig_port"] = _coerce_optional_int(fast_light_row.get("flrig_port"), 12345)
             data["fldigi_host"] = _coerce_text(
@@ -5077,8 +5258,32 @@ def _resolve_device_profile_links_conn(conn: sqlite3.Connection, profile: Mappin
 
     varac_node_id = _coerce_optional_int(data.get("varac_node_id"))
     if varac_node_id is not None:
-        varac_row = _record_by_id(conn, "varac_nodes", int(varac_node_id))
+        # Resolve cluster ownership with the saved node in the same read. Only
+        # an unambiguous enabled membership can authorize a shared database.
+        varac_row = _fetchone_dict(conn.execute(
+            """
+            SELECT n.*, c.id AS launch_cluster_id, m.instance_number AS launch_cluster_instance,
+                   c.shared_db_path AS launch_cluster_db_path
+              FROM varac_nodes n
+         LEFT JOIN varac_cluster_members m
+                ON m.device_profile_id = :radio_id
+               AND m.cluster_id = (
+                   SELECT MIN(cluster_id) FROM varac_cluster_members
+                    WHERE device_profile_id = :radio_id AND enabled = 1
+                   HAVING COUNT(*) = 1
+               )
+         LEFT JOIN varac_clusters c ON c.id = m.cluster_id
+             WHERE n.id = :node_id
+            """,
+            {"radio_id": data.get("id"), "node_id": varac_node_id},
+        ))
         if varac_row:
+            if varac_row["launch_cluster_id"] is not None:
+                data["varac_launch_cluster"] = {
+                    "id": varac_row["launch_cluster_id"],
+                    "instance_number": varac_row["launch_cluster_instance"],
+                    "shared_db_path": varac_row["launch_cluster_db_path"],
+                }
             if not _coerce_text(data.get("varac_install_path", ""), ""):
                 data["varac_install_path"] = _coerce_text(varac_row.get("install_path", ""), "")
             if not _coerce_text(data.get("varac_db_path", ""), ""):
@@ -5361,6 +5566,11 @@ def _legacy_settings_projection_from_device(
         device_profile.get("fldigi_prompt_interval", DEFAULT_TIMER_PROMPT_INTERVAL),
         DEFAULT_TIMER_PROMPT_INTERVAL,
     )
+    updates["fldigi_quiet_minutes"] = _normalize_fldigi_quiet_minutes(device_profile.get("fldigi_quiet_minutes", 5))
+    for key, choices, default in (("fldigi_rx_clear_hours", (0, 3, 6, 9, 12, 24, 48), 0),
+                                  ("fldigi_rx_clear_before_net", (0, 1), 0),
+                                  ("fldigi_rx_clear_lead_minutes", (5, 10, 15), 5)):
+        updates[key] = _normalize_rx_clear_value(device_profile.get(key, default), choices, default)
     updates["js8_enforcement_mode"] = _coerce_text(
         device_profile.get("js8_enforcement_mode", DEFAULT_TIMER_ENFORCEMENT_MODE),
         DEFAULT_TIMER_ENFORCEMENT_MODE,
@@ -5827,6 +6037,7 @@ def _schedule_row_ref(row: Mapping[str, Any], *, source_table: str, source: str)
         "fldigi_mode",
         "fldigi_offset",
         "fldigi_tuning_json",
+        "tx_coordination_js8",
         "resource_id",
         "target_scope",
         "target_device_profile_id",
@@ -6075,8 +6286,7 @@ def _normalize_software_roles(value: Optional[Iterable[str]]) -> tuple[tuple[str
 
 
 def multi_rig_guardrail_warnings(conn: sqlite3.Connection) -> tuple[str, ...]:
-    """Return text-formatted non-fatal warnings for compatibility callers."""
-    ensure_multi_radio_settings_schema(conn)
+    """Read warnings only; startup/administration owns schema assurance."""
     return format_multi_rig_guardrail_warnings(collect_multi_rig_guardrail_warnings(conn))
 
 
@@ -7471,6 +7681,13 @@ class MultiRadioStore:
                 ),
                 DEFAULT_TIMER_PROMPT_INTERVAL,
             ),
+            "fldigi_quiet_minutes": _normalize_fldigi_quiet_minutes(
+                payload.get("fldigi_quiet_minutes", (existing or {}).get("fldigi_quiet_minutes", 5))
+            ),
+            **{key: _normalize_rx_clear_value(payload.get(key, (existing or {}).get(key, default)), choices, default)
+               for key, choices, default in (("fldigi_rx_clear_hours", (0, 3, 6, 9, 12, 24, 48), 0),
+                                             ("fldigi_rx_clear_before_net", (0, 1), 0),
+                                             ("fldigi_rx_clear_lead_minutes", (5, 10, 15), 5))},
             "js8_enforcement_mode": _coerce_text(
                 payload.get(
                     "js8_enforcement_mode",
@@ -7585,6 +7802,12 @@ class MultiRadioStore:
                         _validate_assignment_plan_compatibility(record, operating)
                 elif record["runtime_active"]:
                     raise ValueError("Observer / SDR radios require receive-only operating models before activation.")
+        if existing and record["enabled"] and record["runtime_active"] and not (
+            existing["enabled"] and existing["runtime_active"]
+        ):
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            _validate_radio_endpoint_activation_conn(conn, {**record, "id": requested_id})
         columns = list(record.keys())
         if existing:
             assignments = ", ".join(f"{name}=?" for name in columns)
@@ -7644,6 +7867,8 @@ class MultiRadioStore:
         backend = _coerce_text(device.get("control_backend", "manual"), "manual").lower()
         if backend not in SUPPORTED_RUNTIME_CONTROL_BACKENDS:
             raise ValueError(f"Cannot activate backend until runtime support exists: {backend}")
+        if not deactivate_others and not device.get("runtime_active"):
+            _validate_radio_endpoint_activation_conn(conn, device)
         assignment = _effective_assignment_for_device(conn, int(device_profile_id))
         if not assignment:
             operating = _record_by_system_key(conn, "operating_profiles", DEFAULT_OPERATING_SYSTEM_KEY)
@@ -7686,6 +7911,8 @@ class MultiRadioStore:
         backend = _coerce_text(device.get("control_backend", "manual"), "manual").lower()
         if backend not in SUPPORTED_RUNTIME_CONTROL_BACKENDS:
             raise ValueError(f"Cannot activate backend until runtime support exists: {backend}")
+        if not device.get("runtime_active"):
+            _validate_radio_endpoint_activation_conn(conn, device)
         assignment = _effective_assignment_for_device(conn, int(device_profile_id))
         if not assignment:
             operating = _record_by_system_key(conn, "operating_profiles", DEFAULT_OPERATING_SYSTEM_KEY)
@@ -8575,6 +8802,13 @@ class MultiRadioStore:
                     for token in component.argv
                     if str(token).strip()
                 }
+                if record.family_key in {"js8call", "varac"}:
+                    # A wrapper can start the monitored executable indirectly.
+                    canonical_executable_tokens.update(
+                        str(component.readiness.get("process_executable") or "").strip()
+                        for component in record.components
+                        if component.component_id == record.family_key
+                    )
                 manifest_executable = str(manifest.get("executable_path") or "").strip()
                 if (
                     manifest_executable
@@ -10863,9 +11097,12 @@ class MultiRadioStore:
 
     def list_varac_clusters(self) -> List[Dict[str, Any]]:
         with self._connect() as conn:
-            ensure_multi_radio_settings_schema(conn)
-            _sync_derived_coordination_policies_conn(conn)
-            return _list_varac_clusters_conn(conn)
+            # A bound guided/read transaction bypasses _open_connection's
+            # readiness check. Preserve assurance on that exact connection.
+            if getattr(self._transaction_local, "connection", None) is not None:
+                ensure_multi_radio_settings_schema(conn)
+            _sync_derived_coordination_policies_conn(conn, schema_ready=True)
+            return _list_varac_clusters_conn(conn, schema_ready=True)
 
     def list_varac_cluster_members(
         self,
@@ -10874,10 +11111,13 @@ class MultiRadioStore:
         device_profile_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         with self._connect() as conn:
-            ensure_multi_radio_settings_schema(conn)
-            _sync_derived_coordination_policies_conn(conn)
+            # A bound guided/read transaction bypasses _open_connection's
+            # readiness check. Preserve assurance on that exact connection.
+            if getattr(self._transaction_local, "connection", None) is not None:
+                ensure_multi_radio_settings_schema(conn)
+            _sync_derived_coordination_policies_conn(conn, schema_ready=True)
             return _list_varac_cluster_members_conn(
-                conn,
+                conn, schema_ready=True,
                 cluster_id=int(cluster_id) if cluster_id is not None else None,
                 device_profile_id=int(device_profile_id) if device_profile_id is not None else None,
             )
@@ -11865,12 +12105,7 @@ class MultiRadioStore:
                 (int(device_profile_id), int(device_profile_id)),
             )
             conn.execute("DELETE FROM device_profiles WHERE id=?", (int(device_profile_id),))
-            orphan_links = (
-                ("js8_instances", "js8_instance_id"),
-                ("fast_light_configs", "fast_light_config_id"),
-                ("varac_nodes", "varac_node_id"),
-            )
-            for table_name, device_column in orphan_links:
+            for family, (device_column, table_name, _label) in _SOFTWARE_INSTANCE_ASSIGNMENTS.items():
                 linked_id = int(device.get(device_column, 0) or 0)
                 if linked_id <= 0:
                     continue
@@ -11879,6 +12114,12 @@ class MultiRadioStore:
                     (linked_id,),
                 ).fetchone()[0]
                 if int(count or 0) == 0:
+                    orphan = _record_by_id(conn, table_name, linked_id)
+                    if orphan:
+                        conn.execute(
+                            "DELETE FROM software_instance_manifests WHERE family_key=? AND application_system_key=?",
+                            (family, orphan["system_key"]),
+                        )
                     conn.execute(f"DELETE FROM {table_name} WHERE id=?", (linked_id,))
             conn.commit()
             _sync_derived_coordination_policies_conn(conn)
@@ -11933,6 +12174,8 @@ class MultiRadioStore:
 
     def set_device_profile_runtime_active(self, device_profile_id: int, active: bool) -> Dict[str, Any]:
         with self._connect() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             device = _record_by_id(conn, "device_profiles", int(device_profile_id))
             if not device:
                 raise KeyError(f"Unknown device profile id: {device_profile_id}")
@@ -11946,6 +12189,8 @@ class MultiRadioStore:
                 backend = _coerce_text(device.get("control_backend", "manual"), "manual").lower()
                 if backend not in SUPPORTED_RUNTIME_CONTROL_BACKENDS:
                     raise ValueError(f"Cannot activate backend until runtime support exists: {backend}")
+                if not device.get("runtime_active"):
+                    _validate_radio_endpoint_activation_conn(conn, device)
                 if _coerce_text(device.get("device_class", "tx_rx"), "tx_rx").lower() == "observer":
                     assignment = _effective_assignment_for_device(conn, int(device_profile_id))
                     if not assignment:

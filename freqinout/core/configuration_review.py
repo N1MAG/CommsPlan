@@ -2,7 +2,7 @@
 from copy import deepcopy
 from freqinout.core.operator_radio_configuration import RADIO_FIELDS
 
-_CONTEXT = ('expected_identity_generation', 'expected_current_instance_id',
+_CONTEXT = ('expected_identity_generation', 'operator_identity_snapshot', 'expected_current_instance_id',
             'replacement_instance_id', 'operator_launch_snapshot', 'operator_draft_revision')
 
 

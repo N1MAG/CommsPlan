@@ -42,6 +42,8 @@ class ComposeStageRequest:
     source_id: str = ""
     metadata: tuple[tuple[str, str], ...] = ()
     generation: int = 0
+    sop_context: Mapping[str, object] | None = None
+    sop_recipient: str | None = None
 
 
 @dataclass(frozen=True)
@@ -208,6 +210,10 @@ def _publish_to_managed_bbs(
 
 def stage_compose_request(request: ComposeStageRequest) -> ComposeStageResult:
     """Stage one immutable request; safe to call from a non-GUI worker."""
+
+    if request.sop_context is not None:
+        from freqinout.core.sop_route_review import validate_handoff_context
+        validate_handoff_context(dict(request.sop_context), tool='nbems', target=request.sop_recipient)
 
     outputs: list[str] = []
     output_by_key: dict[str, Path] = {}

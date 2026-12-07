@@ -323,7 +323,7 @@ class SearchBriefWidget(QWidget):
             coverage = tuple(_value(result, "coverage", ()) or ())
             coverage_text = "; ".join(_text(part) for part in coverage[:8])
             self.status.setText(
-                f"Query: {query}\nScope: {scope}\n"
+                f"Query: {query or 'All matching traffic'}\nScope: {scope}\n"
                 + ("Results are limited. " if limited or self._truncated else "")
                 + "Reports may be unverified; review sources and coverage before drawing conclusions."
             )

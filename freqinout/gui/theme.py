@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from typing import TYPE_CHECKING, Dict, Tuple
 from functools import lru_cache
 
 from PySide6.QtCore import QEvent, QRectF, QSize, Qt
@@ -27,9 +27,41 @@ from PySide6.QtWidgets import (
     QWidget,
     QStyle,
     QStyleOptionButton,
+    QStyleOptionComboBox,
+    QStyleOptionFrame,
     QStyledItemDelegate,
     QStyleOptionViewItem,
 )
+
+if TYPE_CHECKING:
+    from freqinout.core.perf_metrics import PhaseTimings
+
+
+PLANNED_WINDOW_ROLE = Qt.UserRole + 47
+
+
+def draw_planned_window_outline(painter, rect, theme, widget=None, *, selected=False):
+    """Shared Now marker; selection remains the native filled treatment."""
+    style = widget.style() if widget is not None else QApplication.style()
+    width = max(1, style.pixelMetric(QStyle.PM_DefaultFrameWidth, None, widget))
+    color = contrast_text_for_background(theme['accent'], theme) if selected else theme['accent']
+    painter.save()
+    painter.setPen(QPen(QColor(color), width))
+    painter.drawRect(rect.adjusted(width, width, -width - 1, -width - 1))
+    painter.restore()
+
+
+class PlannedWindowDelegate(QStyledItemDelegate):
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option,index)
+        if index.data(PLANNED_WINDOW_ROLE):
+            option.text = '▶ Now · ' + option.text
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        if index.data(PLANNED_WINDOW_ROLE):
+            draw_planned_window_outline(painter, option.rect, active_app_theme(), option.widget,
+                                        selected=bool(option.state & QStyle.State_Selected))
 
 
 class CellControlDelegate(QStyledItemDelegate):
@@ -55,11 +87,18 @@ class ThemedItemCheckDelegate(QStyledItemDelegate):
     The check column accepts a left click or Space and uses shared theme tokens.
     """
 
+    def __init__(self, parent=None, *, text_beside=False):
+        super().__init__(parent)
+        self.text_beside = text_beside
+
     def paint(self, painter, option, index):
         state = index.data(Qt.CheckStateRole)
         content = QStyleOptionViewItem(option)
         self.initStyleOption(content, index)
         content.features &= ~QStyleOptionViewItem.HasCheckIndicator
+        edge = min(option.fontMetrics.height(), option.rect.height() - 4)
+        if self.text_beside and state is not None:
+            content.rect = content.rect.adjusted(max(0, edge) + 10, 0, 0, 0)
         style = content.widget.style() if content.widget is not None else QApplication.style()
         style.drawControl(QStyle.CE_ItemViewItem, content, painter, content.widget)
         if state is None or not index.flags() & Qt.ItemIsUserCheckable:
@@ -68,7 +107,8 @@ class ThemedItemCheckDelegate(QStyledItemDelegate):
         edge = min(option.fontMetrics.height(), option.rect.height() - 4)
         if edge <= 0:
             return
-        rect = QRectF(option.rect.center().x() - edge / 2, option.rect.center().y() - edge / 2, edge, edge)
+        x = option.rect.left() + 4 if self.text_beside else option.rect.center().x() - edge / 2
+        rect = QRectF(x, option.rect.center().y() - edge / 2, edge, edge)
         value = state.value if hasattr(state, "value") else state
         checked = value == Qt.Checked.value
         partial = value == Qt.PartiallyChecked.value
@@ -426,6 +466,17 @@ def fit_text_action_button(button: QAbstractButton) -> None:
     button.setMinimumHeight(max(button_height_for_font(button), button.sizeHint().height()))
 
 
+def reference_readout_font(widget: QWidget) -> QFont:
+    """Prominent read-only value, derived from the current application font."""
+    font = QFont(QApplication.font(widget))
+    if font.pointSizeF() > 0:
+        font.setPointSizeF(font.pointSizeF() * 2.0)
+    elif font.pixelSize() > 0:
+        font.setPixelSize(round(font.pixelSize() * 2.0))
+    font.setWeight(QFont.Bold)
+    return font
+
+
 def font_css(font: QFont) -> str:
     parts: list[str] = []
     try:
@@ -466,6 +517,16 @@ def status_chip_style(theme: Dict[str, str], font_metrics) -> str:
         "} QFrame#statusChip QToolButton:hover {"
         f"color:{theme['accent']}; text-decoration:underline;"
         "}"
+    )
+
+
+def navigation_button_style(role: str, theme: Dict[str, str], *, current: bool = False) -> str:
+    """Reserve a stable selected-workspace edge, independent of attention color."""
+    edge = theme['accent'] if current else 'transparent'
+    return button_style(role, theme) + (
+        'QPushButton, QToolButton {'
+        f' border-left: 4px solid {edge};'
+        '}'
     )
 
 
@@ -551,6 +612,16 @@ def button_style(role: str, theme: Dict[str, str]) -> str:
         disabled_fg=disabled_fg,
         disabled_border=border,
     )
+
+
+def station_dashboard_chip_style(theme: Dict[str, str], role: str = "muted") -> str:
+    """Shared quiet status button; semantics remain visible in symbol/tooltips."""
+    color = theme.get(role, theme["text_muted"])
+    return (f"QPushButton {{ color:{color}; background:{theme['surface']}; border:1px solid {color};"
+            " border-radius:12px; padding:5px 10px; font-weight:600; }"
+            f"QPushButton:hover {{ background:{theme['surface_alt']}; }}"
+            f"QPushButton:focus {{ border:2px solid {theme['accent']}; }}"
+            f"QPushButton:checked {{ background:{theme['surface_alt']}; }}")
 
 
 def station_control_card_style(theme: Dict[str, str], *, selected: bool = False) -> str:
@@ -836,19 +907,51 @@ def _combo_box_text_width(combo: QComboBox) -> Tuple[int, int]:
     return longest_width, len(longest_text)
 
 
+def control_width_for_text(widget: QWidget, text: str) -> int:
+    """Natural selected-text width, including native input chrome and padding.
+
+    Unlike catalog-wide combo fitting this does not inspect unselected choices
+    or mutate geometry. Useful for compact, content-sized filter controls.
+    """
+    metrics = widget.fontMetrics()
+    text_size = QSize(metrics.horizontalAdvance(str(text)), metrics.height())
+    if isinstance(widget, QComboBox):
+        option = QStyleOptionComboBox()
+        widget.initStyleOption(option)
+        if widget.isEditable() and widget.lineEdit() is not None:
+            # The embedded editor has its own stylesheet/frame/text padding,
+            # in addition to the combo's arrow and outer chrome.
+            text_size.setWidth(control_width_for_text(widget.lineEdit(), text))
+        size = widget.style().sizeFromContents(QStyle.CT_ComboBox, option, text_size, widget)
+    else:
+        option = QStyleOptionFrame()
+        option.initFrom(widget)
+        size = widget.style().sizeFromContents(QStyle.CT_LineEdit, option, text_size, widget)
+        if isinstance(widget, QLineEdit):
+            margins = widget.textMargins()
+            size.setWidth(size.width() + margins.left() + margins.right())
+    # Leave a small font-derived editing/caret allowance after the last glyph.
+    return max(1, size.width() + metrics.horizontalAdvance('  '))
+
+
 def fit_combo_box_to_contents(combo: QComboBox) -> None:
     try:
         if combo is None or combo.property("fio_no_auto_fit"):
             return
         if combo.count() <= 0 and not combo.currentText():
             return
-        combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        policy = QComboBox.AdjustToMinimumContentsLengthWithIcon
+        if combo.sizeAdjustPolicy() != policy:
+            combo.setSizeAdjustPolicy(policy)
         text_width, text_len = _combo_box_text_width(combo)
         closed_width = min(max(text_width + 48, 76), 360)
         popup_width = min(max(text_width + 64, closed_width), 520)
         if combo.maximumWidth() > combo.minimumWidth() and combo.minimumWidth() < closed_width:
             combo.setMinimumWidth(closed_width)
-        combo.setMinimumContentsLength(min(max(combo.minimumContentsLength(), text_len), 34))
+        minimum_length = combo.minimumContentsLength()
+        fitted_length = min(max(minimum_length, text_len), 34)
+        if fitted_length != minimum_length:
+            combo.setMinimumContentsLength(fitted_length)
         view = combo.view()
         if view is not None and view.minimumWidth() < popup_width:
             view.setMinimumWidth(popup_width)
@@ -1107,7 +1210,8 @@ def _apply_item_view_font_geometry(widget: QAbstractItemView) -> None:
     try:
         vertical_header = widget.verticalHeader() if isinstance(widget, QTableView) else None
         if vertical_header is not None:
-            vertical_header.setMinimumSectionSize(max(vertical_header.minimumSectionSize(), row_h))
+            if vertical_header.minimumSectionSize() < row_h:
+                vertical_header.setMinimumSectionSize(row_h)
             if vertical_header.defaultSectionSize() < row_h:
                 vertical_header.setDefaultSectionSize(row_h)
     except Exception:
@@ -1117,9 +1221,8 @@ def _apply_item_view_font_geometry(widget: QAbstractItemView) -> None:
         if isinstance(horizontal_header, QHeaderView):
             header_h = font_derived_widget_height(horizontal_header, vertical_padding=10, floor=28)
             _raise_widget_height_to_font(horizontal_header, header_h)
-            horizontal_header.setMinimumSectionSize(
-                max(horizontal_header.minimumSectionSize(), header_h)
-            )
+            if horizontal_header.minimumSectionSize() < header_h:
+                horizontal_header.setMinimumSectionSize(header_h)
     except Exception:
         pass
 
@@ -1137,6 +1240,10 @@ def apply_text_size_accessibility_guards(root, *, include_widths: bool = True) -
         if isinstance(widget, QAbstractItemView):
             _apply_item_view_font_geometry(widget)
         if isinstance(widget, QTabBar) and widget.count() > 0:
+            # The stylesheet owns the tab/pane border. Cocoa's native base
+            # otherwise paints an opaque strip beyond the final tab.
+            if widget.drawBase():
+                widget.setDrawBase(False)
             _raise_widget_height_to_font(
                 widget,
                 font_derived_widget_height(widget, vertical_padding=12, floor=32),
@@ -1261,6 +1368,9 @@ def app_stylesheet(theme: Dict[str, str]) -> str:
         f" background-color: {theme['bg']};"
         " top: -1px;"
         "}"
+        "QTabBar {"
+        f" background-color: {theme['bg']};"
+        "}"
         "QTabBar::tab {"
         f" background-color: {theme['surface_alt']};"
         f" color: {theme['text']};"
@@ -1371,24 +1481,52 @@ def app_stylesheet(theme: Dict[str, str]) -> str:
     )
 
 
-def apply_app_theme(app, theme: Dict[str, str], *, ui_text_scale: float = 1.00) -> None:
+def _fit_application_controls(app, phase_timings: PhaseTimings | None) -> None:
+    fit_existing_combo_boxes(app)
+    if phase_timings is not None:
+        phase_timings.mark("global_combo_fit")
+    apply_text_size_accessibility_guards(app, include_widths=False)
+    if phase_timings is not None:
+        phase_timings.mark("global_accessibility")
+
+
+def apply_app_theme(
+    app, theme: Dict[str, str], *, ui_text_scale: float = 1.00, reuse_global: bool = False,
+    phase_timings: PhaseTimings | None = None,
+) -> None:
     global _APP_BASE_FONT
     if app is None:
         return
-    app.setProperty("fio_active_theme", dict(theme))
-    if _APP_BASE_FONT is None:
-        _APP_BASE_FONT = QFont(app.font())
-    scaled_font = QFont(_APP_BASE_FONT)
     try:
         scale = float(ui_text_scale)
     except Exception:
         scale = 1.00
     scale = min(1.25, max(1.00, scale))
+    previous = getattr(app, "_fio_applied_global_appearance", None)
+    if reuse_global and previous is not None:
+        applied_theme, applied_scale, applied_font, applied_palette, applied_stylesheet = previous
+        if (
+            dict(theme) == applied_theme and scale == applied_scale
+            and app.font() == applied_font and app.palette() == applied_palette
+            and app.styleSheet() == applied_stylesheet
+            and app.property("fio_active_theme") == applied_theme
+        ):
+            _fit_application_controls(app, phase_timings)
+            return
+    if app.property("fio_active_theme") != dict(theme):
+        app.setProperty("fio_active_theme", dict(theme))
+    if _APP_BASE_FONT is None:
+        _APP_BASE_FONT = QFont(app.font())
+    scaled_font = QFont(_APP_BASE_FONT)
     if scaled_font.pointSizeF() > 0:
         scaled_font.setPointSizeF(max(6.0, scaled_font.pointSizeF() * scale))
     elif scaled_font.pixelSize() > 0:
         scaled_font.setPixelSize(max(8, int(round(scaled_font.pixelSize() * scale))))
-    app.setFont(scaled_font)
+    font_changed = app.font() != scaled_font
+    if font_changed:
+        app.setFont(scaled_font)
+    if phase_timings is not None:
+        phase_timings.mark("global_font")
     pal = QPalette()
     pal.setColor(QPalette.Window, qcolor(theme["bg"]))
     pal.setColor(QPalette.WindowText, qcolor(theme["text"]))
@@ -1407,10 +1545,28 @@ def apply_app_theme(app, theme: Dict[str, str], *, ui_text_scale: float = 1.00) 
     pal.setColor(QPalette.Disabled, QPalette.ButtonText, qcolor(theme["text_muted"]))
     pal.setColor(QPalette.Disabled, QPalette.Base, qcolor(theme["surface_alt"]))
     pal.setColor(QPalette.Disabled, QPalette.Button, qcolor(theme["surface_alt"]))
-    app.setPalette(pal)
-    app.setStyleSheet(app_stylesheet(theme))
-    fit_existing_combo_boxes(app)
-    apply_text_size_accessibility_guards(app, include_widths=False)
+    if app.palette() != pal:
+        app.setPalette(pal)
+    if phase_timings is not None:
+        phase_timings.mark("global_palette")
+    stylesheet = app_stylesheet(theme)
+    # Qt repolishes the complete widget tree even for an identical stylesheet.
+    # Styled widgets follow setFont() once propagation is enabled before app
+    # construction. Apps initialized without it still need the repolish.
+    startup_font_propagation = (
+        getattr(app, "_fio_stylesheet_font_propagation", False)
+        and app.testAttribute(Qt.AA_UseStyleSheetPropagationInWidgetStyles)
+    )
+    if app.styleSheet() != stylesheet or (font_changed and not startup_font_propagation):
+        from freqinout.gui.scrollable_form_wheel import stylesheet_wheel_filter_pause
+        with stylesheet_wheel_filter_pause(app):
+            app.setStyleSheet(stylesheet)
+    if phase_timings is not None:
+        phase_timings.mark("global_stylesheet")
+    app._fio_applied_global_appearance = (
+        dict(theme), scale, QFont(app.font()), QPalette(app.palette()), app.styleSheet(),
+    )
+    _fit_application_controls(app, phase_timings)
 
 
 # Shared compact operational controls: theme-owned, cache-only and DPI-aware.
@@ -1509,6 +1665,17 @@ def _cached_control_icon(name: str, color: str, size: int, dpr: float):
     elif name in {"sliders-horizontal", "sliders", "policy"}:
         line(4, 7, 20, 7); line(4, 12, 20, 12); line(4, 17, 20, 17)
         painter.drawEllipse(QRectF(8, 5, 4, 4)); painter.drawEllipse(QRectF(14, 10, 4, 4)); painter.drawEllipse(QRectF(6, 15, 4, 4))
+    elif name == "net-control":
+        # Same antenna geometry as assets/icons/navigation/net-control.svg,
+        # rendered through the shared semantic-color/DPR cache (no file I/O).
+        from PySide6.QtCore import QByteArray
+        from PySide6.QtSvg import QSvgRenderer
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+               f'<g fill="none" stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+               '<path d="M8 17h8M10 21h4M12 17V8"/><circle cx="12" cy="6" r="2"/>'
+               '<path d="M7.2 3.2a4 4 0 0 0 0 5.6M16.8 3.2a4 4 0 0 1 0 5.6M4.4 1a7 7 0 0 0 0 10M19.6 1a7 7 0 0 1 0 10"/>'
+               '</g></svg>')
+        QSvgRenderer(QByteArray(svg.encode())).render(painter, QRectF(0, 0, 24, 24))
     elif name in {"headset", "headphones", "net"}:
         painter.drawArc(QRectF(4, 3, 16, 16), 0, 180 * 16)
         line(4, 12, 4, 17); line(20, 12, 20, 17)

@@ -1,0 +1,7 @@
+Qt for Python 6.12.1 and Qt 6.12.1
+
+Released source:
+https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.1-src/
+https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/
+
+The CommsPlan macOS runtime uses unmodified released sources and the LGPL/GPL license options identified by the upstream packages. License texts and applicable exceptions are included here. Including the commercial-license reference does not grant a commercial Qt license.

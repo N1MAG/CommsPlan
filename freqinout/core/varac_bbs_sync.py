@@ -124,7 +124,7 @@ def save_station_access(store, policy, limit_access):
     p = normalize_access_policy(policy)
     calls = effective_callsigns(p)
     if limit_access and not calls:
-        raise ValueError("Choose at least one allowed callsign before limiting native BBS connections")
+        raise ValueError("Choose at least one allowed callsign before limiting native BBS access")
     with connect_sqlite(store.db_path) as conn, conn:
         for key, value in {
             "station_allowed_callsigns": ",".join(calls),

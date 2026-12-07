@@ -414,12 +414,16 @@ def _truthy(value: object) -> bool:
 
 def compact_card_next_text(*, group: str, band: str, frequency: str,
                            current_group: str, current_band: str,
-                           minutes: object, held: bool = False) -> str:
+                           minutes: object, held: bool = False,
+                           same_frequency: bool = False, changed_mode: str = "") -> str:
     """Short card summary; retain a changed group or same-band dial distinction."""
     changed_group = _clean_text(group) if _clean_text(group).casefold() != _clean_text(current_group).casefold() else ""
-    destination = (_clean_text(frequency) if _clean_text(band).upper() == _clean_text(current_band).upper()
-                   and frequency else _clean_text(band))
-    label = " ".join(part for part in (changed_group, destination) if part) or _clean_text(group, "destination")
+    destination = " ".join(filter(None, (changed_group, _clean_text(changed_mode) if same_frequency else "")))
+    if not same_frequency:
+        dial = (_clean_text(frequency) if _clean_text(band).upper() == _clean_text(current_band).upper()
+                and frequency else _clean_text(band))
+        destination = " ".join(filter(None, (destination, dial)))
+    label = destination or ("Same frequency" if same_frequency else _clean_text(group, "destination"))
     count = _duration_minutes(minutes)
     timing = "now" if count == 0 else _duration_text(count) if count is not None and count > 0 else ""
     return ("Planned: " if held else "Next: ") + label + (" · " + timing if timing else "")

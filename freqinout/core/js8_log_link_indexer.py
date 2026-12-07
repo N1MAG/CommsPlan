@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import datetime
 import json
 import re
@@ -13,6 +14,7 @@ from freqinout.core.logger import log
 from freqinout.core.operating_group_frequency import normalize_frequency_hz, resolve_operating_group_frequency
 from freqinout.core.operator_activity import ensure_js8_callsign_stats, record_js8_activity_batch
 from freqinout.core.settings_manager import SettingsManager
+from freqinout.core.sqlite_utils import connect_sqlite_readonly
 
 
 # JS8 log ingestion for SettingsTab "Load JS8 Traffic"
@@ -141,9 +143,7 @@ class JS8LogLinkIndexer:
 
     def _maybe_capture_group_grid(self, line: str) -> None:
         """
-        Capture group/grid info from group messages ending with '%} ♢' and upsert into operator_checkins.
-        Example:
-        N7SHM: @AMRRON  ,DN28HH,5,...,{F%} ♢
+        Capture complete direct station GRID replies, not report-area fields.
         """
         if "GRID?" in line.upper() or "..." in line:
             return
@@ -164,15 +164,9 @@ class JS8LogLinkIndexer:
         tokens = rest.strip().replace(",", " ").split()
         if not tokens:
             return
-        try:
-            idx = [t.upper() for t in tokens].index("GRID")
-        except ValueError:
-            return
-        if idx + 1 >= len(tokens):
-            return
-        grid = tokens[idx + 1].strip().upper()
-        if not grid or "?" in grid or not self._valid_grid(grid):
-            return
+        from freqinout.core.operator_location_evidence import station_grid_evidence
+        grid = station_grid_evidence(msg, callsign=origin)
+        if not grid:return
         grp = ""
         for t in tokens:
             if t.startswith("@"):
@@ -234,41 +228,20 @@ class JS8LogLinkIndexer:
         return op_grp or ""
 
     def _maybe_capture_geo_tokens(self, callsign: str, msg: str, freq_hz: Optional[float]) -> None:
-        cs = self._base_callsign(callsign)
+        from freqinout.core.operator_location_evidence import station_callsign
+        cs = station_callsign(callsign)
         text = (msg or "").strip()
         if not cs or not text:
             return
-        upper = text.upper()
-        if "*DE*" in upper:
-            return
-        if any(code in upper for code in ("F!107", "F!305", "F!307", "F!308", "F!701")):
-            return
-        if "GR[" not in upper and "ST[" not in upper and "," not in text:
-            return
-        state = ""
-        grid = ""
-        match = re.search(r"GR\[([A-R]{2}[0-9]{2}(?:[A-X]{2})?)\]", upper)
-        if match:
-            grid = match.group(1)
-        match = re.search(r"ST\[([A-Z]{2})\]", upper)
-        if match:
-            state = match.group(1)
-        if "," in text:
-            if not grid:
-                grid = self._parse_commstat_grid(upper)
-            if not state:
-                state = self._parse_commstat_state(upper)
-        if grid and not self._valid_grid(grid):
-            grid = ""
-        if state and not re.match(r"^[A-Z]{2}$", state):
-            state = ""
-        if not grid and not state:
-            return
+        from freqinout.core.operator_location_evidence import station_grid_evidence
+        grid = station_grid_evidence(text, callsign=cs)
+        if not grid:return
         group_name = self._extract_group_name(text, freq_hz)
-        self._update_operator_geo(cs, state, grid, group_name)
+        self._update_operator_geo(cs, "", grid, group_name)
 
     def _update_operator_geo(self, callsign: str, state: str, grid: str, group_name: str) -> None:
-        cs = self._base_callsign(callsign)
+        from freqinout.core.operator_location_evidence import station_callsign
+        cs = station_callsign(callsign)
         state = (state or "").strip().upper()
         grid = (grid or "").strip().upper()
         if not cs or (not state and not grid):
@@ -313,26 +286,10 @@ class JS8LogLinkIndexer:
                 )
             else:
                 old_state, old_grid, g1, g2, g3, gj, trusted = row
-                new_state = (old_state or "").strip().upper()
-                old_grid_norm = (old_grid or "").strip().upper()
-                has_group = bool((g1 or "").strip() or (g2 or "").strip() or (g3 or "").strip())
-                if not has_group and gj:
-                    try:
-                        parsed = json.loads(gj)
-                        if isinstance(parsed, list) and any(str(x).strip() for x in parsed):
-                            has_group = True
-                    except Exception:
-                        pass
-                if not (has_group and (new_state or old_grid_norm)) and state and state != new_state:
-                    new_state = state
-                new_grid = old_grid_norm
-                if grid:
-                    if not new_grid:
-                        new_grid = grid
-                    elif len(new_grid) == 4 and len(grid) == 6 and new_grid == grid[:4]:
-                        new_grid = grid
-                    elif len(new_grid) == 6 and len(grid) == 6 and grid != new_grid:
-                        new_grid = grid
+                new_state = old_state or ""
+                old_grid_norm = old_grid or ""
+                new_state = new_state or state
+                new_grid = old_grid_norm or grid
                 slots = [g1 or "", g2 or "", g3 or ""]
                 if group_name and group_name not in slots:
                     for idx, val in enumerate(slots):
@@ -386,7 +343,8 @@ class JS8LogLinkIndexer:
 
     def _upsert_operator_info(self, callsign: str, grid: str, group_val: str, ts: datetime.datetime) -> None:
         # Reuse js8call tab helpers not available here; implement lightweight upsert
-        cs = self._base_callsign(callsign)
+        from freqinout.core.operator_location_evidence import station_callsign
+        cs = station_callsign(callsign)
         if not cs:
             return
         ts_str = ts.astimezone(datetime.timezone.utc).isoformat()
@@ -423,7 +381,7 @@ class JS8LogLinkIndexer:
             else:
                 existing_grid, g1, g2, g3, gj, trusted = row
                 # Keep existing grid if already set; do not replace with new reports
-                final_grid = existing_grid.strip().upper() if existing_grid else grid
+                final_grid = existing_grid if existing_grid else grid
                 slots = [g1 or "", g2 or "", g3 or ""]
                 slot_set = {s.strip().upper() for s in slots if s}
                 merged = slot_set.copy()
@@ -580,6 +538,17 @@ class JS8LogLinkIndexer:
         return origin, dest, relay_via
 
     # -------- DB helpers -------- #
+    @staticmethod
+    def _file_positions(conn: sqlite3.Connection, directed_key: str, all_key: str) -> dict[str, int]:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='js8_link_file_positions'"
+        ).fetchone():
+            return {}
+        return dict(conn.execute(
+            "SELECT source_key, file_position FROM js8_link_file_positions WHERE source_key IN (?, ?)",
+            (directed_key, all_key),
+        ))
+
     def _ensure_table(self, conn: sqlite3.Connection) -> None:
         conn.execute(
             """
@@ -695,11 +664,6 @@ class JS8LogLinkIndexer:
         instance's checkpoint.
         """
         all_path = directed_path.parent / "ALL.TXT" if directed_path else None
-        directed_offset = 0
-        all_offset = 0
-        effective_since = since_ts
-        if effective_since is None:
-            effective_since = self._ensure_latest_ts(last_default=0.0)
         directed_offset_key = directed_offset_key or self._offset_key_for_path("js8_links_directed_offset", directed_path)
         all_offset_key = all_offset_key or self._offset_key_for_path("js8_links_all_offset", all_path)
         source_id_txt = str(source_id or "").strip()
@@ -709,14 +673,23 @@ class JS8LogLinkIndexer:
             directed_offset_key == "js8_links_directed_offset"
             and all_offset_key == "js8_links_all_offset"
         )
-        try:
-            directed_offset = int(self.settings.get(directed_offset_key, 0) or 0)
-        except Exception:
-            directed_offset = 0
-        try:
-            all_offset = int(self.settings.get(all_offset_key, 0) or 0)
-        except Exception:
-            all_offset = 0
+        saved_positions = {}
+        if self.db_path.is_file():
+            with closing(connect_sqlite_readonly(self.db_path)) as reader:
+                saved_positions = self._file_positions(reader, directed_offset_key, all_offset_key)
+
+        def initial_position(key: str) -> int:
+            if key in saved_positions:
+                return saved_positions[key]
+            # Upgrade from the existing per-source setting on the first run.
+            try:
+                return int(self.settings.get(key, 0) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        directed_offset = initial_position(directed_offset_key)
+        all_offset = initial_position(all_offset_key)
+        effective_since = since_ts
         if force_rebuild:
             directed_offset = 0
             all_offset = 0
@@ -727,6 +700,7 @@ class JS8LogLinkIndexer:
         # De-duplicate by ordered sender/recipient + band; reciprocal traffic stays separate.
         last_seen: Dict[str, float] = {}
         agg: Dict[tuple, Dict] = {}
+        read_positions: dict[str, int] = {}
 
         def handle_parsed(parsed: Optional[tuple]) -> None:
             if not parsed:
@@ -806,12 +780,9 @@ class JS8LogLinkIndexer:
                             self._maybe_capture_geo_tokens(origin, msg, freq_hz)
                         self._maybe_capture_group_grid(line)
                         handle_parsed(self._parse_directed_line(line))
-                    try:
-                        self.settings.set(directed_offset_key, int(last_pos))
-                    except Exception:
-                        pass
-            except Exception as e:
-                log.debug("JS8LogLinkIndexer: failed reading DIRECTED.TXT: %s", e)
+                    read_positions[directed_offset_key] = last_pos
+            except OSError as exc:
+                raise OSError(f"Could not read JS8Call DIRECTED.TXT: {exc}") from exc
 
         if all_path and all_path.exists():
             try:
@@ -848,69 +819,85 @@ class JS8LogLinkIndexer:
                             if origin and msg_part:
                                 self._maybe_capture_geo_tokens(origin, msg_part, freq_hz)
                         handle_parsed(self._parse_all_line(line))
-                    try:
-                        self.settings.set(all_offset_key, int(last_pos))
-                    except Exception:
-                        pass
-            except Exception as e:
-                log.debug("JS8LogLinkIndexer: failed reading ALL.TXT: %s", e)
+                    read_positions[all_offset_key] = last_pos
+            except OSError as exc:
+                raise OSError(f"Could not read JS8Call ALL.TXT: {exc}") from exc
 
-        if not agg:
+        if not agg and all(saved_positions.get(key) == value for key, value in read_positions.items()):
             return 0
+
+        payload = []
+        activity_rows = []
+        for key, entry in agg.items():
+            pair, band = key
+            origin, dest = pair
+            avg_snr = entry["snr_sum"] / entry["snr_count"] if entry["snr_count"] else None
+            activity_rows.append(
+                (origin, entry["last_ts"], band, entry.get("freq_hz"), source_id_txt, app_instance_id_txt, source_radio_id_txt)
+            )
+            activity_rows.append(
+                (dest, entry["last_ts"], band, entry.get("freq_hz"), source_id_txt, app_instance_id_txt, source_radio_id_txt)
+            )
+            payload.append(
+                (
+                    entry["last_ts"],
+                    origin,
+                    dest,
+                    avg_snr,
+                    band,
+                    entry.get("freq_hz"),
+                    source_id_txt,
+                    app_instance_id_txt,
+                    source_radio_id_txt,
+                    1 if entry.get("is_relay") else 0,
+                    entry.get("relay_via") or None,
+                    0,
+                )
+            )
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path)
         try:
-            self._ensure_table(conn)
-            payload = []
-            activity_rows = []
-            for key, entry in agg.items():
-                pair, band = key
-                origin, dest = pair
-                avg_snr = entry["snr_sum"] / entry["snr_count"] if entry["snr_count"] else None
-                activity_rows.append(
-                    (origin, entry["last_ts"], band, entry.get("freq_hz"), source_id_txt, app_instance_id_txt, source_radio_id_txt)
-                )
-                activity_rows.append(
-                    (dest, entry["last_ts"], band, entry.get("freq_hz"), source_id_txt, app_instance_id_txt, source_radio_id_txt)
-                )
-                payload.append(
-                    (
-                        entry["last_ts"],
-                        origin,
-                        dest,
-                        avg_snr,
-                        band,
-                        entry.get("freq_hz"),
-                        source_id_txt,
-                        app_instance_id_txt,
-                        source_radio_id_txt,
-                        1 if entry.get("is_relay") else 0,
-                        entry.get("relay_via") or None,
-                        0,
-                    )
-                )
-            # delete any existing rows for same pair+band to avoid duplicates
-            for key, _ in agg.items():
-                pair, band = key
-                origin, dest = pair
-                if source_id_txt:
-                    conn.execute(
-                        "DELETE FROM js8_links WHERE origin=? AND destination=? AND direction_known=1 AND IFNULL(band,'')=IFNULL(?,IFNULL(band,'')) AND IFNULL(source_id,'')=?",
-                        (origin, dest, band, source_id_txt),
-                    )
-                else:
-                    conn.execute(
-                        "DELETE FROM js8_links WHERE origin=? AND destination=? AND direction_known=1 AND IFNULL(band,'')=IFNULL(?,IFNULL(band,'')) AND IFNULL(source_id,'')=''",
-                        (origin, dest, band),
-                    )
+            if agg:
+                self._ensure_table(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            if self._file_positions(conn, directed_offset_key, all_offset_key) != saved_positions:
+                raise RuntimeError("JS8Call import position changed during the scan. Retry the import.")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS js8_link_file_positions ("
+                "source_key TEXT PRIMARY KEY, file_position INTEGER NOT NULL)"
+            )
+            conn.executemany(
+                "INSERT INTO js8_link_file_positions (source_key, file_position) VALUES (?, ?) "
+                "ON CONFLICT(source_key) DO UPDATE SET file_position=excluded.file_position "
+                "WHERE file_position != excluded.file_position",
+                read_positions.items(),
+            )
+            if not agg:
+                conn.commit()
+                return 0
+            # Late file entries can add links, but an older report must not
+            # replace a newer observation of the same link.
+            link_scope = (
+                "origin=? AND destination=? AND direction_known=1 "
+                "AND IFNULL(band,'')=IFNULL(?,IFNULL(band,'')) AND IFNULL(source_id,'')=?"
+            )
+            link_rows = []
+            for row in payload:
+                ts, origin, dest, _snr, band = row[:5]
+                identity = (origin, dest, band, source_id_txt)
+                latest_ts = conn.execute(f"SELECT MAX(ts) FROM js8_links WHERE {link_scope}", identity).fetchone()[0]
+                if latest_ts is not None and (ts is None or ts < latest_ts):
+                    continue
+                conn.execute(f"DELETE FROM js8_links WHERE {link_scope}", identity)
+                link_rows.append(row)
             conn.executemany(
                 """
                 INSERT INTO js8_links
                     (ts, origin, destination, snr, band, freq_hz, source_id, app_instance_id, source_radio_id, is_relay, relay_via, is_spotter, direction_known)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 """,
-                payload,
+                link_rows,
             )
             record_js8_activity_batch(conn, activity_rows)
             # Update last_seen_utc per callsign using most recent ts from source logs
@@ -920,13 +907,14 @@ class JS8LogLinkIndexer:
                         continue
                     iso = datetime.datetime.utcfromtimestamp(ts_val).strftime("%Y-%m-%d %H:%M:%S")
                     conn.execute(
-                        "UPDATE js8_links SET last_seen_utc=? WHERE origin=? OR destination=?",
-                        (iso, cs, cs),
+                        "UPDATE js8_links SET last_seen_utc=? WHERE (origin=? OR destination=?) "
+                        "AND (last_seen_utc IS NULL OR last_seen_utc < ?)",
+                        (iso, cs, cs, iso),
                     )
             except Exception as e:
                 log.debug("JS8LogLinkIndexer: failed to stamp last_seen_utc: %s", e)
             conn.commit()
-            return len(payload)
+            return len(link_rows)
         finally:
             conn.close()
 
@@ -1081,7 +1069,7 @@ class JS8LogLinkIndexer:
 
     def backfill_geo_from_logs(self) -> int:
         """
-        Scan DIRECTED.TXT and ALL.TXT for grid/state tokens and update operator_checkins.
+        Scan DIRECTED.TXT and ALL.TXT for attributed station GRID replies.
         Returns number of lines scanned.
         """
         directed_path = self._resolve_directed_path()

@@ -7,3 +7,6 @@ tests/ export-ignore
 SPEC.md export-ignore
 .github/ export-ignore
 .pytest_cache/ export-ignore
+
+# Preserve stock Windows FLAMP text-mode expansion in the native regression.
+tests/fixtures/flamp_windows_2_2_13_native_save.relay binary

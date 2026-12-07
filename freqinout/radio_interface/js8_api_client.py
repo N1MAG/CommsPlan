@@ -6,7 +6,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 
 JS8_TCP_API_DEFAULT_PORT = 2442
@@ -84,6 +84,8 @@ class JS8ApiMessage:
     received_ts: float = 0.0
     malformed: bool = False
     quarantine_reason: str = ""
+    connection_session: object | None = field(default=None, repr=False, compare=False)
+    received_monotonic: float = field(default=0.0, repr=False, compare=False)
 
     @property
     def id(self) -> Optional[str]:
@@ -241,6 +243,14 @@ class JS8ApiConnectionError(JS8ApiError):
     pass
 
 
+class JS8ApiCommandHeld(JS8ApiError):
+    """A local admission check declined a command before the socket write."""
+
+
+if TYPE_CHECKING:
+    from freqinout.core.tx_coordination import Reservation, TxRoute
+
+
 class JS8ApiClient:
     """
     Native JS8Call TCP API client.
@@ -259,10 +269,14 @@ class JS8ApiClient:
         name: str = "",
     ) -> None:
         self.endpoint = endpoint.normalized()
+        self.tx_coordination_route: TxRoute | None = None
+        self.tx_coordination_pending: Callable[[], bool] | None = None
+        self.swr_tx_blocked: Callable[[], bool] | None = None
         self.timeout_s = float(timeout_s or _DEFAULT_TIMEOUT_S)
         self.auto_reconnect = bool(auto_reconnect)
         self.name = name or f"{self.endpoint.host}:{self.endpoint.port}"
         self._socket: Optional[socket.socket] = None
+        self._connection_session: object | None = None
         self._running = threading.Event()
         self._connected = threading.Event()
         self._send_lock = threading.Lock()
@@ -293,6 +307,18 @@ class JS8ApiClient:
     @property
     def is_connected(self) -> bool:
         return self._connected.is_set()
+
+    @property
+    def connection_session(self) -> object | None:
+        return self._connection_session if self.is_connected else None
+
+    def accepts_tx_route(self, route: TxRoute) -> bool:
+        participant = route.participant
+        if participant is None:
+            return True
+        from freqinout.core.tx_coordination import TxMode
+        return (participant.mode is TxMode.JS8
+                and participant.endpoint_id == f"{self.endpoint.host}:{self.endpoint.port}")
 
     def start(self) -> bool:
         if self._running.is_set():
@@ -381,6 +407,7 @@ class JS8ApiClient:
         expect_types: Optional[Iterable[str]] = None,
         timeout_s: Optional[float] = None,
         require_id: bool = False,
+        before_write: Callable[[], bool] | None = None,
     ) -> JS8ApiMessage:
         """Request a reply, optionally requiring an echoed request identifier.
 
@@ -407,7 +434,11 @@ class JS8ApiClient:
             if require_id:
                 self._pending_require_id.add(str(msg_id))
         try:
-            self._send({"type": command_text, "value": _safe_text(value), "params": request_params})
+            payload = {"type": command_text, "value": _safe_text(value), "params": request_params}
+            if before_write is None:
+                self._send(payload)
+            else:
+                self._send(payload, before_write=before_write)
             timeout = float(timeout_s if timeout_s is not None else self.timeout_s)
             response = waiter.get(timeout=max(0.05, timeout))
         except queue.Empty as exc:
@@ -436,6 +467,8 @@ class JS8ApiClient:
         *,
         params: Optional[Mapping[str, Any]] = None,
         value: object = "",
+        before_write: Callable[[], bool] | None = None,
+        tx_reservation: Reservation | None = None,
     ) -> None:
         """Send a JS8Call API command without waiting for a response."""
         command_text = _safe_text(command, limit=_FIELD_LIMIT).strip().upper()
@@ -443,7 +476,11 @@ class JS8ApiClient:
             raise ValueError("JS8 API command is required")
         if not self.is_connected:
             raise JS8ApiConnectionError(f"JS8Call API is not connected at {self.endpoint.host}:{self.endpoint.port}")
-        self._send({"type": command_text, "value": _safe_text(value), "params": dict(params or {})})
+        payload = {"type": command_text, "value": _safe_text(value), "params": dict(params or {})}
+        if before_write is None and tx_reservation is None:
+            self._send(payload)
+        else:
+            self._send(payload, before_write=before_write, tx_reservation=tx_reservation)
 
     def probe_capabilities(self, *, timeout_s: float = 0.4) -> JS8CapabilitySnapshot:
         """
@@ -501,18 +538,95 @@ class JS8ApiClient:
                 self._next_id = int(time.time() * 1000) % 1_000_000_000
             return self._next_id
 
-    def _send(self, payload: Mapping[str, Any]) -> None:
-        data = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
+    def _send(
+        self, payload: Mapping[str, Any], *, before_write: Callable[[], bool] | None = None,
+        tx_reservation: Reservation | None = None,
+    ) -> None:
+        command = payload.get("type")
+        transmits = command in {"TX.SEND_MESSAGE", "TX.SEND_DIRECTED"}
+        changes_tx = transmits or command == "TX.SET_TEXT"
+        retunes = command == "RIG.SET_FREQ"
+        route_before = self.tx_coordination_route
+        refresh = None
+        if (changes_tx and route_before is not None
+                and route_before.coordinator.requires_command_refresh and route_before.coordinator.enabled):
+            if before_write is None or (transmits and tx_reservation is None):
+                raise JS8ApiCommandHeld("JS8 transmit requires TX Coordination admission.")
+            refresh = route_before.coordinator.refresh_command(
+                route_before.resources, deadline=tx_reservation.deadline if tx_reservation else None,
+                native_handoff=bool(tx_reservation and tx_reservation.native_handoff),
+            )
+            if refresh is None:
+                raise JS8ApiCommandHeld("Fresh receive and rig state did not permit the JS8 command.")
         with self._send_lock:
             sock = self._socket
             if sock is None:
                 raise JS8ApiConnectionError("JS8Call API socket is not connected")
+            action = str(payload.get("value") or "").strip().casefold()
+            can_key = (transmits or command == "TX.SEND_CHUNKED"
+                       or command == "RIG.SET_TUNE" and action not in {"", "false", "0"}
+                       or command == "UI.ACTION" and action not in {"halt", "deselect"}
+                       or command == "TX.SET_ENABLED" and payload.get("params", {}).get("ENABLED") is True)
+            if can_key and self.swr_tx_blocked is not None and self.swr_tx_blocked():
+                raise JS8ApiCommandHeld("SWR protection has locked out transmit on this radio.")
+            if ((changes_tx or retunes or can_key) and self.tx_coordination_pending is not None
+                    and self.tx_coordination_pending()):
+                raise JS8ApiCommandHeld("TX Coordination is waiting for this radio's binding.")
+            route = self.tx_coordination_route
+            if refresh is not None and route is not route_before:
+                raise JS8ApiCommandHeld("JS8 coordination binding changed before the write.")
+            if route is not None and (changes_tx or retunes or can_key):
+                from freqinout.core.tx_coordination import Admission
+                admission = route.coordinator.mutation_admission(route.resources)
+                if (can_key and not transmits and route.coordinator.requires_command_refresh
+                        and admission is not Admission.OFF):
+                    raise JS8ApiCommandHeld("This JS8 transmit command has no TX Coordination admission path.")
+                if admission is Admission.DRAINING and route.coordinator.requires_command_refresh:
+                    raise JS8ApiCommandHeld("TX Coordination is draining the station.")
+                if changes_tx and admission is not Admission.OFF and (
+                        before_write is None or (transmits and tx_reservation is None)):
+                    raise JS8ApiCommandHeld("JS8 transmit requires TX Coordination admission.")
+                if (retunes and route.coordinator.requires_command_refresh and admission is not Admission.OFF
+                        and (before_write is None or not route.coordinator.enabled)):
+                    raise JS8ApiCommandHeld("TX Coordination is holding this JS8 retune.")
+            if before_write is not None and not before_write():
+                raise JS8ApiCommandHeld("TX Coordination no longer permits this JS8 command.")
+            receipt = None
+            if tx_reservation is not None:
+                from freqinout.core.tx_coordination import DispatchReceipt
+                session = self.connection_session
+                if (not changes_tx or route is None or self.tx_coordination_route is not route
+                        or not self.accepts_tx_route(route) or session is None
+                        or (route.native_handoff is not None and tx_reservation.native_handoff != route.native_handoff())
+                        or tx_reservation.resources != frozenset(route.resources)
+                        or tx_reservation.participant != route.participant):
+                    raise JS8ApiCommandHeld("JS8 transmit reservation is no longer valid.")
+                if transmits:
+                    request_id = self._allocate_id()
+                    receipt = DispatchReceipt(session, request_id, command)
+                    params = {**payload["params"], "_ID": request_id}
+                    if command == "TX.SEND_MESSAGE" and not tx_reservation.native_handoff:
+                        params["CP_TX_TOKEN"] = tx_reservation.token
+                    payload = {**payload, "params": params}
+            data = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
+            if (receipt is None and changes_tx and route is not None
+                    and (refresh is not None or route.coordinator.enabled)
+                    and not route.coordinator.command_refresh_current(route.resources, refresh)):
+                raise JS8ApiCommandHeld("Fresh station evidence expired before the JS8 write.")
+            if receipt is not None and (
+                    self._socket is not sock or self.connection_session is not receipt.session
+                    or self.tx_coordination_route is not route
+                    or not route.coordinator.begin_dispatch(tx_reservation, receipt=receipt, refresh=refresh)):
+                raise JS8ApiCommandHeld("JS8 transmit reservation is no longer valid.")
             try:
                 sock.sendall(data)
             except Exception as exc:
                 self._connected.clear()
                 self._close_socket()
                 raise JS8ApiConnectionError(f"Failed to write JS8Call API request: {exc}") from exc
+            finally:
+                if receipt is not None and tx_reservation.native_handoff:
+                    route.coordinator.finish_native_js8_handoff(tx_reservation)
 
     def _reader_loop(self) -> None:
         backoff_index = 0
@@ -538,13 +652,16 @@ class JS8ApiClient:
         except Exception as exc:
             self._record_error(f"connect_failed:{exc}")
             return False
-        self._socket = sock
-        self._connected.set()
-        self.last_connected_ts = time.time()
+        with self._send_lock:
+            self._connection_session = object()
+            self._socket = sock
+            self.last_connected_ts = time.time()
+            self._connected.set()
         self.last_error = ""
         return True
 
     def _read_socket_until_closed(self) -> None:
+        session = self._connection_session
         buffer = b""
         discarding_oversize = False
         limit = _VALUE_LIMIT * 2
@@ -582,7 +699,7 @@ class JS8ApiClient:
                 else:
                     buffer += part
                     if delimiter >= 0:
-                        self._handle_raw_frame(buffer)
+                        self._handle_raw_frame(buffer, session=session)
                         buffer = b""
                 if delimiter < 0:
                     break
@@ -597,8 +714,10 @@ class JS8ApiClient:
             if self._running.is_set():
                 self._drain_pending("Connection closed", detail="JS8Call API connection closed")
 
-    def _handle_raw_frame(self, raw: bytes) -> None:
+    def _handle_raw_frame(self, raw: bytes, *, session: object | None = None) -> None:
         message = JS8ApiMessage.from_raw(raw)
+        message.connection_session = session
+        message.received_monotonic = time.monotonic()
         self._handle_message(message)
 
     def _handle_message(self, message: JS8ApiMessage) -> None:
@@ -732,6 +851,12 @@ class JS8ApiClientRegistry:
                 )
                 cls._clients[normalized.key] = client
             return client
+
+    @classmethod
+    def peek(cls, endpoint: JS8ApiEndpoint) -> Optional[JS8ApiClient]:
+        """Look up an existing route without creating or starting a client."""
+        with cls._lock:
+            return cls._clients.get(endpoint.normalized().key)
 
     @classmethod
     def remove(cls, endpoint: JS8ApiEndpoint) -> None:

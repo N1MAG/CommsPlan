@@ -8,7 +8,7 @@ from typing import Callable, Iterable, Optional
 
 
 LOG_LINE_RE = re.compile(
-    r"^(?P<direction>RX|TX)\s+\d+\s*:\s*FLDIGI\s*\((?P<ts>[^)]+)\):\s*(?P<payload>.*)$",
+    r"^(?P<direction>RX|TX)\s+\d+\s*:\s*[A-Z0-9][A-Z0-9 +./_-]*?\s*\((?P<ts>[^)]+)\):\s*(?P<payload>.*)$",
     re.IGNORECASE,
 )
 CALLSIGN_RE = re.compile(r"^[A-Z][A-Z0-9]{2,}(?:/[A-Z0-9]+)?$")

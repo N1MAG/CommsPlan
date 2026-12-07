@@ -64,13 +64,16 @@ def identity_issue_task(family: str, issue: str) -> str:
     return 'overview'
 
 
-def identity_issue_explanation(issue: str) -> str:
+def identity_issue_explanation(issue: str, family: str = '') -> str:
     raw = str(issue).strip()
     text = raw.lower()
     if text == 'canonical identity record is missing':
         return ('Saved launch details have not been recorded for this older setup. '
                 'Review and save its configuration; existing application settings are retained.')
     if 'endpoint' in text or 'binding' in text:
+        if family == 'varac':
+            return ('Saved VarAC connection records disagree. Review this radio’s VarAC '
+                    'assignment and configuration in Application & Radio.')
         return ('Saved connection records disagree. Review the host and port, then Save to '
                 'reconcile CommsPlan’s records. Native application settings are retained.')
     if 'launch' in text:
@@ -81,6 +84,9 @@ def identity_issue_explanation(issue: str) -> str:
         return (f'{component} launch choice needs review. Review Launch and Save the '
                 'intended launch recipe.')
     if 'executable' in text or 'application path' in text or 'install path' in text:
+        if family == 'varac':
+            return ('Saved VarAC application details disagree. Review the VarAC application '
+                    'and launcher for this radio in Application & Radio and Launch.')
         return ('Saved application path needs review. Review Application & Profile and '
                 'Save the intended executable path.')
     if 'component' in text:
@@ -256,12 +262,12 @@ def varac_guard_configuration_issues(saved):
     problems = []
     for key, label in zip(VARAC_GUARD_FIELDS[:2], ('Allow BBS access list', 'Allow trusted operators')):
         if saved.get(key) is None or str(saved[key]).strip().lower() not in {'0', '1', 'true', 'false', 'yes', 'no', 'on', 'off'}:
-            problems.append(f'{label} has no valid saved choice. Review and save Inbound Guard.')
+            problems.append(f'{label} has no valid saved choice. Review and save File RX Guard.')
     value = saved.get(VARAC_GUARD_FIELDS[2])
-    if value:
+    if value is not None and value != '':
         try:
             policy = json.loads(value) if isinstance(value, str) else value
-            if (not isinstance(policy, dict) or policy.get('version') != 1
+            if (not isinstance(policy, dict) or policy.get('version') not in (1, 2)
                     or any(not isinstance(policy.get(field, []), list) for field in
                            ('manual_callsigns', 'group_sources', 'resolved_group_callsigns'))):
                 raise ValueError
@@ -273,8 +279,10 @@ def varac_guard_configuration_issues(saved):
                         or not isinstance(source.get('groups'), list)
                         or any(not isinstance(group, str) for group in source['groups'])):
                     raise ValueError
+            from freqinout.core.bbs_access_policy import normalize_access_policy
+            normalize_access_policy(policy)
         except (ValueError, TypeError):
-            problems.append('HF Operator access scope has an invalid saved policy. Review and save Inbound Guard.')
+            problems.append('HF Operator access scope has an invalid saved policy. Review and save File RX Guard.')
     return tuple(problems)
 
 
@@ -296,7 +304,7 @@ def software_attention(family: str, profile: Mapping, saved: Mapping,
             owner = next((key for key in ('overview', 'application_profile', 'application_radio',
                                           'launch', 'transport_mapping', 'dependencies')
                           if key in task_fields), next(iter(task_fields), 'overview'))
-        scoped_issues.setdefault(owner, []).append(identity_issue_explanation(issue))
+        scoped_issues.setdefault(owner, []).append(identity_issue_explanation(issue, family))
     if scoped_issues.get('overview') and loaded and 'overview' in task_fields:
         result['overview'] = attention(issues=scoped_issues['overview'])
     launch_policy_missing_reason = (

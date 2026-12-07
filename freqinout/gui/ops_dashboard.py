@@ -27,13 +27,14 @@ class OpsDashboard(QWidget):
     scheduleAction = Signal(dict)
     mapRequested = Signal()
     PAGES = (
-        ("overview", "Overview"), ("traffic", "Traffic"), ("sop", "SOP Actions"),
+        ("overview", "Overview"), ("today", "Today"), ("traffic", "Traffic"), ("search", "Results"), ("sop", "SOP Actions"),
         ("peers", "Find Operator"), ("schedule", "Schedule"),
-        ("propagation", "Propagation"), ("search", "Search"),
+        ("propagation", "Propagation"),
     )
 
-    def __init__(self, parent=None, *, action_role=None, action_tooltip=None):
+    def __init__(self, parent=None, *, action_role=None, action_tooltip=None, width_owner=None):
         super().__init__(parent)
+        self._width_owner = width_owner
         self._theme = {}
         self._upcoming = ()
         self._upcoming_published = False
@@ -64,7 +65,8 @@ class OpsDashboard(QWidget):
             self.stack.addWidget(scroll)
             self.pages[key] = content
             self.page_layouts[key] = layout
-        search_hint = QLabel("Search a callsign, topic or SOP event using Search in the toolbar.")
+        search_hint = QLabel("Choose filters and optionally enter search words, then Search to review matching traffic and context.")
+        self.search_hint = search_hint
         search_hint.setWordWrap(True)
         self.page_layouts["search"].addWidget(search_hint)
         self.body = QBoxLayout(QBoxLayout.LeftToRight)
@@ -113,6 +115,9 @@ class OpsDashboard(QWidget):
         self.attention_button.clicked.connect(lambda: self.select_page("sop"))
         self.tabs.currentChanged.connect(self._page_changed)
         self.set_upcoming((), published=False)
+        if width_owner is not None:
+            width_owner.viewport().installEventFilter(self)
+            width_owner.destroyed.connect(self._clear_width_owner)
 
     @property
     def current_page(self):
@@ -125,7 +130,10 @@ class OpsDashboard(QWidget):
     def _page_changed(self, index):
         self.stack.setCurrentIndex(index)
         page = self.PAGES[index][0]
-        self.schedule_link.setVisible(page != "schedule")
+        self.schedule_link.setVisible(page not in {"schedule", "today"})
+        for index in range(self.quick_row.count()):
+            self.quick_row.itemAt(index).widget().setVisible(page != "today")
+        self._reflow()
         self.pageChanged.emit(page)
 
     def add_panel(self, key, widget):
@@ -159,7 +167,7 @@ class OpsDashboard(QWidget):
         self._attention_role = "warning" if count or uncertain or not fresh else "secondary"
         self.attention_button.setStyleSheet(button_style(self._attention_role, self._theme))
 
-    def set_upcoming(self, entries: Sequence[dict], *, published=True, status_text=""):
+    def set_upcoming(self, entries: Sequence[dict], *, published=True, status_text="", group_filtered=False):
         self.upcoming_status.setText(status_text or ("Schedule inputs checked." if published else "Checking schedule inputs…"))
         upcoming = tuple(dict(entry) for entry in entries[:4])
         if upcoming and upcoming == self._upcoming and self.upcoming_table.rowCount():
@@ -167,7 +175,13 @@ class OpsDashboard(QWidget):
             for button in self.upcoming_table.findChildren(QPushButton):
                 button.setEnabled(published)
             return
-        if upcoming == self._upcoming and published == self._upcoming_published and self.upcoming_table.rowCount():
+        empty_text = "Awaiting schedule update"
+        if published:
+            empty_text = ("No upcoming events match the selected group" if group_filtered
+                          else "None in projected horizon")
+        empty_item = self.upcoming_table.item(0, 0)
+        if (not upcoming and not self._upcoming and published == self._upcoming_published
+                and empty_item is not None and empty_item.text() == empty_text):
             self._fit_upcoming_height()
             return
         self._upcoming = upcoming
@@ -195,8 +209,7 @@ class OpsDashboard(QWidget):
                 table.setCellWidget(row, 2, button)
         if not self._upcoming:
             table.setRowCount(1)
-            text = "None in projected horizon" if published else "Awaiting schedule update"
-            table.setItem(0, 0, QTableWidgetItem(text))
+            table.setItem(0, 0, QTableWidgetItem(empty_text))
             table.setSpan(0, 0, 1, 3)
         self._fit_upcoming_height()
 
@@ -211,7 +224,9 @@ class OpsDashboard(QWidget):
             table.setRowHeight(row, row_floor)
         # Explicit four-row native viewport; metrics are renewed on font changes.
         height = row_floor * max(1, table.rowCount()) + table.frameWidth()*2 + table.horizontalScrollBar().sizeHint().height()
-        table.setMinimumHeight(height)
+        # Keep all four entries, allowing native table scrolling when the
+        # always-visible search criteria leave less vertical space.
+        table.setMinimumHeight(row_floor + table.frameWidth() * 2)
         table.setMaximumHeight(height)
         mark_text_size_guard_opt_out(table)
 
@@ -231,14 +246,69 @@ class OpsDashboard(QWidget):
                 button.setStyleSheet(button_style(self._action_role(str(entry.get("action_kind") or "")), theme))
         self._fit_upcoming_height()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
+    def _reflow(self):
         metrics = QFontMetrics(self.font())
         compact = self.width() < metrics.horizontalAdvance("M") * 58
         self.body.setDirection(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
-        self.quick_row.setDirection(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
+        # Reading evidence is the compact Results task. Upcoming remains on
+        # Overview/Traffic and the Schedule shortcut is always reachable.
+        self.upcoming_box.setVisible(self.current_page != "today" and not (compact and self.current_page == "search"))
+        self._reflow_quick_row()
+
+    def _reflow_quick_row(self):
+        buttons = [self.quick_row.itemAt(i).widget() for i in range(self.quick_row.count())]
+        natural = sum(button.sizeHint().width() for button in buttons) + max(0, len(buttons)-1) * self.quick_row.spacing()
+        available = self._quick_available_width()
+        self.quick_row.setDirection(QBoxLayout.LeftToRight if available >= natural else QBoxLayout.TopToBottom)
+        if self._width_owner is not None:
+            # The outer content deliberately disables height-for-width. Keep
+            # its negotiated height from compressing our structural controls
+            # below the layout's minimum when the shortcuts become stacked.
+            minimum = max(self.layout().minimumSize().height(),
+                          self.layout().minimumHeightForWidth(available))
+            if self.minimumHeight() != minimum:
+                self.setMinimumHeight(minimum)
+
+    def _quick_available_width(self):
+        if self._width_owner is None:
+            return self.width()
+        # The content can be wider than its viewport because of a descendant's
+        # minimum hint. Using that negotiated width here feeds our direction
+        # change back into QScrollArea's synchronous resize negotiation.
+        owner = self._width_owner
+        width = owner.maximumViewportSize().width()
+        # Reserve the possible gutter so changing row height cannot move the
+        # wrapping threshold by making an AsNeeded scrollbar appear/disappear.
+        if owner.verticalScrollBarPolicy() == Qt.ScrollBarAsNeeded:
+            width -= owner.verticalScrollBar().sizeHint().width()
+        content = owner.widget()
+        if content is not None and content.layout() is not None:
+            margins = content.layout().contentsMargins()
+            width -= margins.left() + margins.right()
+        return max(0, width)
+
+    def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Resize and self._width_owner is not None
+                and watched is self._width_owner.viewport() and hasattr(self, "quick_row")):
+            self._reflow_quick_row()
+        return super().eventFilter(watched, event)
+
+    def event(self, event):
+        # Reader publications can change button hints without resizing this
+        # widget. Follow layout activation with an idempotent direction check.
+        if event.type() == QEvent.LayoutRequest and hasattr(self, "quick_row"):
+            self._reflow_quick_row()
+        return super().event(event)
+
+    def _clear_width_owner(self):
+        self._width_owner = None
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reflow()
 
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.FontChange and hasattr(self, "upcoming_table"):
             self._fit_upcoming_height()
+            self._reflow()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 
 FAILURE_DETAILS = {
@@ -12,6 +13,7 @@ FAILURE_DETAILS = {
     "execution_rf_guard_hold": "RF Guard is holding this change. Review this radio's RF Guard status.",
     "execution_js8_busy": "JS8Call is active on this radio. Wait for that activity to finish.",
     "execution_varac_busy": "VarAC is protecting an active transfer or session on this radio.",
+    "execution_varac_status_unavailable": "CommsPlan is waiting for VarAC status on this radio.",
     "schedule_review_required": "Review and approve the current schedule for this radio before applying this preset.",
     "command_authority_changed": "Radio control changed while this action was waiting. Review current tuning and try again.",
     "schedule_occurrence_expired": "This scheduled net is no longer current. Review the radio's active net.",
@@ -75,12 +77,46 @@ def compensated_dial(frequency_hz: int, old_offset: int, new_offset: int, sideba
     return target
 
 
-def execute_tuning(rig, preset, *, preflight, set_target, restore=None) -> dict:
+def tuning_target(before: Mapping, preset) -> dict:
+    """Compute a receive-tuning destination from observations, never a schedule."""
+    frequency, offset, vfo = before.get("frequency_hz"), before.get("audio_offset_hz"), before.get("vfo")
+    if (isinstance(frequency, bool) or not isinstance(frequency, (int, float)) or not math.isfinite(frequency) or frequency <= 0
+            or isinstance(offset, bool) or not isinstance(offset, (int, float)) or not math.isfinite(offset)
+            or vfo not in {"A", "B"}):
+        raise ValueError("Radio frequency, active VFO, or FLDigi audio offset could not be read.")
+    preset = normalize_tuning_preset(preset)
+    target = dict(before)
+    target["audio_offset_hz"] = preset["audio_offset_hz"]
+    target["frequency_hz"] = (compensated_dial(frequency, offset, preset["audio_offset_hz"], before.get("sideband"))
+                              if preset["preserve_signal"] else frequency)
+    target["filter_width_hz"] = preset["filter_width_hz"]
+    return target
+
+
+def same_tuning_inputs(first, second) -> bool:
+    """Compare only the observed inputs used by this one-shot receive action."""
+    keys = ("frequency_hz", "audio_offset_hz", "filter_width_hz", "vfo", "sideband")
+    return all(first.get(key) == second.get(key) for key in keys)
+
+
+def read_tuning_preview(rig, preset) -> dict:
+    """Worker-only, read-only stable observation and its calculated destination."""
+    from datetime import datetime, timezone
+    before = dict(rig.get_net_tuning_state())
+    target = tuning_target(before, preset)
+    confirmation = dict(rig.get_net_tuning_state())
+    if not same_tuning_inputs(before, confirmation):
+        raise ValueError("Tuning changed while reading. Read current tuning again.")
+    return dict(before=before, target=target, observed_utc=datetime.now(timezone.utc).isoformat())
+
+
+def execute_tuning(rig, preset, *, preflight, set_target, restore=None, expected_before=None) -> dict:
     """Run only inside the owning endpoint lane and shared-resource reservation.
 
     Read live values, then fence each write. Partial effects are retained for an
     explicit restore; no rollback or retry can unexpectedly move the operator.
     """
+    from freqinout.core.scheduler_command_safety import apply_fldigi_settings
     from freqinout.radio_interface.rigctl_client import FrequencyCommand
 
     result = {"ok": False, "before": {}, "after": {}, "changed": False}
@@ -93,6 +129,8 @@ def execute_tuning(rig, preset, *, preflight, set_target, restore=None) -> dict:
         frequency, offset, vfo = before.get("frequency_hz"), before.get("audio_offset_hz"), before.get("vfo")
         if not frequency or offset is None or vfo not in {"A", "B"}:
             raise ValueError("Radio frequency, active VFO, or FLDigi audio offset could not be read.")
+        if expected_before is not None and not same_tuning_inputs(before, expected_before):
+            raise ValueError("Tuning changed since review. Read current tuning again before applying.")
         if restore is not None:
             if restore.get("vfo") != vfo:
                 raise ValueError("The active VFO changed; previous tuning cannot be restored safely.")
@@ -100,18 +138,26 @@ def execute_tuning(rig, preset, *, preflight, set_target, restore=None) -> dict:
                 raise ValueError("The radio sideband changed; previous tuning cannot be restored safely.")
             target = dict(restore)
         else:
-            preset = normalize_tuning_preset(preset)
-            target = dict(before)
-            target["audio_offset_hz"] = preset["audio_offset_hz"]
-            target["frequency_hz"] = (compensated_dial(frequency, offset, preset["audio_offset_hz"], before.get("sideband"))
-                                      if preset["preserve_signal"] else frequency)
-            target["filter_width_hz"] = preset["filter_width_hz"]
+            target = tuning_target(before, preset)
         # RF Guard must evaluate the computed destination, not the scheduled dial.
         set_target(int(target["frequency_hz"]))
+
+        fence = getattr(preflight, "fence", None)
+
+        def apply_dial():
+            command = FrequencyCommand(rig_hz=target["frequency_hz"], vfo=vfo)
+            setter = getattr(rig, "set_frequency_guarded", None)
+            return setter(command, fence) if callable(setter) and fence is not None else rig.set_frequency(command)
+
+        def apply_filter():
+            setter = getattr(rig, "set_filter_width_guarded", None)
+            width = target["filter_width_hz"]
+            return setter(width, fence) if callable(setter) and fence is not None else rig.set_filter_width(width)
+
         for name, apply in (
-            ("frequency_hz", lambda: rig.set_frequency(FrequencyCommand(rig_hz=target["frequency_hz"], vfo=vfo))),
-            ("audio_offset_hz", lambda: rig.set_fldigi_mode_offset(None, target["audio_offset_hz"])),
-            ("filter_width_hz", lambda: rig.set_filter_width(target["filter_width_hz"])),
+            ("frequency_hz", apply_dial),
+            ("audio_offset_hz", lambda: apply_fldigi_settings(rig, None, target["audio_offset_hz"], preflight)),
+            ("filter_width_hz", apply_filter),
         ):
             if target.get(name) is None or target.get(name) == before.get(name):
                 continue

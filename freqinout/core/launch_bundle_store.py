@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from freqinout.core.config_backup import ConfigBackupResult, create_config_backup
+from freqinout.core.config_backup import ConfigBackupResult, create_config_backup, database_backup_root
 from freqinout.core.multi_radio_store import settings_db_path
 from freqinout.core.receiver_software_stack import (
     RECEIVE_ONLY_EXECUTION_SCOPE,
@@ -255,7 +255,7 @@ class LaunchBundleStore:
                 "updated_utc": str(header["updated_utc"] or ""),
             }
 
-    def save_bundle(self, radio_profile_id: int, launch_enabled: bool, items: Any) -> Dict[str, Any]:
+    def save_bundle(self, radio_profile_id: int, launch_enabled: bool, items: Any, *, expected_updated_utc: str | None = None) -> Dict[str, Any]:
         radio_id = int(radio_profile_id)
         normalized = normalize_launch_items(items)
         updated = _utc_now()
@@ -265,6 +265,12 @@ class LaunchBundleStore:
                 raise KeyError(f"Unknown radio profile id: {radio_id}")
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if expected_updated_utc is not None:
+                    from freqinout.core.configuration_edit_session import ConfigurationConflict
+                    row = conn.execute("SELECT updated_utc FROM radio_launch_bundles WHERE radio_profile_id=?", (radio_id,)).fetchone()
+                    current_version = str(row[0] or '') if row is not None else ''
+                    if current_version != expected_updated_utc:
+                        raise ConfigurationConflict('This radio launch configuration changed elsewhere. Your choices are preserved.')
                 conn.execute(
                     """INSERT INTO radio_launch_bundles
                        (radio_profile_id, schema_version, launch_enabled, migrated_from_legacy, updated_utc)
@@ -354,7 +360,8 @@ class LaunchBundleStore:
                 checkpoint = checkpoint_conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()
                 if checkpoint is not None and int(checkpoint[0] or 0) != 0:
                     raise RuntimeError("Launch bundle migration could not checkpoint the settings database; no data was changed.")
-        backup = backup_fn([self.db_path], reason="launch-bundle-v1")
+        backup_options = {} if backup_factory is not None else {"backup_root": database_backup_root(self.db_path)}
+        backup = backup_fn([self.db_path], reason="launch-bundle-v1", **backup_options)
         db_item = next((item for item in backup.items if Path(item.original_path) == self.db_path), None)
         if db_item is None or db_item.status != "backed_up":
             raise RuntimeError("Launch bundle migration backup did not complete; no data was changed.")

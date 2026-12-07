@@ -6,9 +6,13 @@ import re
 import sqlite3
 import threading
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from freqinout.core.local_ncs_projection import _project_local_ncs_reports
+from freqinout.core.flamp_relay_decode import MAX_RELAY_BYTES, decode_flamp_relay, looks_like_flamp_relay
+from freqinout.core.gpg_tools import extract_clearsigned_text
 from freqinout.core.group_utils import normalize_group_name
 from freqinout.core.commstat_brevity import intelligence_values
 from freqinout.core.commstat_sitrep import parse_commstat_message
@@ -22,6 +26,7 @@ from freqinout.core.js8_message_policy import (
 from freqinout.core.message_intelligence import analyze_commstat_fields, analyze_spotter_text
 from freqinout.core.message_semantics import commstat_status_receipt, status_receipt_summary
 from freqinout.core.message_file_metadata import cached_message_file_row_summary
+from freqinout.core.message_form_metadata import extract_form_metadata_from_text
 from freqinout.core.message_file_scanner import FileRecord, file_path_display, file_path_key
 from freqinout.core.message_canonical_identity import (
     canonical_message_key,
@@ -46,10 +51,13 @@ from freqinout.core.message_projection_store import (
 from freqinout.core.message_projection_writer import ProjectionBundle
 from freqinout.core.sqlite_utils import connect_sqlite, table_exists
 
-PROJECTOR_VERSION = 4
-FILE_PROJECTOR_VERSION = 6
+PROJECTOR_VERSION = 6
+# Date-first form sender correction also needs one catch-up of unchanged files
+# through the version-keyed incremental inventory lane.
+FILE_PROJECTOR_VERSION = 10
 JS8_COMMSTAT_CLASSIFICATION_VERSION = 2
 SPOTTER_PROVENANCE_VERSION = 1
+SPOTTER_TOPIC_PROJECTOR_VERSION = 7
 DEFAULT_SOURCE_NATIVE_LIMIT = 5000
 _PROJECTION_WRITE_LOCK = threading.Lock()
 
@@ -60,8 +68,10 @@ def native_projector_version(source_family: object) -> int:
     """Return the bounded replay version for one native source family."""
 
     family = _text(source_family).lower()
+    if family in {"js8", "spotter"}:
+        return SPOTTER_TOPIC_PROJECTOR_VERSION
     if family in {"sitrep", "commstat"}:
-        return 5
+        return PROJECTOR_VERSION
     if family in {"js8", "spotter", "varac", "sitrep", "commstat", "mesh"}:
         return PROJECTOR_VERSION
     return PROJECTOR_VERSION
@@ -108,9 +118,14 @@ def _emit_projection_bundle(
     *,
     artifacts: Sequence[MessageArtifactRecord] = (),
     bundle_sink: ProjectionBundleSink | None = None,
+    analysis_text: str | None = None,
+    body_complete: bool = False,
 ) -> None:
-    """Send the existing exact projector output to a sink or legacy DML path."""
-
+    """Prepare intelligence before handing immutable data to the writer."""
+    from freqinout.core.message_intelligence_item_store import attach_message_intelligence, apply_segmentation_override
+    message = apply_segmentation_override(conn,attach_message_intelligence(message, analysis_text, body_complete=body_complete))
+    if source.source_family == 'varac':
+        ref=replace(ref,metadata={**ref.metadata,'source_key':source.provenance.get('source_key','')})
     if bundle_sink is not None:
         bundle_sink(ProjectionBundle(source, message, (ref,), tuple(artifacts)))
         return
@@ -236,9 +251,33 @@ def _file_projection_bundle(
     # This survives renamed files and FLMsg/FLAmp/BBS mirrors without opening files
     # from report generation or Qt rendering.
     lineage = {}
+    addresses: dict[str, str] = {}
+    relay = None
+    analysis_bytes = b''
+    analysis_complete = False
     try:
         with rec.path.open("rb") as handle:
-            prefix = handle.read(8192).decode("utf-8", errors="replace")
+            transport_form = safe_path.suffix.lower() in {".b2s", ".k2s"}
+            head = handle.read(131072 if transport_form else 8192)
+            if transport_form and looks_like_flamp_relay(head):
+                relay = decode_flamp_relay(head + handle.read(MAX_RELAY_BYTES + 1 - len(head)))
+            handle.seek(0)
+            analysis_bytes = handle.read(1024 * 1024 + 1)
+        if relay is not None:
+            analysis_bytes = relay.payload or b''
+            analysis_complete = relay.payload is not None
+        else:
+            analysis_complete = len(analysis_bytes) >= int(rec.size or 0)
+        content = relay.payload if relay is not None else head
+        prefix = (content or b"").decode("utf-8", errors="replace")
+        if transport_form:
+            cleartext = extract_clearsigned_text(prefix)
+            addresses = extract_form_metadata_from_text(
+                cleartext if cleartext is not None else prefix,
+                Path() if relay is not None else safe_path,
+                template_title_for_form=lambda _name: "",
+                template_labels_for_form=lambda _name: [],
+            )
         match = re.search(r"COMMSPLAN-TRAFFIC-SUMMARY:v1:([A-Za-z0-9_-]{1,80})(?:\s|$)", prefix)
         if match:
             lineage = {"derived_report": True, "report_id": match.group(1), "report_format_version": 1}
@@ -250,10 +289,20 @@ def _file_projection_bundle(
     title = _text(getattr(meta, "title", "")) or file_path_display(rec.path.name)
     message_type = _text(getattr(meta, "msg_type", "")) or _file_message_type(origin, safe_path)
     display_type = _text(getattr(meta, "display_type", "")) or _file_source_base_label(origin)
-    from_call = _upper(getattr(meta, "from_call", ""))
-    to_call = _upper(getattr(meta, "to_call", ""))
+    if relay is not None:
+        from_call = _upper(addresses.get("from") or relay.sender)
+        to_call = _upper(addresses.get("to"))
+    else:
+        from_call = _upper(addresses.get("from") or getattr(meta, "from_call", ""))
+        to_call = _upper(addresses.get("to") or getattr(meta, "to_call", ""))
     search_text = _text(getattr(meta, "search_text", "")) or _search_text(origin, title, path_text)
+    search_text = _search_text(search_text, from_call, to_call)
     topics = tuple(getattr(meta, "topics", ()) or ()) or _topics(title, origin)
+    from freqinout.core.intelligence_content import classify_bytes
+    content_class = classify_bytes(analysis_bytes, filename=relay.filename if relay is not None and hasattr(relay, 'filename') else safe_path.name,
+                                   complete=analysis_complete)
+    if not content_class['text_eligible']:
+        topics = ()
     source_id = _text(rec.source_id) or f"{origin}:{file_path_key(rec.path.parent)}"
     source_label = _text(rec.source_label) or _source_label(_file_source_base_label(origin), "")
     external_kind = f"{origin}_file"
@@ -318,6 +367,8 @@ def _file_projection_bundle(
         entities={
             **lineage,
             "origin": origin,
+            "content_kind": content_class['kind'],
+            "report_text_eligible": content_class['text_eligible'],
             "path": path_text,
             "extension": safe_path.suffix.lower(),
             "q_id": _q_id_from_path(safe_path),
@@ -328,6 +379,10 @@ def _file_projection_bundle(
         search_text=search_text,
         projection_version=FILE_PROJECTOR_VERSION,
     )
+    from freqinout.core.message_intelligence_item_store import attach_message_intelligence
+    projection = attach_message_intelligence(projection,
+        content_class['text'] if content_class['text_eligible'] else '',
+        body_complete=analysis_complete and content_class['text_eligible'])
     artifact_type = {"flamp": "flamp_transfer", "flmsg": "form_file", "bbs": "bbs_file"}.get(origin, f"{origin}_file")
     q_id = _q_id_from_path(safe_path)
     return ProjectionBundle(
@@ -407,6 +462,9 @@ def project_native_message_sources(
         conn = connect_sqlite(db_path, timeout=15.0, row_factory=sqlite3.Row, busy_timeout_ms=15000)
         try:
             ensure_message_projection_schema(conn)
+            # This function owns the connection. Persist startup schema/seed
+            # rows separately so a failed projection rolls back only its data.
+            conn.commit()
             out: dict[str, int] = {}
             projectors: dict[str, Callable[[sqlite3.Connection, int, bool], int]] = {
                 "js8": _project_js8_messages,
@@ -414,8 +472,11 @@ def project_native_message_sources(
                 "varac": _project_varac_messages,
                 "sitrep": _project_sitrep_events,
                 "commstat": _project_commstat_artifacts,
+                "local_report": _project_local_ncs_reports,
             }
             for source in clean_sources:
+                if source == 'local_report' and not table_exists(conn, 'local_operator_reports'):
+                    continue
                 projector = projectors.get(source)
                 if projector is None:
                     continue
@@ -466,6 +527,7 @@ def project_native_file_records(
         conn = connect_sqlite(db_path, timeout=15.0, row_factory=sqlite3.Row, busy_timeout_ms=15000)
         try:
             ensure_message_projection_schema(conn)
+            conn.commit()
             file_metadata = _load_file_projection_metadata(conn, flattened)
             file_read_states = _load_file_read_states(conn, flattened)
             fingerprint = content_hash(
@@ -482,6 +544,8 @@ def project_native_file_records(
                                 _text(meta.get("title", "")),
                                 _text(meta.get("report_ts", "")),
                                 _text(meta.get("age_ts_source", "")),
+                                _text(meta.get("from_call", "")),
+                                _text(meta.get("to_call", "")),
                                 file_read_states.get(key, "") or _text(meta.get("status", "")),
                             )
                         )
@@ -541,6 +605,7 @@ def _project_js8_messages(
     if not targeted:
         fingerprint = _table_fingerprint(conn, "js8_messages", "COUNT(*)", "MAX(COALESCE(id, 0))", "MAX(COALESCE(source_id, 0))", "MAX(COALESCE(utc_ts, 0))", "MAX(COALESCE(read_ts, 0))")
         fingerprint = content_hash(
+            native_projector_version("js8"),
             JS8_MESSAGE_POLICY_VERSION,
             JS8_COMMSTAT_CLASSIFICATION_VERSION,
             fingerprint,
@@ -682,12 +747,13 @@ def _project_js8_messages(
                 subject=(commstat["subject"] if commstat is not None else intelligence.subject) or _subject(body),
                 summary=(commstat["summary"] if commstat is not None else intelligence.summary or body)[:240],
                 body_preview=body[:1200],
-                topics=tuple(intelligence.topics) or _topics(body),
+                topics=tuple(intelligence.topics) if form_name else tuple(intelligence.topics) or _topics(body),
                 entities={
                     "from_call": _upper(row["from_call"]),
                     "to_call": _upper(row["to_call"]),
                     "state": _upper(intelligence.state),
                     "grid": _upper(intelligence.grid),
+                    "spotter_raw_evidence": raw_payload[:4000],
                     **(commstat["entities"] if commstat is not None else {}),
                 },
                 actionable=bool(intelligence.actionable) if commstat is not None else False,
@@ -721,6 +787,7 @@ def _project_js8_messages(
                     },
                 ),
                 bundle_sink=bundle_sink,
+                analysis_text=body, body_complete=True,
             )
             projected += 1
         if not targeted:
@@ -937,6 +1004,7 @@ def _project_spotter_traffic(conn: sqlite3.Connection, limit: int, force: bool, 
     fingerprint = ""
     if not targeted:
         fingerprint = content_hash(
+            native_projector_version("spotter"),
             SPOTTER_PROVENANCE_VERSION,
             _table_fingerprint(conn, "spotter_traffic", "COUNT(*)", "MAX(COALESCE(id, 0))", "MAX(COALESCE(utc_ts, 0))", "MAX(COALESCE(read_ts, 0))"),
         )
@@ -1053,7 +1121,7 @@ def _project_spotter_traffic(conn: sqlite3.Connection, limit: int, force: bool, 
                 subject=intelligence.subject or _subject(body),
                 summary=(intelligence.summary or body)[:240],
                 body_preview=body[:1200],
-                topics=tuple(intelligence.topics) or _topics(body),
+                topics=tuple(intelligence.topics),
                 entities={
                     # Older API imports marked direct traffic as relayed by its
                     # own author. Keep native evidence; normalize the read model.
@@ -1061,6 +1129,7 @@ def _project_spotter_traffic(conn: sqlite3.Connection, limit: int, force: bool, 
                                   if _upper(row["relay_via"]) != _upper(row["from_call"])
                                   else ""),
                     "spotter_token": _text(row["spotter_token"]),
+                    "spotter_raw_evidence": raw_body[:4000],
                     "state": _upper(intelligence.state),
                     "grid": _upper(intelligence.grid),
                     "ingest_origin": "js8spotter-db-import" if is_imported else "local-js8-receive",
@@ -1090,6 +1159,7 @@ def _project_spotter_traffic(conn: sqlite3.Connection, limit: int, force: bool, 
                     },
                 ),
                 bundle_sink=bundle_sink,
+                analysis_text=body, body_complete=True,
             )
             projected += 1
         if not targeted:
@@ -1205,6 +1275,7 @@ def _project_varac_messages(conn: sqlite3.Connection, limit: int, force: bool, *
                     "snr": _float(row["snr"]),
                     "via_callsign": _upper(row["via_callsign"]),
                     "has_attachment": bool(_int(row["has_attachment"])),
+                    "declared_priority": "urgent" if _int(row["urgent"]) else "",
                 },
                 actionable=status == "ALERT",
                 operator_attention=status == "ALERT",
@@ -1247,6 +1318,7 @@ def _project_varac_messages(conn: sqlite3.Connection, limit: int, force: bool, *
                 ),
                 artifacts=artifacts,
                 bundle_sink=bundle_sink,
+                analysis_text=body, body_complete=True,
             )
             projected += 1
         if not targeted:
@@ -1508,6 +1580,7 @@ def _project_mesh_messages(
                 },
             ),
             bundle_sink=bundle_sink,
+                analysis_text=body, body_complete=True,
         )
         projected += 1
     return projected
@@ -1629,6 +1702,7 @@ def _project_sitrep_events(conn: sqlite3.Connection, limit: int, force: bool, *,
                     metadata={"source_table": "sitrep_events", "row_id": _text(row["id"]), "source_refs": _json_array(row["source_refs_json"])},
                 ),
                 bundle_sink=bundle_sink,
+                analysis_text=body, body_complete=True,
             )
             projected += 1
         if not targeted:
@@ -1788,6 +1862,7 @@ def _project_commstat_artifacts(conn: sqlite3.Connection, limit: int, force: boo
                     ),
                 ),
                 bundle_sink=bundle_sink,
+                analysis_text=body, body_complete=True,
             )
             projected += 1
         if not targeted:
@@ -1828,6 +1903,7 @@ def prepare_native_message_bundles(
         "varac": _project_varac_messages,
         "sitrep": _project_sitrep_events,
         "commstat": _project_commstat_artifacts,
+                "local_report": _project_local_ncs_reports,
         "mesh": _project_mesh_messages,
     }
     grouped: dict[str, list[object]] = {}

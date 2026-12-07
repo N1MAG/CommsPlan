@@ -181,6 +181,27 @@ def build_local_net_outlook(
     later_limit: int = MAX_LATER_ITEMS,
     missed_review_minutes: int = MISSED_REVIEW_MINUTES,
 ) -> LocalNetOutlookSnapshot:
+    """Read a coherent worker snapshot, reusing bounded unchanged sources."""
+    from freqinout.core.local_net_projection_cache import cached_outlook
+
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    options = dict(horizon_days=horizon_days, later_limit=later_limit,
+                   missed_review_minutes=missed_review_minutes)
+    cached = cached_outlook(store, catalog, now, **options)
+    if cached is not None:
+        return cached
+    return _build_local_net_outlook_uncached(store, catalog, now, **options)
+
+
+def _build_local_net_outlook_uncached(
+    store: LocalNetStore,
+    catalog: ResourceCatalogStore,
+    now_utc: datetime | None = None,
+    *,
+    horizon_days: int = 30,
+    later_limit: int = MAX_LATER_ITEMS,
+    missed_review_minutes: int = MISSED_REVIEW_MINUTES,
+) -> LocalNetOutlookSnapshot:
     """Build active/next/later reminder rows with bounded catalog access."""
     now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     review_minutes = max(0, min(120, int(missed_review_minutes)))

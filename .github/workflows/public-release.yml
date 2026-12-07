@@ -20,6 +20,8 @@ concurrency:
 
 env:
   PYTHON_VERSION: "3.11"
+  # The app additionally requires smoke or explicit active-qualification mode and an isolated profile.
+  COMMSPLAN_CI_FAULT_TRACE: "1"
 
 jobs:
   verify:
@@ -105,6 +107,7 @@ jobs:
           python build_executable.py
 
       - name: Smoke-test unpacked application
+        id: windows_unpacked_smoke
         shell: pwsh
         env:
           FREQINOUT_CONFIG_DIR: ${{ runner.temp }}\fio-unpacked-smoke
@@ -121,8 +124,10 @@ jobs:
             $process.Refresh()
           }
           if (-not (Test-Path $marker)) {
+            $process.Refresh()
+            $exitStatus = if ($process.HasExited) { [string]$process.ExitCode } else { "still-running" }
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-            throw "Unpacked smoke test did not report readiness within 120 seconds"
+            throw "Unpacked smoke test did not report readiness; exit=$exitStatus (deadline 120 seconds)"
           }
           if ($process.HasExited) {
             if ($process.ExitCode -ne 0) { throw "Unpacked smoke test exited unexpectedly: $($process.ExitCode)" }
@@ -137,11 +142,14 @@ jobs:
           choco install innosetup --yes --no-progress
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { throw "Inno Setup compiler not found at $iscc" }
+          python packaging/windows_payload_manifest.py
+          if ($LASTEXITCODE -ne 0) { throw "Payload manifest generation failed" }
           & $iscc installer.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed: $LASTEXITCODE" }
           Copy-Item ".\Output\CommsPlan-Setup.exe" ".\CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup-unsigned.exe"
 
       - name: Install, launch, and uninstall completed installer
+        id: windows_installed_smoke
         shell: pwsh
         env:
           FREQINOUT_CONFIG_DIR: ${{ runner.temp }}\fio-installed-smoke
@@ -155,10 +163,12 @@ jobs:
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir"
           ) -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+          New-Item -ItemType Directory -Force -Path $env:FREQINOUT_CONFIG_DIR | Out-Null
+          python -c "import runpy,sys; from pathlib import Path; m=runpy.run_path('packaging/qualify_native_upgrade.py'); m['_record_windows_runtime_identity'](Path(sys.argv[1])/'CommsPlan.exe',Path(sys.argv[2]),'installed-smoke')" "$installDir" "$env:FREQINOUT_CONFIG_DIR"
+          if ($LASTEXITCODE -ne 0) { throw "Installed Windows payload does not match the built runtime" }
           $canonicalHash = (Get-FileHash (Join-Path $installDir "CommsPlan.exe") -Algorithm SHA256).Hash
           $legacyHash = (Get-FileHash (Join-Path $installDir "FreqInOut.exe") -Algorithm SHA256).Hash
           if ($canonicalHash -ne $legacyHash) { throw "Legacy launcher does not match the installed CommsPlan build" }
-          New-Item -ItemType Directory -Force -Path $env:FREQINOUT_CONFIG_DIR | Out-Null
           Set-Content (Join-Path $env:FREQINOUT_CONFIG_DIR "retain-after-uninstall.txt") "retain"
           $marker = Join-Path $env:FREQINOUT_CONFIG_DIR "packaged-smoke-test.ok"
           Remove-Item $marker -Force -ErrorAction SilentlyContinue
@@ -169,8 +179,10 @@ jobs:
             $smoke.Refresh()
           }
           if (-not (Test-Path $marker)) {
+            $smoke.Refresh()
+            $exitStatus = if ($smoke.HasExited) { [string]$smoke.ExitCode } else { "still-running" }
             Stop-Process -Id $smoke.Id -Force -ErrorAction SilentlyContinue
-            throw "Installed smoke test did not report readiness within 120 seconds"
+            throw "Installed smoke test did not report readiness; exit=$exitStatus (deadline 120 seconds)"
           }
           if ($smoke.HasExited) {
             if ($smoke.ExitCode -ne 0) { throw "Installed smoke test exited unexpectedly: $($smoke.ExitCode)" }
@@ -186,13 +198,88 @@ jobs:
             throw "Windows uninstall removed operator profile data"
           }
 
+      - name: Retain isolated Windows startup diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CommsPlan-${{ needs.verify.outputs.version }}-windows-startup-evidence
+          path: |
+            ${{ runner.temp }}/fio-unpacked-smoke/**/*.log
+            ${{ runner.temp }}/fio-unpacked-smoke/**/*.json
+            ${{ runner.temp }}/fio-installed-smoke/**/*.log
+            ${{ runner.temp }}/fio-installed-smoke/**/*.json
+          if-no-files-found: warn
+          retention-days: 3
+
       - name: Qualify populated historical and current-public upgrades and rollback
+        id: windows_upgrade_qualification
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
           python packaging/qualify_native_upgrade.py
           --package "CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup-unsigned.exe"
           --workspace "${{ runner.temp }}/commsplan-native-upgrade"
+
+      - name: Qualify native Windows desktop upgrades and rollback
+        id: windows_native_qualification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMSPLAN_CI_NATIVE_WINDOWS_QPA: "1"
+        run: >-
+          python packaging/qualify_native_upgrade.py
+          --package "CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup-unsigned.exe"
+          --workspace "${{ runner.temp }}/commsplan-native-desktop-upgrade"
+
+      - name: Retain native Windows desktop qualification evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CommsPlan-${{ needs.verify.outputs.version }}-windows-native-desktop-upgrade-evidence
+          path: |
+            ${{ runner.temp }}/commsplan-native-desktop-upgrade/**/*.json
+            ${{ runner.temp }}/commsplan-native-desktop-upgrade/**/*.log
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: Capture isolated native Windows stack on overflow
+        if: >-
+          failure() && needs.verify.outputs.production == 'false' &&
+          (steps.windows_unpacked_smoke.outcome == 'failure' ||
+           steps.windows_installed_smoke.outcome == 'failure' ||
+           steps.windows_upgrade_qualification.outcome == 'failure' ||
+           steps.windows_native_qualification.outcome == 'failure')
+        shell: pwsh
+        run: |
+          $app = Join-Path (Get-Location) 'dist/CommsPlan/CommsPlan.exe'
+          $roots = @('fio-unpacked-smoke','fio-installed-smoke','commsplan-native-upgrade','commsplan-native-desktop-upgrade') |
+            ForEach-Object { Join-Path $env:RUNNER_TEMP $_ }
+          $overflow = @($roots | Where-Object { Test-Path $_ } | ForEach-Object {
+            Get-ChildItem $_ -Filter 'packaged-smoke-faults.log' -Recurse -ErrorAction SilentlyContinue |
+              Select-String -SimpleMatch 'Windows fatal exception: stack overflow'
+          })
+          if (-not (Test-Path $app) -or $overflow.Count -eq 0) {
+            Write-Host 'No matching stack-overflow smoke evidence; native replay not run.'
+            exit 0
+          }
+          & ./packaging/prepare_windows_native_debugger.ps1
+          $setup = Get-Content (Join-Path $env:RUNNER_TEMP 'commsplan-debugger-setup/result.json') -Raw | ConvertFrom-Json
+          if ($setup.state -eq 'ready') {
+            python packaging/diagnose_windows_native.py --app "$app" --debugger "$($setup.cdb_path)" --debugger-sha256 "$($setup.cdb_sha256)" --workspace "$env:RUNNER_TEMP/commsplan-native-debug"
+          } else {
+            Write-Host "Native debugger unavailable: $($setup.reason)"
+          }
+
+      - name: Retain isolated native Windows diagnostic evidence
+        if: always() && needs.verify.outputs.production == 'false'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CommsPlan-${{ needs.verify.outputs.version }}-windows-native-stack-evidence
+          path: |
+            ${{ runner.temp }}/commsplan-native-debug/**/*.log
+            ${{ runner.temp }}/commsplan-native-debug/**/*.json
+            ${{ runner.temp }}/commsplan-debugger-setup/**/*.json
+          if-no-files-found: warn
+          retention-days: 3
 
       - name: Retain native upgrade qualification evidence
         if: always()
@@ -301,8 +388,10 @@ jobs:
             $smoke.Refresh()
           }
           if (-not (Test-Path $marker)) {
+            $smoke.Refresh()
+            $exitStatus = if ($smoke.HasExited) { [string]$smoke.ExitCode } else { "still-running" }
             Stop-Process -Id $smoke.Id -Force -ErrorAction SilentlyContinue
-            throw "Unpacked smoke test did not report readiness within 120 seconds"
+            throw "Unpacked smoke test did not report readiness; exit=$exitStatus (deadline 120 seconds)"
           }
           if ($smoke.HasExited) {
             if ($smoke.ExitCode -ne 0) { throw "Unpacked smoke test exited unexpectedly: $($smoke.ExitCode)" }
@@ -346,6 +435,8 @@ jobs:
         run: |
           choco install innosetup --yes --no-progress
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          python packaging/windows_payload_manifest.py
+          if ($LASTEXITCODE -ne 0) { throw "Payload manifest generation failed" }
           & $iscc installer.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed: $LASTEXITCODE" }
           $asset = ".\CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup.exe"
@@ -372,10 +463,12 @@ jobs:
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir"
           ) -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+          New-Item -ItemType Directory -Force -Path $env:FREQINOUT_CONFIG_DIR | Out-Null
+          python -c "import runpy,sys; from pathlib import Path; m=runpy.run_path('packaging/qualify_native_upgrade.py'); m['_record_windows_runtime_identity'](Path(sys.argv[1])/'CommsPlan.exe',Path(sys.argv[2]),'installed-smoke')" "$installDir" "$env:FREQINOUT_CONFIG_DIR"
+          if ($LASTEXITCODE -ne 0) { throw "Installed Windows payload does not match the built runtime" }
           $canonicalHash = (Get-FileHash (Join-Path $installDir "CommsPlan.exe") -Algorithm SHA256).Hash
           $legacyHash = (Get-FileHash (Join-Path $installDir "FreqInOut.exe") -Algorithm SHA256).Hash
           if ($canonicalHash -ne $legacyHash) { throw "Legacy launcher does not match the installed CommsPlan build" }
-          New-Item -ItemType Directory -Force -Path $env:FREQINOUT_CONFIG_DIR | Out-Null
           Set-Content (Join-Path $env:FREQINOUT_CONFIG_DIR "retain-after-uninstall.txt") "retain"
           $marker = Join-Path $env:FREQINOUT_CONFIG_DIR "packaged-smoke-test.ok"
           Remove-Item $marker -Force -ErrorAction SilentlyContinue
@@ -386,8 +479,10 @@ jobs:
             $smoke.Refresh()
           }
           if (-not (Test-Path $marker)) {
+            $smoke.Refresh()
+            $exitStatus = if ($smoke.HasExited) { [string]$smoke.ExitCode } else { "still-running" }
             Stop-Process -Id $smoke.Id -Force -ErrorAction SilentlyContinue
-            throw "Installed smoke test did not report readiness within 120 seconds"
+            throw "Installed smoke test did not report readiness; exit=$exitStatus (deadline 120 seconds)"
           }
           if ($smoke.HasExited) {
             if ($smoke.ExitCode -ne 0) { throw "Installed smoke test exited unexpectedly: $($smoke.ExitCode)" }
@@ -403,6 +498,19 @@ jobs:
             throw "Windows uninstall removed operator profile data"
           }
 
+      - name: Retain isolated Windows startup diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CommsPlan-${{ needs.verify.outputs.version }}-windows-startup-evidence
+          path: |
+            ${{ runner.temp }}/fio-unpacked-smoke/**/*.log
+            ${{ runner.temp }}/fio-unpacked-smoke/**/*.json
+            ${{ runner.temp }}/fio-installed-smoke/**/*.log
+            ${{ runner.temp }}/fio-installed-smoke/**/*.json
+          if-no-files-found: warn
+          retention-days: 3
+
       - name: Qualify populated historical and current-public upgrades and rollback
         env:
           GH_TOKEN: ${{ github.token }}
@@ -410,6 +518,27 @@ jobs:
           python packaging/qualify_native_upgrade.py
           --package "CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup.exe"
           --workspace "${{ runner.temp }}/commsplan-native-upgrade"
+
+      - name: Qualify native Windows desktop upgrades and rollback
+        id: windows_native_qualification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMSPLAN_CI_NATIVE_WINDOWS_QPA: "1"
+        run: >-
+          python packaging/qualify_native_upgrade.py
+          --package "CommsPlan-${{ needs.verify.outputs.version }}-windows-x86_64-setup.exe"
+          --workspace "${{ runner.temp }}/commsplan-native-desktop-upgrade"
+
+      - name: Retain native Windows desktop qualification evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CommsPlan-${{ needs.verify.outputs.version }}-windows-native-desktop-upgrade-evidence
+          path: |
+            ${{ runner.temp }}/commsplan-native-desktop-upgrade/**/*.json
+            ${{ runner.temp }}/commsplan-native-desktop-upgrade/**/*.log
+          if-no-files-found: warn
+          retention-days: 3
 
       - name: Retain native upgrade qualification evidence
         if: always()
@@ -480,8 +609,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            desktop-file-utils dpkg-dev libdbus-1-3 libegl1 libgl1 libglib2.0-0 \
-            libxkbcommon-x11-0 libxcb-cursor0 xvfb
+            desktop-file-utils dpkg-dev libdbus-1-3 libegl1 libfontconfig1 libgl1 libglib2.0-0 \
+            libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 \
+            libwayland-cursor0 libwayland-egl1 xvfb
 
       - name: Install pinned dependencies
         run: |
@@ -604,6 +734,14 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
+      - name: Select qualified macOS 15 Qt runtime
+        env:
+          COMMSPLAN_QT_RUNTIME_URL: ${{ vars.MACOS_QT_RUNTIME_URL }}
+        run: |
+          python -m venv "$RUNNER_TEMP/commsplan-build"
+          echo "$RUNNER_TEMP/commsplan-build/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/commsplan-build/bin/python" -m freqinout.core.macos_qt_runtime --wheelhouse "$RUNNER_TEMP/commsplan-qt-runtime" --install
+
       - name: Install pinned dependencies
         run: |
           python -m pip install --upgrade pip -c packaging/constraints/macos-${{ matrix.arch }}.txt
@@ -624,6 +762,7 @@ jobs:
         run: |
           python packaging/verify_release_inputs.py
           python -m PyInstaller --noconfirm --clean FreqInOut.spec
+          python packaging/verify_macos_bundle.py dist/CommsPlan.app --version "${{ needs.verify.outputs.version }}" --arch "${{ matrix.arch }}"
           codesign --verify --deep --strict --verbose=2 dist/CommsPlan.app
           dist/CommsPlan.app/Contents/MacOS/CommsPlan --smoke-test
 
@@ -751,6 +890,14 @@ jobs:
             test -n "${!name}" || { echo "$name is not configured" >&2; exit 1; }
           done
 
+      - name: Select qualified macOS 15 Qt runtime
+        env:
+          COMMSPLAN_QT_RUNTIME_URL: ${{ vars.MACOS_QT_RUNTIME_URL }}
+        run: |
+          python -m venv "$RUNNER_TEMP/commsplan-build"
+          echo "$RUNNER_TEMP/commsplan-build/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/commsplan-build/bin/python" -m freqinout.core.macos_qt_runtime --wheelhouse "$RUNNER_TEMP/commsplan-qt-runtime" --install
+
       - name: Install pinned dependencies
         run: |
           python -m pip install --upgrade pip -c packaging/constraints/macos-${{ matrix.arch }}.txt
@@ -793,6 +940,7 @@ jobs:
         run: |
           python packaging/verify_release_inputs.py --expected-tag "$GITHUB_REF"
           python -m PyInstaller --noconfirm --clean FreqInOut.spec
+          python packaging/verify_macos_bundle.py dist/CommsPlan.app --version "${{ needs.verify.outputs.version }}" --arch "${{ matrix.arch }}"
           codesign --verify --deep --strict --verbose=2 dist/CommsPlan.app
           spctl --assess --type execute --verbose=2 dist/CommsPlan.app
           dist/CommsPlan.app/Contents/MacOS/CommsPlan --smoke-test

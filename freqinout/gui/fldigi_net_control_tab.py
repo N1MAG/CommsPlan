@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import List, Dict, Optional
 import re
 
-from PySide6.QtCore import Qt, QTimer, QEvent, Signal
+from PySide6.QtCore import Qt, QTimer, QEvent, Signal, QSignalBlocker
 from PySide6.QtWidgets import (
     QFrame,
     QWidget,
@@ -58,7 +58,8 @@ from freqinout.core.fldigi_role_workspace import (
 )
 from freqinout.gui.fldigi_macro_mapping_dialog import FldigiMacroMappingDialog
 from freqinout.gui.fldigi_workspace_cards import WorkspaceBucketCard
-from freqinout.gui.net_tuning_actions import show_net_tuning_dialog
+from freqinout.gui import fldigi_ncs_workspace
+from freqinout.gui.net_tuning_actions import create_net_tuning_review_panel
 from freqinout.gui.help_registry import resolve_help_host
 from freqinout.utils.timezones import get_timezone
 from freqinout.gui.qsy_helper import (
@@ -330,6 +331,10 @@ class FldigiNetControlTab(QWidget):
         profiles = self._ncs_radio_profiles()
         selected_id = self._ncs_session_radio_id or self._ncs_selected_radio_id(profiles)
         self._draft_radio_id = selected_id
+        if (not self._net_in_progress and hasattr(self, "tx_coordination_js8_chk")
+                and self.tx_coordination_js8_chk.isChecked()
+                and getattr(self, "_tx_coordination_js8_context", None) != self._tx_coordination_js8_current_context()):
+            self.tx_coordination_js8_chk.setChecked(False)
         theme = resolve_theme(self.settings)
         self._clear_ncs_session_chip_layout()
         if not profiles:
@@ -383,7 +388,7 @@ class FldigiNetControlTab(QWidget):
         radio_id = self._selected_net_tuning_radio_id()
         button.setEnabled(radio_id > 0)
         button.setToolTip(
-            "Apply the configured FLDigi Center + Narrow tuning to this radio."
+            "Review this radio’s actual dial, audio offset and receiver filter before applying the net preset."
             if radio_id > 0
             else "Select a configured radio before applying NET FLDigi tuning."
         )
@@ -407,13 +412,33 @@ class FldigiNetControlTab(QWidget):
                 continue
         if not radio_name:
             radio_name = f"Radio {radio_id}"
-        show_net_tuning_dialog(
-            self,
-            scheduler,
-            radio_id,
-            radio_name=radio_name,
-            net_name=self.net_name_combo.currentText().strip() if hasattr(self, "net_name_combo") else "",
+        self.open_net_tuning_review(scheduler, radio_id, radio_name=radio_name)
+
+    def open_net_tuning_review(self, scheduler, radio_id: int, *, radio_name: str = "") -> None:
+        """Review one explicit radio without changing NCS/session ownership."""
+        self._close_net_tuning_review()
+        panel = create_net_tuning_review_panel(
+            scheduler, radio_id, radio_name=radio_name, parent=self._net_tuning_review_host,
         )
+        self._net_tuning_review_panel = panel
+        self._net_tuning_review_host.layout().addWidget(panel)
+        panel.closeRequested.connect(self._close_net_tuning_review)
+        self._net_tuning_review_host.show()
+        self._ncs_scroll_area.ensureWidgetVisible(self._net_tuning_review_host)
+        panel.read_button.setFocus(Qt.OtherFocusReason)
+        panel.request_preview()
+
+    def _close_net_tuning_review(self) -> None:
+        panel = getattr(self, "_net_tuning_review_panel", None)
+        self._net_tuning_review_panel = None
+        if panel is not None:
+            panel.dispose()
+            self._net_tuning_review_host.layout().removeWidget(panel)
+            panel.hide()
+            panel.deleteLater()
+        host = getattr(self, "_net_tuning_review_host", None)
+        if host is not None:
+            host.hide()
 
     def _build_session_bar(self, layout: QVBoxLayout) -> None:
         session_frame = QFrame()
@@ -476,6 +501,14 @@ class FldigiNetControlTab(QWidget):
         self.net_name_combo.setMaximumWidth(440)
         self.net_name_combo.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         context_row.addWidget(self.net_name_combo)
+        self.tx_coordination_js8_chk = QCheckBox("Include JS8 in this net")
+        self.tx_coordination_js8_chk.setAccessibleName("Include JS8 in this net")
+        self.tx_coordination_js8_chk.setToolTip(
+            "Explicitly include the bound JS8 instance as a participant in this net."
+        )
+        self.tx_coordination_js8_chk.setChecked(False)
+        self.tx_coordination_js8_chk.toggled.connect(self._remember_tx_coordination_js8_context)
+        self.net_name_combo.currentTextChanged.connect(self._clear_tx_coordination_js8_for_new_net)
 
         context_row.addSpacing(16)
         self.next_change_label = QLabel("Next Scheduled Net: (unknown)")
@@ -488,6 +521,7 @@ class FldigiNetControlTab(QWidget):
         context_row.addWidget(self.next_change_label)
         context_row.addStretch(1)
         session_layout.addLayout(context_row)
+        session_layout.addWidget(self.tx_coordination_js8_chk)
 
         partner_row = QHBoxLayout()
         self._session_partner_row = partner_row
@@ -714,7 +748,8 @@ class FldigiNetControlTab(QWidget):
         self.setup_details_frame.setVisible(self._setup_details_expanded)
         if hasattr(self, "setup_frame"):
             self.setup_frame.setVisible(self._setup_details_expanded)
-        self.macro_profile_details_btn.setChecked(self._setup_details_expanded)
+        with QSignalBlocker(self.macro_profile_details_btn):
+            self.macro_profile_details_btn.setChecked(self._setup_details_expanded)
         self.macro_profile_details_btn.setArrowType(Qt.DownArrow if self._setup_details_expanded else Qt.RightArrow)
         self.macro_profile_details_btn.setStyleSheet(self._macro_header_style())
         self._refresh_setup_summary()
@@ -796,6 +831,12 @@ class FldigiNetControlTab(QWidget):
         layout.setSpacing(10)
 
         self._build_session_bar(layout)
+        self._net_tuning_review_host = QFrame(self._ncs_scroll_content)
+        self._net_tuning_review_host.setFrameShape(QFrame.StyledPanel)
+        review_layout = QVBoxLayout(self._net_tuning_review_host)
+        review_layout.setContentsMargins(10, 8, 10, 8)
+        self._net_tuning_review_host.hide()
+        layout.addWidget(self._net_tuning_review_host)
         self._build_setup_strip(layout)
         self._build_operator_action_band(layout)
 
@@ -866,7 +907,7 @@ class FldigiNetControlTab(QWidget):
         self.copy_tfc_btn = QPushButton("TFC")
         self.copy_qru_btn = QPushButton("QRU")
         self.copy_late_btn = QPushButton("LATE")
-        self.copy_seen_locally_btn = QPushButton("Copy Seen Locally")
+        self.copy_seen_locally_btn = QPushButton("Copy Seen Locally", self.roster_frame)
         self.copy_roster_summary_btn = QPushButton("All Check-ins")
         self.copy_state_summary_btn = QPushButton("Copy Summary by State")
         self.relay_compare_btn = QPushButton("Find Relay Gaps")
@@ -1099,8 +1140,8 @@ class FldigiNetControlTab(QWidget):
         self.macro_profile_browse_btn.clicked.connect(self._choose_macro_profile)
         self.macro_profile_map_btn.clicked.connect(self._open_macro_mapping_dialog)
         self.macro_profile_clear_btn.clicked.connect(self._clear_macro_profile)
-        self.macro_profile_details_btn.clicked.connect(self._toggle_setup_details)
-        self.compare_workspace_toggle_btn.clicked.connect(self._toggle_compare_workspace)
+        self.macro_profile_details_btn.toggled.connect(self._set_setup_details_expanded)
+        self.compare_workspace_toggle_btn.toggled.connect(self._set_compare_workspace_expanded)
         self.role_combo.currentTextChanged.connect(self._on_role_changed)
         self.role_combo.currentTextChanged.connect(lambda _text: self._on_ncs_session_context_changed())
         self.net_name_combo.currentTextChanged.connect(lambda _text: self._on_ncs_session_context_changed())
@@ -1124,6 +1165,8 @@ class FldigiNetControlTab(QWidget):
         self._refresh_partner_controls()
         self._refresh_ncs_session_context()
         self._ncs_scroll_area.setWidget(self._ncs_scroll_content)
+        fldigi_ncs_workspace.install(self)
+        self._refresh_known_action_band()
         self._refresh_responsive_geometry()
 
     @staticmethod
@@ -1146,6 +1189,9 @@ class FldigiNetControlTab(QWidget):
     def _refresh_responsive_geometry(self) -> None:
         """Reflow each control row independently of optional setup content."""
         if not hasattr(self, "_ncs_scroll_content"):
+            return
+        if getattr(self, '_fldigi_workspace_installed', False):
+            fldigi_ncs_workspace.reflow(self)
             return
         try:
             width = int(self._ncs_scroll_area.viewport().width() or self.width() or 0)
@@ -1215,7 +1261,8 @@ class FldigiNetControlTab(QWidget):
     def _set_compare_workspace_expanded(self, expanded: bool) -> None:
         self._compare_workspace_expanded = bool(expanded)
         self.compare_workspace_body.setVisible(self._compare_workspace_expanded)
-        self.compare_workspace_toggle_btn.setChecked(self._compare_workspace_expanded)
+        with QSignalBlocker(self.compare_workspace_toggle_btn):
+            self.compare_workspace_toggle_btn.setChecked(self._compare_workspace_expanded)
         self.compare_workspace_toggle_btn.setText("Hide" if self._compare_workspace_expanded else "Show")
         self.compare_workspace_toggle_btn.setArrowType(Qt.DownArrow if self._compare_workspace_expanded else Qt.RightArrow)
         if hasattr(self, "roster_compare_splitter"):
@@ -1491,6 +1538,7 @@ class FldigiNetControlTab(QWidget):
             return
         text = (message or "").strip()
         self.roster_action_status.setText(text)
+        fldigi_ncs_workspace.refresh_notices(self)
         theme = resolve_theme(self.settings)
         if not text:
             self.roster_action_status.setStyleSheet("")
@@ -1523,6 +1571,7 @@ class FldigiNetControlTab(QWidget):
             return
         self.roster_action_status.setText("")
         self.roster_action_status.setStyleSheet("")
+        fldigi_ncs_workspace.refresh_notices(self)
 
     def _roster_side_has_role(self, value: object, role: str) -> bool:
         normalized = self._roster_normalize_side(value)
@@ -1790,6 +1839,8 @@ class FldigiNetControlTab(QWidget):
                 " }"
             )
             button.setChecked(scope == selected)
+        if getattr(self, '_fldigi_workspace_installed', False):
+            fldigi_ncs_workspace.refresh_scope(self)
 
     def _attendance_rows_for_state_summary(self) -> List[Dict[str, str]]:
         rows: List[Dict[str, str]] = []
@@ -1828,18 +1879,13 @@ class FldigiNetControlTab(QWidget):
         return (
             "QTableWidget#fldigiRosterTable {"
             f" background-color: {surface}; color: {text}; border: 1px solid {border};"
+            f" alternate-background-color: {surface_alt};"
             f" gridline-color: {border};"
             " selection-background-color: "
             f"{selected_bg}; selection-color: {selected_fg};"
             "}"
-            "QTableWidget#fldigiRosterTable::item {"
-            " padding: 3px 5px;"
-            "}"
             "QTableWidget#fldigiRosterTable::item:selected {"
             f" background-color: {selected_bg}; color: {selected_fg};"
-            "}"
-            "QTableWidget#fldigiRosterTable::item:alternate {"
-            f" background-color: {surface_alt};"
             "}"
             "QTableWidget#fldigiRosterTable::item:selected:active,"
             "QTableWidget#fldigiRosterTable::item:selected:!active {"
@@ -2504,6 +2550,7 @@ class FldigiNetControlTab(QWidget):
                 self._roster_configure_tfc_status_cell(row)
             else:
                 self._update_tfc_status_cell(row)
+        fldigi_ncs_workspace.refresh_readout(self)
 
     def _roster_configure_side_editor(self, row: int, column: int) -> None:
         widget = QWidget(self.roster_table)
@@ -3581,10 +3628,10 @@ class FldigiNetControlTab(QWidget):
             button.setVisible(target in visible_targets)
 
         ordered_buttons = [self._known_add_buttons[target] for target, _, _ in self._known_add_button_role_map(active_role)]
-        if ordered_buttons:
-            self.setTabOrder(self.known_op_edit, ordered_buttons[0])
-            for prev, nxt in zip(ordered_buttons, ordered_buttons[1:]):
-                self.setTabOrder(prev, nxt)
+        self._known_op_pending_focus = None
+        chain = [self.known_op_edit, *ordered_buttons, self.fcc_lookup_btn]
+        for prev, nxt in zip(chain, chain[1:]):
+            self.setTabOrder(prev, nxt)
         self._update_add_buttons_state()
 
     def _insert_known_into_bucket(self, target: str) -> None:
@@ -3974,11 +4021,29 @@ class FldigiNetControlTab(QWidget):
         theme = resolve_theme(self.settings)
         self.save_btn.setStyleSheet(button_style("eligible_success" if self._roster_dirty else "muted", theme))
 
+    def tx_coordination_js8_selected(self) -> bool:
+        return bool(self.tx_coordination_js8_chk.isChecked())
+
+    def _tx_coordination_js8_current_context(self):
+        receiver = getattr(self, "_prepared_receiver", None)
+        prepared = getattr(receiver, "prepared", None)
+        return (getattr(prepared, "association", None), getattr(self, "_ncs_session_radio_id", None) or getattr(self, "_draft_radio_id", None),
+                self.net_name_combo.currentText().strip())
+
+    def _remember_tx_coordination_js8_context(self, checked: bool) -> None:
+        self._tx_coordination_js8_context = self._tx_coordination_js8_current_context() if checked else None
+
+    def _clear_tx_coordination_js8_for_new_net(self, *_args) -> None:
+        if not self._net_in_progress:
+            self.tx_coordination_js8_chk.setChecked(False)
+
     def _set_net_button_styles(self, active: bool):
         """
         Update button highlight when a net is running.
         """
         theme = resolve_theme(self.settings)
+        if hasattr(self, "tx_coordination_js8_chk"):
+            self.tx_coordination_js8_chk.setEnabled(not active)
         if active:
             self.start_btn.setStyleSheet(button_style("muted", theme))
             self._refresh_save_button_style()
@@ -4050,6 +4115,8 @@ class FldigiNetControlTab(QWidget):
             self._activation_secondary_refresh_inflight = False
 
     def set_tab_active(self, active: bool) -> None:
+        if not active:
+            self._close_net_tuning_review()
         receiver = getattr(self, '_prepared_receiver', None)
         if not active and receiver is not None:
             receiver.deactivate()
@@ -4317,6 +4384,9 @@ class FldigiNetControlTab(QWidget):
 
     def _apply_theme(self) -> None:
         theme = resolve_theme(self.settings)
+        panel = getattr(self, "_net_tuning_review_panel", None)
+        if panel is not None:
+            panel.apply_theme(theme)
         count_style = self._count_chip_style(theme)
         for label in (
             self.total_checkins_label,
@@ -4539,6 +4609,7 @@ class FldigiNetControlTab(QWidget):
             suspended_text = f"Next Scheduled Net: (suspended until {resume_str})"
             suspended_text = f"{suspended_text} : {self._format_current_band(now_utc)}"
             self.next_change_label.setText(f"Suspended until {resume_str or 'set time'}")
+            fldigi_ncs_workspace.refresh_notices(self)
             self.next_change_label.setToolTip(suspended_text)
             self.next_change_label.setStyleSheet(alert_style)
             return
@@ -4558,10 +4629,12 @@ class FldigiNetControlTab(QWidget):
         compact_current = current_band_text.replace("Current Band:", "Now:").strip()
         compact_next = next_net_text.replace(" - ", " ").strip()
         self.next_change_label.setText(f"Next: {compact_next} | {compact_current}")
+        fldigi_ncs_workspace.refresh_notices(self)
         self.next_change_label.setToolTip(display_text)
         self.next_change_label.setStyleSheet(base_style)
 
-        # Auto end net exactly at change time if not paused
+        # Keep the live scoped session open across a scheduled change while
+        # coordination owns its protection. End Net remains operator-driven.
         if (
             delta_sec is not None
             and delta_sec <= 0
@@ -4569,10 +4642,15 @@ class FldigiNetControlTab(QWidget):
             and not self._suspend_active()
             and not self._auto_end_done
         ):
+            scheduler = getattr(self.window(), "scheduler", None)
+            preserve = getattr(scheduler, "tx_coordination_keeps_fldigi_net", None)
+            if callable(preserve) and preserve(
+                int(self._ncs_session_radio_id or 0), self._ncs_session_id,
+            ):
+                return
             self._auto_end_done = True
             log.info("FldigiNetControl: auto-ending net for scheduled frequency change.")
             self._end_net()
-            # Next scheduler tick will pick up any new next_change_utc
 
     def _effective_fldigi_log_root(self) -> Optional[Path]:
         raw_value = str(self.settings.get("fldigi_log_path", "") or "").strip()
@@ -4640,6 +4718,7 @@ class FldigiNetControlTab(QWidget):
         if getattr(self, '_preparation_shell', False) and getattr(self, '_preparation_scope', None) is None:
             if hasattr(self, 'macro_profile_status'):
                 self.macro_profile_status.setText('Select a net and radio to review local setup.')
+                self.macro_profile_details_btn.setText('Macros · Select session')
             return
         if not hasattr(self, "macro_profile_details_btn"):
             return
@@ -4658,6 +4737,7 @@ class FldigiNetControlTab(QWidget):
         else:
             header_text = f"Macro: Needs Mapping - {selected_name}" if selected_name else "Macro: Needs Mapping"
         self.macro_profile_details_btn.setText(header_text)
+        self.macro_profile_details_btn.setToolTip(header_text)
         self.macro_profile_details_btn.setStyleSheet(self._macro_header_style())
         if hasattr(self, "macro_setup_controls"):
             self.macro_setup_controls.setVisible(not selected_path or needs_mapping)
@@ -5140,9 +5220,17 @@ class FldigiNetControlTab(QWidget):
         self.known_op_edit.setCursorPosition(len(new_text))
         return True
 
-    def _focus_add_button(self, target: str) -> None:
+    def _focus_add_button(self, target: str, draft=None, role=None) -> None:
+        # Deferred focus must not escape into a hidden action after a role or
+        # draft change, nor steal focus from another control.
+        if draft is not None and (
+            not self.known_op_edit.hasFocus()
+            or self.known_op_edit.text() != draft
+            or self._current_net_control_role() != role
+        ):
+            return
         button = self._known_add_buttons.get(target)
-        if button is not None:
+        if button is not None and button.isVisible() and button.isEnabled():
             button.setFocus()
 
     def eventFilter(self, obj, event):
@@ -5160,25 +5248,25 @@ class FldigiNetControlTab(QWidget):
                 self._known_op_tab_stage = 0
             return False
         if obj is self.known_op_edit and event.type() == QEvent.KeyPress:
-            if event.key() in (Qt.Key_Tab, Qt.Key_Return, Qt.Key_Enter):
+            if (event.key() in (Qt.Key_Tab, Qt.Key_Return, Qt.Key_Enter)
+                    and not event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)):
                 if self._known_op_pending_focus:
                     target = self._known_op_pending_focus
                     self._known_op_pending_focus = None
-                    QTimer.singleShot(0, lambda t=target: self._focus_add_button(t))
+                    draft = self.known_op_edit.text()
+                    role = self._current_net_control_role()
+                    QTimer.singleShot(0, lambda t=target, d=draft, r=role: self._focus_add_button(t, d, r))
                     event.accept()
                     return True
         if obj is self.known_op_edit and event.type() == QEvent.ShortcutOverride:
-            if event.key() in (Qt.Key_Tab, Qt.Key_Return, Qt.Key_Enter):
+            if (event.key() in (Qt.Key_Tab, Qt.Key_Return, Qt.Key_Enter)
+                    and not event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)):
                 has_prefix = self._known_op_autofilled_prefix and self.known_op_edit.text().startswith(
                     self._known_op_autofilled_prefix
                 )
-                if has_prefix and self._known_op_tab_stage == 1:
-                    self._known_op_pending_focus = "tfc"
+                if has_prefix and self._known_op_tab_stage >= 1:
+                    self._known_op_pending_focus = self._known_add_button_role_map()[0][0]
                     self._known_op_tab_stage = 2
-                    event.accept()
-                    return True
-                if has_prefix and self._known_op_tab_stage >= 2:
-                    self._known_op_pending_focus = "late"
                     event.accept()
                     return True
                 if self._apply_known_autofill():
@@ -5202,6 +5290,7 @@ class FldigiNetControlTab(QWidget):
             self.known_op_edit.setText(formatted)
 
     def _on_known_op_text_changed(self) -> None:
+        self._known_op_pending_focus = None
         if (
             self._known_op_autofilled_prefix
             and not self.known_op_edit.text().startswith(self._known_op_autofilled_prefix)
@@ -5222,6 +5311,7 @@ class FldigiNetControlTab(QWidget):
             self.copy_state_summary_btn.setEnabled(visible)
             if hasattr(self, "post_net_actions_label"):
                 self.post_net_actions_label.setVisible(visible)
+        fldigi_ncs_workspace.refresh_notices(self)
 
     def _update_add_buttons_state(self) -> None:
         theme = resolve_theme(self.settings)
@@ -5922,6 +6012,7 @@ class FldigiNetControlTab(QWidget):
             self.net_session_status_changed.emit(
                 "FLDIGI", False, int(session_radio_id or 0), session_id
             )
+            self.tx_coordination_js8_chk.setChecked(False)
             self._ncs_session_radio_id = None
             self._ncs_session_id = ""
             return
@@ -6020,6 +6111,7 @@ class FldigiNetControlTab(QWidget):
         self.net_session_status_changed.emit(
             "FLDIGI", False, int(session_radio_id or 0), session_id
         )
+        self.tx_coordination_js8_chk.setChecked(False)
         self._ncs_session_radio_id = None
         self._ncs_session_id = ""
 

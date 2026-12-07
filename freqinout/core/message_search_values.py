@@ -87,6 +87,8 @@ def searchable_text_values(value: object, *, depth: int = 0) -> tuple[str, ...]:
     if is_dataclass(value) and not isinstance(value, type):
         parts: list[str] = []
         for field in fields(value):
+            if field.metadata.get('searchable') is False:
+                continue
             item_parts = searchable_text_values(getattr(value, field.name, None), depth=depth + 1)
             if item_parts:
                 parts.append(str(field.name))

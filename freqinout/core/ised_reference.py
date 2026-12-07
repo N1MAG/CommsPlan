@@ -219,7 +219,7 @@ class IsedReference:
             conn.close()
             conn = None
             check()
-            with temporary.open("rb") as handle:
+            with temporary.open("r+b") as handle:
                 os.fsync(handle.fileno())
             with reference._LOCK:
                 check()
@@ -230,7 +230,7 @@ class IsedReference:
                     backup_stage = temporary.with_suffix(".previous")
                     try:
                         shutil.copyfile(self.path,backup_stage)
-                        with backup_stage.open("rb") as handle:
+                        with backup_stage.open("r+b") as handle:
                             os.fsync(handle.fileno())
                         os.replace(backup_stage,backup)
                     finally:

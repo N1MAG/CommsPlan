@@ -115,7 +115,14 @@ def collect_topic_evidence(parts: Mapping[str, object] | Sequence[tuple[str, obj
 
 
 def _topic_evidence_for_text(text: object) -> Mapping[str, tuple[str, ...]]:
-    haystack = f" {str(text or '').lower()} "
+    value = str(text or '')
+    # Net-message traffic is not a road condition. These exact decoded form
+    # prompts are scaffolding, while answers and authored remarks stay intact.
+    value = re.sub(r"\bdo you have any traffic\s*\?", "", value, flags=re.IGNORECASE)
+    if (re.search(r"current operational status", value, flags=re.IGNORECASE)
+            and re.search(r"additional information sources available", value, flags=re.IGNORECASE)):
+        value = re.sub(r"\bsituation report(?=\s+\*?(?:no significant|detailed sitrep|status report currently))", "", value, count=1, flags=re.IGNORECASE)
+    haystack = f" {value.lower()} "
     found: dict[str, tuple[str, ...]] = {}
     for topic in TOPIC_TAXONOMY:
         patterns = _TOPIC_PATTERNS.get(topic, ())
@@ -178,13 +185,25 @@ def analyze_spotter_text(
         _spotter_status_summary(raw),
         status_summary,
     )
+    semantic_subject = subject
+    # New indexed summaries consume the same evidence as condition filters.
+    # Existing indexed titles are corrected by the read worker too.
+    if parsed_form_code and response_code:
+        from freqinout.core.condition_summary import condition_summary
+        from freqinout.core.inbox_content_evidence import content_evidence
+        from freqinout.core.message_projection_payload import ProjectedMessagePayload
+        evidence = content_evidence(ProjectedMessagePayload(
+            message_id='', canonical_key='', source_family='spotter',
+            message_type=str(form_name or parsed_form_code), body_preview=raw))
+        if evidence.conditions or evidence.evidence:
+            subject = condition_summary(subject, evidence)
     state = _clean_state(_first_nonempty(fields.get("ST"), _field_after_label(raw, "State (2-letter code)"), _field_after_label(raw, "State")))
     grid = _clean_grid(_first_nonempty(fields.get("GR"), _field_after_label(raw, "Maidenhead Grid Square"), _field_after_label(raw, "Grid")))
     to_value = _clean_group_or_call(_first_nonempty(to_call, fields.get("TO")))
     from_value = _clean_call(_first_nonempty(from_call, fields.get("FR")))
     date_summary = _form_date_summary(fields.get("DA", ""))
     form_title = str(form_name or "").strip()
-    topic_evidence = collect_topic_evidence((("body", raw), ("form", form_title), ("subject", subject)))
+    topic_evidence = collect_topic_evidence((("body", raw), ("form", form_title), ("subject", semantic_subject)))
     topics = tuple(topic_evidence.keys())
     metadata = {str(k): str(v) for k, v in fields.items()}
     if status_summary:
@@ -201,10 +220,10 @@ def analyze_spotter_text(
         state=state,
         grid=grid,
         groups=_groups_from_values(to_value, raw),
-        subject=subject,
+        subject=semantic_subject,
         body=raw,
     )
-    operator_attention = bool(topics or state or grid or subject)
+    operator_attention = bool(topics or state or grid or semantic_subject)
     info = MessageIntelligence(
         source_type=source_type,
         form_name=form_title or _spotter_form_code(raw),
@@ -647,9 +666,13 @@ def _term_matches(haystack: str, term: str) -> bool:
     needle = str(term or "").strip().lower()
     if not needle:
         return False
+    if needle == "ration":
+        return bool(re.search(r"(?<![a-z0-9])ration(?:s|ing|ed)?(?![a-z0-9])", haystack))
     if re.fullmatch(r"[a-z0-9+-]{1,4}", needle):
         return bool(re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack))
-    return needle in haystack
+    # Long terms include intentional stems such as injur and ration. Start at
+    # a token boundary so operations cannot match ration.
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(needle)}", haystack))
 
 
 def _first_nonempty(*values: object) -> str:

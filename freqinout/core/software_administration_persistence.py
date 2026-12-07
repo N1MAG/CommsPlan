@@ -132,6 +132,102 @@ _APP_COLUMNS = {
     'varac_incoming_path': ('varac', 'incoming_path'),
 }
 
+def _save_external_spotter_launch(store, conn, profile, path):
+    """Save the external launch identity while retaining radio launch choices."""
+    import json
+    from dataclasses import replace
+    from freqinout.core.multi_radio_store import _utc_now_iso
+
+    radio_id = int(profile['id'])
+    conn.execute(
+        'UPDATE device_profiles SET use_external_js8spotter=? '
+        'WHERE id=? AND use_external_js8spotter IS NULL',
+        (int(bool(profile.get('use_external_js8spotter'))), radio_id),
+    )
+    records = list(store.list_radio_software_identity_records(radio_id))
+    record = next((item for item in records if item.family_key == 'external_js8spotter'), None)
+    component = None
+    if record is not None:
+        component = next((item for item in record.components
+                          if item.component_id == 'external-js8spotter'), None)
+        if component is None:
+            raise ValueError('The External Spotter identity needs repair before its application can be saved.')
+        argv = (path, *component.argv[1:])
+        component_readiness = dict(component.readiness)
+        if 'executable' in component_readiness:
+            component_readiness['executable'] = path
+        component_launch = dict(component.launch)
+        if not path:
+            component_launch['operator_starts'] = True
+            component_launch['at_startup'] = False
+        component = replace(component, argv=argv, readiness=component_readiness, launch=component_launch)
+        launch = dict(record.launch)
+        launch_argv = dict(launch.get('argv') or {})
+        launch_argv[component.component_id] = argv
+        launch['argv'] = launch_argv
+        readiness = dict(record.readiness)
+        if component.component_id in readiness:
+            readiness[component.component_id] = component_readiness
+        updated = replace(record, components=tuple(
+            component if item.component_id == component.component_id else item
+            for item in record.components
+        ), launch=launch, readiness=readiness)
+        records = [updated if item.family_key == 'external_js8spotter' else item for item in records]
+        record = updated
+
+    rows = conn.execute(
+        "SELECT * FROM radio_launch_bundle_items WHERE radio_profile_id=? AND app_name='JS8Spotter' "
+        "ORDER BY enabled DESC, display_order, instance_key", (radio_id,),
+    ).fetchall()
+    exact_key = f'{record.bundle_id}:external-js8spotter' if record else ''
+    exact = next((row for row in rows if row['instance_key'] == exact_key), None)
+    active = [row for row in rows if row['enabled']]
+    if exact is None and len(active) != 1 and len(rows) > 1:
+        raise ValueError('Multiple External Spotter launch entries need review in Launch Control.')
+    row = exact or (active[0] if len(active) == 1 else rows[0] if rows else None)
+    if row is not None:
+        try:
+            readiness = json.loads(row['readiness_json'] or '{}')
+        except (ValueError, TypeError):
+            raise ValueError('Review the External Spotter launch settings before saving.')
+        if not isinstance(readiness, dict):
+            raise ValueError('Review the External Spotter launch settings before saving.')
+        if 'executable' in readiness:
+            readiness['executable'] = path
+        if not path:
+            readiness['operator_starts'] = True
+        conn.execute(
+            'UPDATE radio_launch_bundle_items SET path_override=?, readiness_json=?, updated_utc=? '
+            'WHERE radio_profile_id=? AND instance_key=?',
+            (path, json.dumps(readiness, sort_keys=True), _utc_now_iso(), radio_id, row['instance_key']),
+        )
+    elif path:
+        conn.execute(
+            "INSERT INTO radio_launch_bundles "
+            "(radio_profile_id,schema_version,launch_enabled,migrated_from_legacy,updated_utc) "
+            "VALUES (?,1,0,0,?) ON CONFLICT(radio_profile_id) DO NOTHING",
+            (radio_id, _utc_now_iso()),
+        )
+        dependencies = []
+        readiness = {}
+        if component is not None:
+            cross = record.launch.get('cross_family_dependencies', {})
+            dependencies = [str(item.get('family_key')) for item in cross.get(component.component_id, ())
+                            if item.get('family_key')]
+            readiness = dict(component.readiness)
+        conn.execute(
+            "INSERT INTO radio_launch_bundle_items "
+            "(radio_profile_id,instance_key,app_name,display_order,enabled,launch_at_startup,"
+            "monitor_health,command_override,path_override,dependencies_json,readiness_json,updated_utc) "
+            "VALUES (?,?,'JS8Spotter',55,0,0,0,'',?,?,?,?)",
+            (radio_id, exact_key or f'external-js8spotter:{radio_id}:external-js8spotter', path,
+             json.dumps(dependencies), json.dumps(readiness), _utc_now_iso()),
+        )
+    if record is not None:
+        store.save_radio_software_identity_records(
+            radio_id, records, expected_generation=store.radio_software_identity_generation(radio_id)
+        )
+
 
 def save_software_fields(store, expected_profile, baseline, proposed, families):
     """Atomic changed-field save for compact legacy forms; no implicit Use changes.
@@ -167,6 +263,11 @@ def save_software_fields(store, expected_profile, baseline, proposed, families):
             raise ValueError(' '.join(issues))
     def equivalent(a, b):
         return str(a if a is not None else '') == str(b if b is not None else '')
+    def saved_value(profile, column):
+        raw_key = f'saved_{column}'
+        if column in {'js8_host', 'js8_port', 'flrig_port'} and raw_key in profile:
+            return profile[raw_key]
+        return profile.get(column)
     with store.configuration_save_transaction() as transaction:
         with store.connect() as conn:
             current = store.get_device_profile(radio_id)
@@ -176,12 +277,41 @@ def save_software_fields(store, expected_profile, baseline, proposed, families):
             updates, app_updates = {}, {}
             links = {'js8call': 'js8_instance_id', 'fast_light': 'fast_light_config_id', 'varac': 'varac_node_id'}
             tables = {'js8call': 'js8_instances', 'fast_light': 'fast_light_configs', 'varac': 'varac_nodes'}
+            canonical_families = {row[0] for row in conn.execute(
+                'SELECT family_key FROM radio_software_identity_records WHERE radio_profile_id=?', (radio_id,)
+            )}
             for key, value in changed.items():
                 column = _PROFILE_COLUMNS.get(key, key)
-                if column not in columns:
+                if key in _APP_COLUMNS and key != 'path_js8spotter':
+                    owner = 'commstat' if key == 'path_commstat' else _APP_COLUMNS[key][0]
+                    if owner in canonical_families:
+                        raise ValueError('Use Edit configuration to update this saved application identity.')
+                if column not in columns and key not in _APP_COLUMNS:
                     raise ValueError(f'{key} requires the application configuration editor; this form cannot save it.')
-                if not equivalent(current.get(column), expected_profile.get(column)):
+                if not equivalent(saved_value(current, column), saved_value(expected_profile, column)):
                     raise ConfigurationConflict(f'{key} changed after this editor opened; review both values.')
+                if key == 'path_js8spotter' and (
+                    '_external_spotter_launch_token' in expected_profile
+                    and current.get('_external_spotter_launch_token')
+                    != expected_profile['_external_spotter_launch_token']
+                ):
+                    raise ConfigurationConflict('External Spotter launch settings changed after this editor opened; review both values.')
+                if key == 'path_js8spotter' and (
+                    'external_js8spotter' in canonical_families or not current.get('js8_instance_id')
+                ):
+                    _save_external_spotter_launch(store, conn, current, str(value or '').strip())
+                    continue
+                if key == 'path_js8spotter':
+                    peer_rows = conn.execute(
+                        'SELECT id FROM device_profiles WHERE js8_instance_id=? '
+                        'AND use_external_js8spotter IS NULL', (current['js8_instance_id'],)
+                    ).fetchall()
+                    for peer in peer_rows:
+                        peer_profile = store.get_device_profile(int(peer[0]))
+                        conn.execute(
+                            'UPDATE device_profiles SET use_external_js8spotter=? WHERE id=?',
+                            (int(bool(peer_profile.get('use_external_js8spotter'))), int(peer[0])),
+                        )
                 if key in _APP_COLUMNS:
                     family, app_column = _APP_COLUMNS[key]
                     instance_id = int(current.get(links[family]) or 0)
@@ -189,14 +319,18 @@ def save_software_fields(store, expected_profile, baseline, proposed, families):
                         raise ValueError('Assign this application through Manage instances before editing its settings.')
                     if instance_id != int(expected_profile.get(links[family]) or 0):
                         raise ConfigurationConflict('The radio application assignment changed; reopen it to review.')
-                    row = dict(conn.execute(f'SELECT * FROM {tables[family]} WHERE id=?', (instance_id,)).fetchone())
-                    if not equivalent(row.get(app_column), expected_profile.get(column)):
+                    found = conn.execute(f'SELECT * FROM {tables[family]} WHERE id=?', (instance_id,)).fetchone()
+                    if found is None:
+                        raise ConfigurationConflict('The saved application no longer exists; reopen it to review.')
+                    row = dict(found)
+                    if not equivalent(row.get(app_column), saved_value(expected_profile, column)):
                         raise ConfigurationConflict(f'{key} application and radio records disagree; review Edit configuration.')
                     app_updates.setdefault(family, (row, {}))[1][app_column] = value
-                if isinstance(value, (dict, list)):
-                    import json
-                    value = json.dumps(value, sort_keys=True, separators=(',', ':'))
-                updates[column] = value
+                if column in columns:
+                    if isinstance(value, (dict, list)):
+                        import json
+                        value = json.dumps(value, sort_keys=True, separators=(',', ':'))
+                    updates[column] = value
             if 'varac' in families and {'varac_bbs_dir', 'varac_bbs_archive_dir'} & updates.keys():
                 if conn.execute('SELECT 1 FROM varac_cluster_members WHERE device_profile_id=? AND enabled=1', (radio_id,)).fetchone():
                     raise ValueError('Open Cluster settings to change shared BBS and archive folders.')
@@ -209,11 +343,20 @@ def save_software_fields(store, expected_profile, baseline, proposed, families):
                     _validate_software_application_claims_conn(conn, family, {'id': app['id'], **{k: v for k, v in fields.items() if k in {'ini_path', 'incoming_path'}}})
                 {'js8call': store.save_js8_instance, 'fast_light': store.save_fast_light_config,
                  'varac': store.save_varac_node}[family](app)
+            if ('path_js8spotter' in changed and current.get('js8_instance_id')
+                    and 'external_js8spotter' not in canonical_families):
+                _save_external_spotter_launch(store, conn, current, str(changed['path_js8spotter'] or '').strip())
             if updates:
                 updates['updated_utc'] = _utc_now_iso()
                 conn.execute('UPDATE device_profiles SET ' + ', '.join(f'{key}=?' for key in updates) + ' WHERE id=?',
                              [*updates.values(), radio_id])
             result = store.get_device_profile(radio_id)
+            for key, value in changed.items():
+                if key not in _APP_COLUMNS:
+                    continue
+                column = _PROFILE_COLUMNS.get(key, key)
+                if not equivalent(saved_value(result, column), value):
+                    raise ValueError(f'Saved {key} did not match the reviewed value. No changes were saved.')
         transaction.complete()
     return result
 

@@ -5,20 +5,22 @@ import json
 import weakref
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal, Slot
+from PySide6.QtCore import QEvent, QThread, Qt, Signal, Slot
 from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLabel, QPlainTextEdit,
     QPushButton, QVBoxLayout, QWidget,
     QToolButton,
 )
-from freqinout.core.bbs_access_policy import effective_callsigns
+from freqinout.core.bbs_access_policy import access_policy_description, effective_callsigns
 from freqinout.core.multi_radio_store import MultiRadioStore
 from freqinout.core.varac_bbs_sync import (
     apply_bbs_sync_plan, build_bbs_sync_plan, get_bbs_from_varac, import_bbs_from_varac,
     load_station_access, save_station_access,
 )
-from freqinout.gui.bbs_access_editor import BbsAccessEditor
+from freqinout.gui.bbs_access_lookup import BbsAccessLookupEditor
+from freqinout.gui.responsive_geometry import CompactActionRow
+from freqinout.gui.theme import active_app_theme, button_style
 
 _SYNC_JOBS = set()
 
@@ -87,58 +89,73 @@ class BbsVaracSyncPanel(QWidget):
         self._mutation_active = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("Who may connect to VarAC BBS?")
+        title = QLabel("Who may use this BBS?")
         layout.addWidget(title)
-        self.admission_summary = QLabel("Saved station admission is not loaded.")
+        self.admission_summary = QLabel("Saved BBS access is not loaded.")
         self.admission_summary.setWordWrap(True)
         layout.addWidget(self.admission_summary)
         self.access_toggle = QToolButton()
-        self.access_toggle.setText("Edit station connection access…")
+        self.access_toggle.setText("Edit BBS access…")
         self.access_toggle.setCheckable(True)
-        layout.addWidget(self.access_toggle)
+        layout.addWidget(self.access_toggle, 0, Qt.AlignLeft)
         self.access_form = QWidget()
         access_layout = QVBoxLayout(self.access_form)
         access_layout.setContentsMargins(0, 0, 0, 0)
-        note = QLabel("This admission list applies to all BBS locations served by an instance. "
+        note = QLabel("This native BBS service list applies to all locations served by an instance; it is not a general chat or connection gate. "
                       "A restricted list can prevent a visitor from reaching a location even when its location policy allows them. "
-                      "Location access and CommsPlan Inbound Guard remain separate.")
+                      "CommsPlan Location Policies add a separate restriction. File RX Guard handles received files separately.")
         note.setWordWrap(True)
         access_layout.addWidget(note)
-        self.limit_check = QCheckBox("Limit native BBS connections to this list")
+        self.limit_check = QCheckBox("Limit BBS service access to this list")
         access_layout.addWidget(self.limit_check)
-        self.access_editor = BbsAccessEditor(operator_db_path=self.db_path.with_name("freqinout_nets.db"))
+        self.access_editor = BbsAccessLookupEditor(operator_db_path=self.db_path.with_name("freqinout_nets.db"))
+        self.access_editor.retain_pending_on_hide = True
         access_layout.addWidget(self.access_editor)
         self.save_button = QPushButton("Save CommsPlan access")
-        access_layout.addWidget(self.save_button)
+        access_layout.addWidget(self.save_button, 0, Qt.AlignLeft)
         self.access_form.setVisible(False)
         self.access_toggle.toggled.connect(self.access_form.setVisible)
         layout.addWidget(self.access_form)
-        guidance = QLabel("Save records CommsPlan intent only. Get reads VarAC into CommsPlan after review. "
-                          "Update writes saved CommsPlan BBS settings to the reviewed INIs. Close VarAC before updating; CommsPlan will not stop or restart it.")
+        guidance = QLabel("Native VarAC settings are separate. Get imports after review; Update writes saved CommsPlan settings after review. Close VarAC before updating; it will not be stopped or restarted.")
         guidance.setWordWrap(True)
         layout.addWidget(guidance)
         self.scope_combo = QComboBox()
         self.scope_combo.addItem("Update selected radio only", False)
         self.scope_combo.addItem("Update enabled members of this radio's cluster", True)
         self.scope_combo.setAccessibleName("Native BBS update scope")
-        layout.addWidget(self.scope_combo)
+        layout.addWidget(self.scope_combo, 0, Qt.AlignLeft)
         self.get_button = QPushButton("Get from VarAC…")
         self.update_button = QPushButton("Update VarAC…")
-        layout.addWidget(self.get_button)
-        layout.addWidget(self.update_button)
-        self.status = QLabel("Loading saved station admission…")
+        self.native_actions = CompactActionRow(self.get_button, self.update_button)
+        layout.addWidget(self.native_actions)
+        self.status = QLabel("Loading saved BBS access…")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.limit_check.toggled.connect(self._changed)
         self.access_editor.changed.connect(self._changed)
+        self.access_editor.pending_changed.connect(lambda _pending: self._controls(not self._busy))
         self.save_button.clicked.connect(self._save)
         self.get_button.clicked.connect(lambda: self._start("get"))
         self.update_button.clicked.connect(self._review_update)
+        self._apply_button_roles()
         self._start("load")
+
+    def _apply_button_roles(self):
+        theme = active_app_theme()
+        self.save_button.setStyleSheet(button_style("primary", theme))
+        for button in (self.get_button, self.update_button,
+                       self.access_editor.choose_button, self.access_editor.refresh_button):
+            button.setStyleSheet(button_style("muted", theme))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange):
+            if hasattr(self, "save_button"):
+                self._apply_button_roles()
 
     def _changed(self, *_args):
         self._dirty = True
-        self.status.setText("Unsaved CommsPlan access changes. Save before updating VarAC.")
+        self.status.setText("Unsaved CommsPlan access changes. Save before updating VarAC; native enforcement is unverified.")
 
     def radio_changed(self):
         if self._mutation_active:
@@ -164,8 +181,8 @@ class BbsVaracSyncPanel(QWidget):
         for widget in (self.access_editor, self.limit_check, self.scope_combo,
                        self.save_button, self.get_button, self.update_button):
             widget.setEnabled(enabled)
-        self.save_button.setEnabled(enabled and self._loaded)
-        self.update_button.setEnabled(enabled and self._loaded)
+        self.save_button.setEnabled(enabled and self._loaded and not self.access_editor.has_pending_changes)
+        self.update_button.setEnabled(enabled and self._loaded and not self.access_editor.has_pending_changes)
 
     def _start(self, action, value=None):
         if self._busy:
@@ -183,13 +200,19 @@ class BbsVaracSyncPanel(QWidget):
 
     def _save(self):
         if not self._loaded:
-            self.status.setText("Saved station access is not loaded. Get from VarAC or reopen this page before saving.")
+            self.status.setText("Saved BBS access is not loaded. Get from VarAC or reopen this page before saving.")
+            return
+        if self.access_editor.has_pending_changes:
+            self.status.setText("Finish or cancel pending membership changes before saving BBS access.")
             return
         self._start("save", dict(policy=self.access_editor.policy(), limit_access=self.limit_check.isChecked()))
 
     def _review_update(self):
         if not self._loaded:
-            self.status.setText("Load saved CommsPlan station admission before updating VarAC.")
+            self.status.setText("Load saved CommsPlan BBS access before updating VarAC.")
+            return
+        if self.access_editor.has_pending_changes:
+            self.status.setText("Finish or cancel pending membership changes before updating VarAC.")
             return
         if self._dirty or self._radio_dirty():
             self.status.setText("Save CommsPlan access and the selected radio's service changes before Update VarAC.")
@@ -228,10 +251,13 @@ class BbsVaracSyncPanel(QWidget):
             self._dirty = False
             count = len(effective_callsigns(self.access_editor.policy()))
             self.admission_summary.setText(
-                f"Saved BBS access: restricted to the allowlist. Current entries: {count}." if self.limit_check.isChecked()
-                else "Saved CommsPlan admission: no native callsign restriction. Location policies still apply."
+                (f"Saved CommsPlan BBS access: {count} allowed stations.\n"
+                 + access_policy_description(self.access_editor.policy())) if self.limit_check.isChecked() and count else
+                "Saved restriction has an empty list; it does not establish restricted access. Review the allowed stations before Save. Native VarAC enforcement is unverified."
+                if self.limit_check.isChecked()
+                else "Saved CommsPlan BBS access: no native callsign restriction. Location policies still apply."
             )
-            self.status.setText("Saved in CommsPlan. VarAC INIs are unchanged." if action == "save" else "Saved station admission loaded. VarAC INIs are unchanged.")
+            self.status.setText("Saved in CommsPlan. VarAC INIs are unchanged; native enforcement is unverified." if action == "save" else "Saved BBS access loaded. Native VarAC enforcement is unverified.")
             if action == "save":
                 self.saved.emit()
         elif action == "get":
@@ -239,9 +265,9 @@ class BbsVaracSyncPanel(QWidget):
                     f"BBS: {'on' if value['enable_bbs'] else 'off'}\nFolder: {value['bbs_directory']}\n"
                     f"Announce: {value['announce']}\nLimit access: {value['limit_access']}\n"
                     f"Allowed callsigns: {','.join(value['allowed_callsigns']) or 'none'}\n\n"
-                    "Import replaces this radio's CommsPlan BBS service settings and station admission list. "
+                    "Import replaces this radio's CommsPlan BBS service settings and BBS access list. "
                     "Group provenance cannot be recovered from VarAC; these callsigns become manual entries. "
-                    "Unsaved drafts are replaced. Location and Inbound Guard policies remain unchanged. No INI is written.")
+                    "Unsaved drafts are replaced. Location Policies and File RX Guard settings remain unchanged. No INI is written.")
             if self._confirm("Get from VarAC — review import", text):
                 self._start("import", value)
             else:

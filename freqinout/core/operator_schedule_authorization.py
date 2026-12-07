@@ -13,7 +13,7 @@ import sqlite3
 from uuid import uuid4
 from freqinout.core.scheduler_permission import (
     assigned_model, needs_reconciliation, pause_state, permission_blocker,
-    reconcile_permission, record_pause, audit_change,
+    reconcile_permission, record_pause, audit_change, model_allows_scheduling, bool_value,
 )
 
 TABLE = 'operator_schedule_authorizations'
@@ -101,14 +101,22 @@ def ensure_schedule_authorization_schema(conn):
         'radio_id IN (SELECT id FROM device_profiles WHERE js8_instance_id=OLD.id AND use_js8call=1)')
     triggers('fast_light_configs',('enabled','flrig_host','flrig_port','fldigi_host','fldigi_port','flrig_path','fldigi_path'),
         'radio_id IN (SELECT id FROM device_profiles WHERE fast_light_config_id=OLD.id AND (use_flrig=1 OR use_fldigi=1))')
+    for definition in operator_control_trigger_definitions().values():
+        conn.execute(definition)
+
+
+def operator_control_trigger_definitions():
+    """Current owner definitions, also used for cold-copy compatibility checks."""
+    definitions = {}
     for event in ('INSERT','UPDATE','DELETE'):
         ref='OLD' if event=='DELETE' else 'NEW'
         changed = ''
         if event == 'UPDATE':
             changed = " AND json_extract(CASE WHEN json_valid(OLD.value) THEN OLD.value ELSE '{}' END, '$.\"' || radio_id || '\"') IS NOT json_extract(CASE WHEN json_valid(NEW.value) THEN NEW.value ELSE '{}' END, '$.\"' || radio_id || '\"')"
-        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS ocs_schedule_operator_controls_{event.lower()}
+        definitions[f'ocs_schedule_operator_controls_{event.lower()}'] = f"""CREATE TRIGGER IF NOT EXISTS ocs_schedule_operator_controls_{event.lower()}
             AFTER {event} ON kv WHEN {ref}.key='radio_operator_controls' BEGIN
-            UPDATE {TABLE} SET enabled=0,reason='configuration changed' WHERE enabled=1{changed}; END""")
+            UPDATE {TABLE} SET enabled=0,reason='configuration changed' WHERE enabled=1{changed}; END"""
+    return definitions
 
 
 def _data(value, default):
@@ -156,6 +164,12 @@ def _saved_inputs(store, radio_id):
         js8 = conn.execute('SELECT * FROM js8_instances WHERE id=?',(profile.get('js8_instance_id'),)).fetchone()
         fast = conn.execute('SELECT * FROM fast_light_configs WHERE id=?',(profile.get('fast_light_config_id'),)).fetchone()
         bindings = _binding_evidence(conn,radio_id)
+    # Compatibility projections can supply loopback defaults for legacy
+    # callers. Schedule approval requires the actual saved control endpoint.
+    if js8 is not None and profile.get('control_backend') == 'js8call':
+        profile.update(js8_host=js8['host'], js8_port=js8['port'])
+    if fast is not None and profile.get('control_backend') == 'flrig':
+        profile.update(flrig_host=fast['flrig_host'], flrig_port=fast['flrig_port'])
     evidence = dict(profile=_selected(profile,RADIO_FIELDS),model=_selected(model,MODEL_FIELDS),
         model_id=model.get('id'),plan_id=plan.get('id'),plan=_selected(plan,PLAN_FIELDS),
         assignment=_selected(assignment,('frequency_plan_id','assignment_state','scheduler_mode','starts_utc','ends_utc')),
@@ -314,11 +328,12 @@ def review_schedule(store, radio_id, *, now=None):
         if backend not in {'manual','none'}:
             host,port = (('js8_host','js8_port') if backend=='js8call' else ('flrig_host','flrig_port') if backend=='flrig' else ('rig_host','rig_port'))
             try:
-                if not profile.get(host) or not 1 <= int(profile.get(port) or 0) <= 65535:
+                if not str(profile.get(host) or '').strip() or not 1 <= int(profile.get(port) or 0) <= 65535:
                     raise ValueError
             except (ValueError,TypeError):
                 issues.append('Choose a complete saved control endpoint for this radio.')
-                structured.append(conflict_issue('radio.endpoint_incomplete','readiness','Choose a complete saved control endpoint for this radio.',radio_id=radio_id,plan_id=plan.get('id'),impact='Automatic tuning cannot use an incomplete control address.',instructions='Open this radio setup, correct its control endpoint, save and return to recheck.',remedies=[repair('Edit radio connection…','radio',radio_id=radio_id,plan_id=plan.get('id'),field='control_backend')]))
+                plan_id = (plan or {}).get('id')
+                structured.append(conflict_issue('radio.endpoint_incomplete','readiness','Choose a complete saved control endpoint for this radio.',radio_id=radio_id,plan_id=plan_id,impact='Automatic tuning cannot use an incomplete control address.',instructions='Open this radio setup, correct its control endpoint, save and return to recheck.',remedies=[repair('Edit radio connection…','radio',radio_id=radio_id,plan_id=plan_id,field='control_backend')]))
         for use,link,table in (('use_js8call','js8_instance_id','js8_instances'),('use_flrig','fast_light_config_id','fast_light_configs'),('use_fldigi','fast_light_config_id','fast_light_configs')):
             if profile.get(use):
                 with store.connect_readonly() as conn:
@@ -376,6 +391,7 @@ def review_schedule(store, radio_id, *, now=None):
         from freqinout.core.schedule_assignment_information import frequency_plan_schedule_information
         information=frequency_plan_schedule_information(plan) if plan else []
         return dict(structured_issues=structured,state=state,label=label,fingerprint=fingerprint,valid=valid,information=information,issues=list(dict.fromkeys(issues)),warnings=warnings,
+            model_scheduling_enabled=(model_allows_scheduling(model) if model and bool_value(model.get('enabled',1),True) and str(model.get('status') or 'saved')=='saved' else None),
             next_event=next_event,plan_name=plan.get('name') or '',time_basis='UTC (fixed; no DST shift)',enabled=approved,
             approval_token=approval.get('approval_token') if approved else '',radio_name=profile.get('name') or '',
             operator_paused=operator_paused,operator_pause_token=pause['operator_pause_token'],

@@ -20,7 +20,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Optional, List, Tuple, Mapping, Sequence
 
-from PySide6.QtCore import Qt, QTimer, Signal, QSize, QSignalBlocker, QObject, QThread
+from PySide6.QtCore import Qt, QTimer, Signal, QSize, QSignalBlocker, QObject, QThread, QEvent, Slot
 from PySide6.QtGui import QAction, QIcon, QIntValidator, QColor, QBrush, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QWidget,
@@ -60,6 +60,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate,
     QStyle,
     QSpinBox,
+    QDoubleSpinBox,
     QTabWidget,
 )
 
@@ -69,10 +70,11 @@ from PySide6.QtWidgets import (
 _VarACNativeQThread = QThread
 
 from freqinout.core.logger import log, set_log_level, get_log_level, _get_log_file
-from freqinout.core.perf_metrics import emit_span, span as perf_span
+from freqinout.core.perf_metrics import PhaseTimings, emit_span, span as perf_span
 from freqinout.core.checkins_db import ensure_operator_checkins_schema, get_all_operators as get_shared_operators
 from freqinout.core.settings_manager import SettingsManager
 from freqinout.gui.bbs_access_editor import BbsAccessEditor
+from freqinout.gui.responsive_geometry import CompactActionRow
 from freqinout.gui.operator_station_setup import OperatorStationSetup
 from freqinout.core.config_paths import get_fldigi_checkin_dir, get_config_dir
 from freqinout.core.config_autodiscovery import (
@@ -133,8 +135,10 @@ from freqinout.core.js8_msg_auth_store import (
 from freqinout.core.known_operating_groups import WEFAX_STATIONS, load_known_operating_group_catalog
 from freqinout.core.operating_group_identity import ensure_operating_group_keys, rename_operating_group
 from freqinout.core.operating_group_frequency import (
+    US_60M_FREQUENCY_GUIDANCE,
     ensure_operating_group_frequency_keys,
     frequency_identity,
+    is_us_60m_frequency_hz,
     new_operating_group_frequency_key,
     normalize_frequency_hz,
 )
@@ -278,8 +282,15 @@ from freqinout.gui.current_page_stack import CurrentPageStack
 from freqinout.gui.radio_hardware_connections_dialog import RadioHardwareConnectionsDialog
 from freqinout.core.dependency_status_service import get_dependency_status_service
 from freqinout.core.software_path_detector import SoftwarePathDetector, PathDetectionResult
-from freqinout.core.software_status_service import SoftwareStatusService
+from freqinout.core.software_status_service import (
+    FLDIGI_DEFAULT_PORT,
+    FLRIG_DEFAULT_PORT,
+    JS8_DEFAULT_PORT,
+    RIGCTLD_DEFAULT_PORT,
+    SoftwareStatusService,
+)
 from freqinout.core.latest_read_cache import LatestReadCache
+from freqinout.core.settings_operator_lookup import load_settings_operator_lookup
 from freqinout.gui.widget_updates import set_widget_value
 from freqinout.core.commstat_config import resolve_commstat_db_path
 from freqinout.core.gpg_tools import (
@@ -322,6 +333,7 @@ from freqinout.core.guided_software_discovery_sources import (
 )
 from freqinout.core.guided_app_config_plan import (
     GuidedAppConfigApplyResult,
+    VERIFIED_NATIVE_CONFIGURATION_STATUSES,
     apply_guided_external_app_config_plan,
     build_guided_external_app_config_plan,
     rollback_guided_external_app_config_apply,
@@ -1195,6 +1207,26 @@ class _GuidedNativeConfigWorker(QObject):
             self.failed.emit(str(exc) or exc.__class__.__name__)
 
 
+class _VarACNativeJobRelay(QObject):
+    """GUI-owned receiver: Qt disconnects results when its Settings owner closes."""
+
+    def __init__(self, owner, job_id):
+        super().__init__(owner)
+        self.job_id = job_id
+
+    @Slot(object)
+    def succeeded(self, payload):
+        self.parent()._varac_native_job_finished.emit(self.job_id, payload)
+
+    @Slot(str)
+    def failed(self, detail):
+        self.parent()._varac_native_job_failed.emit(self.job_id, detail)
+
+    @Slot()
+    def released(self):
+        self.parent()._varac_native_job_released.emit(self.job_id)
+
+
 class _VarACNativePrepareWorker(QObject):
     """Prepare one native VarAC plan using bounded worker-owned I/O."""
 
@@ -1474,10 +1506,27 @@ class _GpgKeyProbeWorker(QObject):
 # extending the UI-thread wait indefinitely.
 _DETACHED_SOFTWARE_AUTOFILL_JOBS: Dict[int, Tuple[QThread, QObject]] = {}
 _DETACHED_GPG_PROBE_JOBS: Dict[int, Tuple[QThread, QObject]] = {}
+_DETACHED_RX_CLEAR_WORKERS = {}
+
+
+def _release_detached_rx_clear_worker(job_id: int) -> None:
+    controller = _DETACHED_RX_CLEAR_WORKERS.pop(job_id, None)
+    if controller is not None:
+        controller.thread.deleteLater()
 
 
 def _release_detached_software_autofill_job(job_id: int) -> None:
     _DETACHED_SOFTWARE_AUTOFILL_JOBS.pop(int(job_id), None)
+
+
+def _release_varac_native_thread_when_stopped(job_id: int) -> None:
+    thread, worker = _DETACHED_SOFTWARE_AUTOFILL_JOBS[job_id]
+    if not thread.wait(0):
+        QTimer.singleShot(10, lambda: _release_varac_native_thread_when_stopped(job_id))
+        return
+    _release_detached_software_autofill_job(job_id)
+    worker.deleteLater()
+    thread.deleteLater()
 
 
 def _release_detached_gpg_probe_job(job_id: int) -> None:
@@ -1509,12 +1558,19 @@ class SettingsTab(QWidget):
     _CONTROL_LAUNCH_STATUS_KEYS = frozenset(("FLRig", "RigCtlD", "JS8Call_API"))
 
     settings_saved = Signal()
+    settings_section_saved = Signal(object)
     appearance_changed = Signal()
     device_profiles_changed = Signal()
+    rx_clear_policy_saving = Signal(int, bool)
+    rx_clear_policy_applied = Signal(int, object)
     operating_groups_changed = Signal()
     local_net_profiles_changed = Signal()
     open_logs_requested = Signal()
     log_level_changed = Signal(str)
+    tx_coordination_requested = Signal(int, bool)
+    varac_tx_setup_requested = Signal(int)
+    swr_protection_requested = Signal(int, bool, float)
+    swr_clear_requested = Signal(int)
     mesh_channel_refresh_requested = Signal(str)
     mesh_channel_cancel_requested = Signal(str, str)
     mesh_channel_configure_requested = Signal(str, str, dict)
@@ -1550,6 +1606,154 @@ class SettingsTab(QWidget):
     SECTION_STACK_INDEX_ROLE = int(Qt.UserRole) + 3
     SECTION_SCOPE_ROLE = int(Qt.UserRole) + 4
 
+    def set_tx_coordination_radios(self, radios) -> None:
+        """Render the host's configured transceivers without accessing station services."""
+        selected = self.tx_coordination_radio_combo.currentData()
+        rows = []
+        for radio_id, name in radios:
+            try:
+                radio_id = int(radio_id)
+            except (TypeError, ValueError):
+                continue
+            if radio_id > 0:
+                rows.append((radio_id, str(name or f"Radio {radio_id}")))
+        existing = [(self.tx_coordination_radio_combo.itemData(index),
+                     self.tx_coordination_radio_combo.itemText(index))
+                    for index in range(self.tx_coordination_radio_combo.count())]
+        if rows != existing:
+            with QSignalBlocker(self.tx_coordination_radio_combo):
+                self.tx_coordination_radio_combo.clear()
+                for radio_id, name in rows:
+                    self.tx_coordination_radio_combo.addItem(name, radio_id)
+                index = self.tx_coordination_radio_combo.findData(selected)
+                self.tx_coordination_radio_combo.setCurrentIndex(index if index >= 0 else (0 if rows else -1))
+        self._tx_coordination_selection_changed()
+
+    def set_tx_coordination_status(self, radio_id: int, enabled: bool, text: str) -> None:
+        """Render a radio's cached coordination state without emitting a request."""
+        self._tx_coordination_states[radio_id] = (bool(enabled), str(text or ""))
+        if self.tx_coordination_radio_combo.currentData() == radio_id:
+            self._tx_coordination_selection_changed()
+        self._update_varac_tx_setup_action()
+
+    def _tx_coordination_selection_changed(self, *_args) -> None:
+        radio_id = self.tx_coordination_radio_combo.currentData()
+        enabled, text = self._tx_coordination_states.get(radio_id, (False, "Off"))
+        with QSignalBlocker(self.tx_coordination_chk):
+            self.tx_coordination_chk.setChecked(enabled)
+        self.tx_coordination_chk.setEnabled(radio_id is not None)
+        status = text.strip() or ("Checking" if enabled else "Off")
+        self.tx_coordination_status_label.setText(status if radio_id is not None else "No radio selected")
+        if hasattr(self, "tx_varac_setup_button"):
+            self.tx_varac_setup_button.setVisible(bool(self._varac_tx_cluster_for_radio(radio_id)))
+
+    def _varac_tx_cluster_for_radio(self, radio_id) -> int:
+        if radio_id is None:
+            return 0
+        members = [row for row in getattr(self, "varac_cluster_members", ())
+                   if int(row.get("enabled", 0) or 0) == 1]
+        cluster_id = next((int(row["cluster_db_id"]) for row in members
+                           if row.get("device_profile_id") == radio_id), 0)
+        peers = [row for row in members if row.get("cluster_db_id") == cluster_id
+                 and row.get("device_class") != "observer" and row.get("runtime_active")]
+        saved = getattr(self, "_varac_tx_saved_scopes", {})
+        if str(cluster_id) in saved or (len(peers) > 1 and any(
+                self._tx_coordination_states.get(row["device_profile_id"], (False, ""))[0] for row in peers)):
+            return cluster_id
+        return 0
+
+    def _request_varac_tx_setup(self, cluster_id):
+        if cluster_id:
+            self.varac_tx_setup_requested.emit(int(cluster_id))
+
+    def set_varac_tx_saved_scopes(self, scopes) -> None:
+        self._varac_tx_saved_scopes = scopes or {}
+        self._tx_coordination_selection_changed()
+        self._update_varac_cluster_guidance_detail()
+
+    def _request_tx_coordination(self, enabled: bool) -> None:
+        radio_id = self.tx_coordination_radio_combo.currentData()
+        if radio_id is not None:
+            self.tx_coordination_requested.emit(int(radio_id), enabled)
+
+    def set_swr_protection_radios(self, rows: list[dict]) -> None:
+        """Display the host's cached SWR state without reading station services."""
+        selected = self.swr_radio_combo.currentData()
+        updated = {}
+        for row in rows:
+            try:
+                radio_id = int(row["id"])
+                threshold = float(row.get("threshold", 3.0))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if radio_id <= 0 or not 1.1 <= threshold <= 9.9:
+                continue
+            updated[radio_id] = {
+                "id": radio_id,
+                "name": str(row.get("name") or f"Radio {radio_id}"),
+                "enabled": row.get("enabled") is True,
+                "threshold": threshold,
+                "status": str(row.get("status") or "Off"),
+                "can_clear": row.get("can_clear") is True,
+            }
+        self._swr_protection_rows = updated
+        self._swr_protection_drafts = {
+            radio_id: draft for radio_id, draft in self._swr_protection_drafts.items()
+            if radio_id in updated and draft != (updated[radio_id]["enabled"], updated[radio_id]["threshold"])
+        }
+        existing = [(self.swr_radio_combo.itemData(index), self.swr_radio_combo.itemText(index))
+                    for index in range(self.swr_radio_combo.count())]
+        desired = [(row["id"], row["name"]) for row in updated.values()]
+        if existing != desired:
+            with QSignalBlocker(self.swr_radio_combo):
+                self.swr_radio_combo.clear()
+                for row in updated.values():
+                    self.swr_radio_combo.addItem(row["name"], row["id"])
+                index = self.swr_radio_combo.findData(selected)
+                self.swr_radio_combo.setCurrentIndex(index if index >= 0 else (0 if updated else -1))
+        self._swr_protection_selection_changed()
+
+    def _swr_protection_selection_changed(self, *_args) -> None:
+        radio_id = self.swr_radio_combo.currentData()
+        row = self._swr_protection_rows.get(radio_id)
+        enabled, threshold = self._swr_protection_drafts.get(
+            radio_id, (row["enabled"], row["threshold"]) if row else (False, 3.0),
+        )
+        with QSignalBlocker(self.swr_enabled_chk), QSignalBlocker(self.swr_threshold_spin):
+            self.swr_enabled_chk.setChecked(enabled)
+            self.swr_threshold_spin.setValue(threshold)
+        has_radio = row is not None
+        self.swr_enabled_chk.setEnabled(has_radio)
+        self.swr_threshold_spin.setEnabled(has_radio and enabled)
+        self.swr_apply_btn.setEnabled(has_radio and radio_id in self._swr_protection_drafts)
+        self.swr_clear_btn.setEnabled(has_radio and row["can_clear"])
+        self.swr_status_label.setText(row["status"] if row else "No radio selected")
+
+    def _swr_protection_draft_changed(self, *_args) -> None:
+        radio_id = self.swr_radio_combo.currentData()
+        row = self._swr_protection_rows.get(radio_id)
+        if row is None:
+            return
+        draft = self.swr_enabled_chk.isChecked(), self.swr_threshold_spin.value()
+        if draft == (row["enabled"], row["threshold"]):
+            self._swr_protection_drafts.pop(radio_id, None)
+        else:
+            self._swr_protection_drafts[radio_id] = draft
+        self.swr_threshold_spin.setEnabled(draft[0])
+        self.swr_apply_btn.setEnabled(radio_id in self._swr_protection_drafts)
+
+    def _request_swr_protection(self) -> None:
+        radio_id = self.swr_radio_combo.currentData()
+        if radio_id in self._swr_protection_drafts:
+            enabled, threshold = self._swr_protection_drafts[radio_id]
+            self.swr_protection_requested.emit(radio_id, enabled, threshold)
+
+    def _request_swr_clear(self) -> None:
+        radio_id = self.swr_radio_combo.currentData()
+        row = self._swr_protection_rows.get(radio_id)
+        if row and row["can_clear"]:
+            self.swr_clear_requested.emit(radio_id)
+
     def set_receiver_control_test_service_ready(self, ready: bool) -> None:
         """Declare that an asynchronous receiver-test service is installed.
 
@@ -1578,6 +1782,8 @@ class SettingsTab(QWidget):
         startup_gated: bool = False,
     ):
         super().__init__(parent)
+        from freqinout.gui.application_lifetime import retain_application_thread
+        retain_application_thread()
         # Settings has several database-backed administration projections.  It
         # is not the default startup surface, so MainWindow can defer that
         # population until Settings is actually opened.  The default remains
@@ -1654,7 +1860,7 @@ class SettingsTab(QWidget):
         self._varac_native_preparations: Dict[str, VarACNativePreparationResult] = {}
         self._varac_native_recovery_started = False
         if self._startup_shell_ready:
-            QTimer.singleShot(0, self._start_varac_native_recovery)
+            QTimer.singleShot(0, self, self._start_varac_native_recovery)
         self._guided_radio_autofill_callbacks: Dict[int, Tuple[Any, Any]] = {}
         self._guided_radio_autofill_finished.connect(self._on_guided_radio_autofill_finished)
         self._guided_radio_autofill_failed.connect(self._on_guided_radio_autofill_failed)
@@ -1704,6 +1910,8 @@ class SettingsTab(QWidget):
         # Launch rows are owned by each radio.  Keep unsaved edits while the
         # operator switches focus, then commit all staged bundles on Save.
         self._launch_radio_bundle_drafts: Dict[int, Dict[str, object]] = {}
+        self._launch_radio_dirty_ids = set()
+        self._launch_radio_saved_versions = {}
         self._launch_visible_names: List[str] = []
         # Identifies the radio whose values are currently painted in the
         # table.  The selected radio may change before the next repaint; in
@@ -1763,6 +1971,18 @@ class SettingsTab(QWidget):
         self._software_radio_combo_loading = False
         self._software_radio_current_id: Optional[int] = None
         self._software_radio_drafts: Dict[int, Dict[str, Any]] = {}
+        self._radio_inline_drafts = {}
+        self._legacy_software_bases = {}
+        self._software_task_bases = {}
+        from freqinout.gui.software_task_save import SoftwareTaskSaves
+        self._software_task_saves = SoftwareTaskSaves(self)
+        self._radio_form_drafts = {}
+        self._settings_editor_dirty = set()
+        self._settings_section_drafts = {}
+        self._settings_input_paths = set()
+        self._settings_editor_bases = {}
+        self._radio_inline_discard_buttons = []
+        self._radio_inline_save_buttons = []
         self._software_administration_snapshot = SoftwareAdministrationSnapshot(families=())
         self._software_administration_selected_radio_id: Optional[int] = None
         self._software_task_editors: Dict[Tuple[str, Optional[int], str], SoftwareTaskEditor] = {}
@@ -1790,19 +2010,25 @@ class SettingsTab(QWidget):
         self._last_running_status_sig: Optional[Tuple[object, ...]] = None
         self._last_running_status_snapshot: Dict[str, Dict[str, object]] = {}
         self._last_varac_bbs_lookup_reload_ts = 0.0
+        self._varac_bbs_lookup_load_succeeded = False
         self._varac_bbs_lookup_reload_interval_sec = 20.0
 
+        from freqinout.gui.radio_settings_draft import RadioSettingsDraftController
+        self._radio_settings_drafts = RadioSettingsDraftController(self)
         with perf_span("settings.construct.ui", settings=self.settings, min_ms=0.0):
             self._build_ui()
+        self._radio_settings_drafts.wire_forms()
+        from freqinout.gui.settings_workspace_draft import SettingsWorkspaceDraftController
+        self._workspace_drafts = SettingsWorkspaceDraftController(self)
+        from freqinout.gui.settings_section_save import SettingsSectionSaveController
+        self._section_saves = SettingsSectionSaveController(self)
         with perf_span("settings.construct.initial_data", settings=self.settings, min_ms=0.0):
             if not self._defer_initial_load:
                 self._load_settings()
                 self._initial_settings_loaded = True
 
-        # Auto-save on application exit (no popup)
-        app = QApplication.instance()
-        if app is not None:
-            app.aboutToQuit.connect(self._save_settings_quiet)
+        # MainWindow retains drafts before teardown. aboutToQuit is too late
+        # for recoverable failure handling and must never apply configuration.
 
         # time updater (UTC + detected timezone)
         self.time_timer = QTimer(self)
@@ -1817,7 +2043,7 @@ class SettingsTab(QWidget):
 
         self._update_clock_labels()
         if not self._defer_initial_load:
-            QTimer.singleShot(0, self._maybe_backfill_js8_geo)
+            QTimer.singleShot(0, self, self._maybe_backfill_js8_geo)
 
     def _ensure_initial_settings_loaded(self) -> None:
         """Load the administration projections after Settings becomes visible."""
@@ -1831,7 +2057,9 @@ class SettingsTab(QWidget):
             self._load_settings()
             self._initial_settings_loaded = True
             self._initial_settings_load_pending = False
-            QTimer.singleShot(0, self._maybe_backfill_js8_geo)
+            self._refresh_deferred_section_advice(self.sections_stack.currentWidget())
+            QTimer.singleShot(0, self, self._maybe_backfill_js8_geo)
+            self._deliver_pending_software_administration_route()
             repair = getattr(self, "_pending_assignment_readiness_repair", None)
             self._pending_assignment_readiness_repair = None
             if repair is not None:
@@ -1839,6 +2067,7 @@ class SettingsTab(QWidget):
             self.on_tab_activated()
         except Exception as exc:
             self._initial_settings_load_pending = False
+            self._pending_software_administration_route = None
             self._pending_assignment_readiness_repair = None
             log.exception("SettingsTab: initial deferred settings load failed: %s", exc)
 
@@ -2013,6 +2242,7 @@ class SettingsTab(QWidget):
             QTimer.singleShot(0, self.on_tab_activated)
             return
         self._pending_assignment_readiness_repair = None
+        self._pending_software_administration_route = None
         self._saved_readiness_activation = False
         if self.status_timer.isActive():
             self.status_timer.stop()
@@ -2027,7 +2257,6 @@ class SettingsTab(QWidget):
             ):
                 return
             self._last_activation_refresh_ts = now_ts
-            self._reload_varac_bbs_operator_lookup()
             if not saved_readiness:
                 self._refresh_running_status()
 
@@ -2054,55 +2283,68 @@ class SettingsTab(QWidget):
         return " / ".join([part for part in parts if part])
 
     def _reload_varac_bbs_operator_lookup(self, *, force: bool = False) -> None:
-        now_ts = time.time()
-        if (
-            not force
-            and self._varac_bbs_lookup_rows
-            and (now_ts - float(self._last_varac_bbs_lookup_reload_ts or 0.0))
-            < float(self._varac_bbs_lookup_reload_interval_sec)
-        ):
+        """Demand-only asynchronous display lookup; never changes allowed callsigns."""
+        if getattr(self, "_operator_station_shutdown", False):
             return
-        merged: Dict[str, Dict[str, str]] = {}
-        for loader in (get_shared_operators, get_local_operators):
-            try:
-                rows = loader()
-            except Exception:
-                rows = []
-            for row in rows:
-                callsign = self._normalize_varac_bbs_callsign(row.get("callsign", ""))
-                if not callsign:
-                    continue
-                name = str(row.get("name", "") or "").strip()
-                if not name:
-                    first_name = str(row.get("first_name", "") or "").strip()
-                    last_name = str(row.get("last_name", "") or "").strip()
-                    name = " ".join([part for part in (first_name, last_name) if part]).strip()
-                state = str(row.get("state", "") or "").strip().upper()
-                current = merged.get(callsign, {"callsign": callsign, "name": "", "state": ""})
-                if name and (not current.get("name") or len(name) > len(str(current.get("name") or ""))):
-                    current["name"] = name
-                if state and not current.get("state"):
-                    current["state"] = state
-                merged[callsign] = current
-        self._varac_bbs_lookup_by_callsign = {
-            callsign: merged[callsign] for callsign in sorted(merged.keys())
-        }
-        self._varac_bbs_lookup_rows = list(self._varac_bbs_lookup_by_callsign.values())
-        if hasattr(self, "varac_bbs_callsign_lookup_edit"):
-            entries = [
-                self._varac_bbs_operator_display(
-                    row.get("callsign", ""),
-                    row.get("name", ""),
-                    row.get("state", ""),
-                )
-                for row in self._varac_bbs_lookup_rows
-            ]
-            completer = QCompleter(entries, self.varac_bbs_callsign_lookup_edit)
+        cache = getattr(self, "_bbs_lookup_read_cache", None)
+        if cache is None:
+            cache = LatestReadCache("fio-settings-bbs-lookup")
+            self._bbs_lookup_read_cache = cache
+            self._bbs_lookup_poll_timer = QTimer(self)
+            self._bbs_lookup_poll_timer.setInterval(100)
+            self._bbs_lookup_poll_timer.timeout.connect(self._poll_varac_bbs_operator_lookup)
+        if force:
+            cache.invalidate()
+        self._poll_varac_bbs_operator_lookup()
+
+    def _poll_varac_bbs_operator_lookup(self) -> None:
+        cache = getattr(self, "_bbs_lookup_read_cache", None)
+        if cache is None or getattr(self, "_operator_station_shutdown", False):
+            return
+        path = str(get_config_dir() / "config" / "freqinout_nets.db")
+        if path != getattr(self, "_bbs_lookup_profile", path):
+            self._bbs_lookup_published = None
+            self._varac_bbs_lookup_rows = []
+            self._varac_bbs_lookup_by_callsign = {}
+            self.varac_bbs_callsign_lookup_edit.setCompleter(None)
+            for index in range(self.varac_bbs_callsigns_list.count()):
+                item = self.varac_bbs_callsigns_list.item(index)
+                item.setText(str(item.data(Qt.UserRole) or ""))
+                item.setToolTip("Operator lookup not loaded for this profile")
+        self._bbs_lookup_profile = path
+        rows = cache.read(path, lambda: lambda: load_settings_operator_lookup(path),
+                          refresh_after_s=self._varac_bbs_lookup_reload_interval_sec)
+        if rows is not None and rows != getattr(self, "_bbs_lookup_published", None):
+            self._bbs_lookup_published = rows
+            self._varac_bbs_lookup_rows = list(rows)
+            self._varac_bbs_lookup_by_callsign = {row["callsign"]: row for row in rows}
+            edit = self.varac_bbs_callsign_lookup_edit
+            entries = [self._varac_bbs_operator_display(row["callsign"], row["name"], row["state"]) for row in rows]
+            completer = QCompleter(entries, edit)
             completer.setCaseSensitivity(Qt.CaseInsensitive)
             completer.setFilterMode(Qt.MatchContains)
             completer.setCompletionMode(QCompleter.PopupCompletion)
-            self.varac_bbs_callsign_lookup_edit.setCompleter(completer)
-        self._last_varac_bbs_lookup_reload_ts = now_ts
+            edit.setCompleter(completer)
+            # Update labels in place: preserve list selection, policy membership,
+            # raw input and dirty/draft ownership while metadata arrives.
+            for index in range(self.varac_bbs_callsigns_list.count()):
+                item = self.varac_bbs_callsigns_list.item(index)
+                callsign = str(item.data(Qt.UserRole) or "")
+                meta = self._varac_bbs_lookup_by_callsign.get(callsign, {})
+                item.setText(self._varac_bbs_operator_display(callsign, meta.get("name", ""), meta.get("state", "")))
+                item.setToolTip("Known operator" if meta else "Manual callsign entry")
+        if not cache.pending:
+            self._bbs_lookup_poll_timer.stop()
+        else:
+            self._bbs_lookup_poll_timer.start()
+
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "varac_bbs_callsign_lookup_edit", None) and event.type() in (QEvent.Show, QEvent.FocusIn):
+            self._reload_varac_bbs_operator_lookup()
+        if watched is getattr(self, "varac_bbs_vault_structure_preview_edit", None) and event.type() == QEvent.Show:
+            if getattr(self, "_bbs_inline_preview_deferred", False):
+                self._refresh_varac_bbs_vault_inline_preview()
+        return super().eventFilter(watched, event)
 
     def _varac_bbs_selected_callsigns_text(self) -> str:
         if not hasattr(self, "varac_bbs_callsigns_list"):
@@ -3246,6 +3488,10 @@ class SettingsTab(QWidget):
         preview = getattr(self, "varac_bbs_vault_structure_preview_edit", None)
         if not isinstance(preview, QPlainTextEdit):
             return
+        if getattr(self, "_loading_settings", False) or not preview.isVisible():
+            self._bbs_inline_preview_deferred = True
+            return
+        self._bbs_inline_preview_deferred = False
         previous_scroll = preview.verticalScrollBar().value()
         preview.setPlainText(self._varac_bbs_vault_structure_preview_text())
         preview.verticalScrollBar().setValue(min(previous_scroll, preview.verticalScrollBar().maximum()))
@@ -3639,6 +3885,8 @@ class SettingsTab(QWidget):
         if hasattr(self, "varac_bbs_sweeper_copy_mode_combo"):
             self.varac_bbs_sweeper_copy_mode_combo.setCurrentIndex(0)
         self._refresh_varac_bbs_sweeper_rule_editor_actions()
+        if hasattr(self, "_workspace_drafts"):
+            self._workspace_drafts.editor_loaded("sweeper")
 
     def _load_selected_varac_bbs_sweeper_rule_editor(self) -> None:
         rule_id = self._selected_varac_bbs_sweeper_rule_id()
@@ -3663,6 +3911,8 @@ class SettingsTab(QWidget):
         idx = self.varac_bbs_sweeper_copy_mode_combo.findData(selected.copy_mode)
         self.varac_bbs_sweeper_copy_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self._refresh_varac_bbs_sweeper_rule_editor_actions()
+        if hasattr(self, "_workspace_drafts"):
+            self._workspace_drafts.editor_loaded("sweeper")
 
     def _new_varac_bbs_sweeper_rule(self) -> None:
         table = getattr(self, "varac_bbs_sweeper_rules_table", None)
@@ -4276,6 +4526,7 @@ class SettingsTab(QWidget):
         return btn
 
     def _build_ui(self):
+        phases = PhaseTimings("settings.construct.ui", settings=self.settings)
         main_layout = QVBoxLayout(self)
         main_layout.setSpacing(10)
 
@@ -4352,11 +4603,13 @@ class SettingsTab(QWidget):
         top_preferences_grid.addWidget(QLabel("Theme:"), 0, 0)
         self.theme_combo = QComboBox()
         self.theme_combo.addItems(["Light", "Dark"])
+        self.theme_combo.setToolTip("Applies when you choose Save Settings.")
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
         top_preferences_grid.addWidget(self.theme_combo, 0, 1)
         top_preferences_grid.addWidget(QLabel("Text Size:"), 0, 2)
         self.text_size_combo = QComboBox()
         self.text_size_combo.addItems(["Normal", "Medium", "Large"])
+        self.text_size_combo.setToolTip("Applies when you choose Save Settings.")
         self.text_size_combo.currentIndexChanged.connect(self._on_text_size_changed)
         top_preferences_grid.addWidget(self.text_size_combo, 0, 3)
         top_preferences_grid.addWidget(QLabel("Frequency Control:"), 1, 0)
@@ -4384,6 +4637,79 @@ class SettingsTab(QWidget):
         radio_apps_base_folder_layout.addWidget(self.radio_apps_base_folder_edit, 1)
         radio_apps_base_folder_layout.addWidget(self.radio_apps_base_folder_browse_btn)
         top_preferences_grid.addWidget(radio_apps_base_folder_row, 2, 1, 1, 3)
+        tx_coordination_group = QGroupBox("TX Coordination")
+        tx_coordination_layout = QGridLayout(tx_coordination_group)
+        tx_coordination_layout.setColumnStretch(1, 1)
+        self._tx_coordination_states = {}
+        self.tx_coordination_radio_combo = QComboBox()
+        self.tx_coordination_radio_combo.setObjectName("txCoordinationRadio")
+        self.tx_coordination_radio_combo.setAccessibleName("TX Coordination radio")
+        self.tx_coordination_radio_combo.currentIndexChanged.connect(self._tx_coordination_selection_changed)
+        self.tx_coordination_chk = QCheckBox("TX Coordination")
+        self.tx_coordination_chk.setObjectName("txCoordinationCheckBox")
+        self.tx_coordination_chk.setAccessibleName("TX Coordination")
+        self.tx_coordination_chk.setToolTip("Coordinate transmit access for apps that share a radio.")
+        self.tx_coordination_chk.toggled.connect(self._request_tx_coordination)
+        self.tx_coordination_status_label = QLabel("No radio selected")
+        self.tx_coordination_status_label.setObjectName("txCoordinationStatus")
+        self.tx_coordination_status_label.setAccessibleName("TX Coordination status")
+        self.tx_coordination_status_label.setWordWrap(True)
+        tx_coordination_helper = QLabel("Coordinate transmit access for apps using the selected radio.")
+        tx_coordination_helper.setWordWrap(True)
+        tx_coordination_layout.addWidget(QLabel("Radio"), 0, 0)
+        tx_coordination_layout.addWidget(self.tx_coordination_radio_combo, 0, 1)
+        tx_coordination_layout.addWidget(self.tx_coordination_chk, 0, 2)
+        tx_coordination_layout.addWidget(QLabel("Status"), 1, 0)
+        tx_coordination_layout.addWidget(self.tx_coordination_status_label, 1, 1, 1, 2)
+        tx_coordination_layout.addWidget(tx_coordination_helper, 2, 0, 1, 3)
+        self.tx_varac_setup_button = QPushButton("Set up VarAC hold")
+        self.tx_varac_setup_button.clicked.connect(lambda: self._request_varac_tx_setup(
+            self._varac_tx_cluster_for_radio(self.tx_coordination_radio_combo.currentData())
+        ))
+        tx_coordination_layout.addWidget(self.tx_varac_setup_button, 3, 0, 1, 3)
+        top_preferences_grid.addWidget(tx_coordination_group, 3, 0, 1, 4)
+        self._tx_coordination_selection_changed()
+
+        self._swr_protection_rows = {}
+        self._swr_protection_drafts = {}
+        swr_group = QGroupBox("High SWR protection")
+        swr_layout = QGridLayout(swr_group)
+        self.swr_radio_combo = QComboBox()
+        self.swr_radio_combo.setObjectName("swrProtectionRadio")
+        self.swr_radio_combo.setAccessibleName("SWR protection radio")
+        self.swr_radio_combo.currentIndexChanged.connect(self._swr_protection_selection_changed)
+        self.swr_enabled_chk = QCheckBox("Enable")
+        self.swr_enabled_chk.setAccessibleName("Enable high SWR protection")
+        self.swr_enabled_chk.toggled.connect(self._swr_protection_draft_changed)
+        self.swr_threshold_spin = QDoubleSpinBox()
+        self.swr_threshold_spin.setObjectName("swrProtectionThreshold")
+        self.swr_threshold_spin.setAccessibleName("High SWR threshold")
+        self.swr_threshold_spin.setRange(1.1, 9.9)
+        self.swr_threshold_spin.setDecimals(2)
+        self.swr_threshold_spin.setSingleStep(0.1)
+        self.swr_threshold_spin.setSuffix(" : 1")
+        self.swr_threshold_spin.setValue(3.0)
+        self.swr_threshold_spin.valueChanged.connect(self._swr_protection_draft_changed)
+        self.swr_apply_btn = QPushButton("Apply")
+        self.swr_apply_btn.setAccessibleName("Apply high SWR protection settings")
+        self.swr_apply_btn.clicked.connect(self._request_swr_protection)
+        self.swr_clear_btn = QPushButton("Clear lockout")
+        self.swr_clear_btn.clicked.connect(self._request_swr_clear)
+        self.swr_status_label = QLabel("No radio selected")
+        self.swr_status_label.setObjectName("swrProtectionStatus")
+        self.swr_status_label.setAccessibleName("High SWR protection status")
+        self.swr_status_label.setWordWrap(True)
+        swr_layout.addWidget(QLabel("Radio"), 0, 0)
+        swr_layout.addWidget(self.swr_radio_combo, 0, 1)
+        swr_layout.addWidget(self.swr_enabled_chk, 0, 2)
+        swr_layout.addWidget(QLabel("Threshold"), 1, 0)
+        swr_layout.addWidget(self.swr_threshold_spin, 1, 1)
+        swr_layout.addWidget(self.swr_apply_btn, 1, 2)
+        swr_layout.addWidget(self.swr_status_label, 2, 0, 1, 2)
+        swr_layout.addWidget(self.swr_clear_btn, 2, 2)
+        swr_layout.setColumnStretch(1, 1)
+        top_preferences_grid.addWidget(swr_group, 6, 0, 1, 4)
+        self._swr_protection_selection_changed()
         top_preferences_grid.setColumnStretch(5, 1)
 
         enforcement_choices = ["On Schedule Change", "Prompt"]
@@ -4877,6 +5203,7 @@ class SettingsTab(QWidget):
         op_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self._set_section_health_key(self.operator_information_section_group, "operator_info")
         self._add_settings_section(self.operator_information_section_group, scope="global")
+        self.preferences_section_group = op_group
         self._add_settings_section(op_group, scope="global")
 
         def _make_support_card(title: str, status_object_name: str) -> tuple[QFrame, QLabel, QLabel]:
@@ -4941,6 +5268,7 @@ class SettingsTab(QWidget):
             layout.addWidget(label, row, 0)
             layout.addWidget(value_label, row, 1)
 
+        phases.mark("navigation_and_preferences")
         device_group = QGroupBox("Radio Profiles")
         device_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         device_layout = QVBoxLayout()
@@ -5117,6 +5445,11 @@ class SettingsTab(QWidget):
         self.save_radio_identity_btn.clicked.connect(self._save_radio_profile_identity_from_inline)
         identity_actions.addStretch(1)
         identity_actions.addWidget(self.save_radio_identity_btn)
+        discard_identity = QPushButton("Discard radio changes…")
+        discard_identity.setEnabled(False)
+        discard_identity.clicked.connect(self._radio_settings_drafts.discard)
+        identity_actions.addWidget(discard_identity)
+        self._radio_inline_discard_buttons.append(discard_identity)
         identity_form.addRow("", identity_actions)
         radio_identity_layout.addLayout(identity_form)
         self.radio_profile_identity_section = _make_radio_profile_dashboard_section(
@@ -5165,6 +5498,15 @@ class SettingsTab(QWidget):
         for col in range(4):
             self.radio_profile_software_chips_layout.setColumnStretch(col, 1)
         radio_profile_software_layout.addWidget(self.radio_profile_software_chips_widget)
+        software_save = QPushButton("Save radio changes")
+        software_save.setEnabled(False)
+        software_save.clicked.connect(self._radio_settings_drafts.save)
+        radio_profile_software_layout.addWidget(software_save)
+        self._radio_inline_save_buttons.append(software_save)
+        discard_quick = QPushButton("Discard radio changes…")
+        discard_quick.clicked.connect(self._radio_settings_drafts.discard)
+        radio_profile_software_layout.addWidget(discard_quick)
+        self._radio_inline_discard_buttons.append(discard_quick)
         self.radio_profile_software_stack_section = _make_radio_profile_dashboard_section(
             "Software Stack",
             radio_profile_software_content,
@@ -5254,11 +5596,12 @@ class SettingsTab(QWidget):
         flrig_control_layout.addWidget(QLabel("Port"))
         flrig_control_layout.addWidget(self.radio_profile_control_flrig_port_edit, 0)
         radio_profile_connection_layout.addRow("FLRig XML-RPC:", flrig_control_row)
+        from freqinout.core.operator_radio_configuration import RIGCTLD_DEFAULT_HOST, RIGCTLD_DEFAULT_PORT
         self.radio_profile_control_rigctld_host_edit = QLineEdit()
-        self.radio_profile_control_rigctld_host_edit.setPlaceholderText("127.0.0.1")
+        self.radio_profile_control_rigctld_host_edit.setPlaceholderText(RIGCTLD_DEFAULT_HOST)
         self.radio_profile_control_rigctld_port_edit = QLineEdit()
         self.radio_profile_control_rigctld_port_edit.setValidator(QIntValidator(1, 65535, self.radio_profile_control_rigctld_port_edit))
-        self.radio_profile_control_rigctld_port_edit.setPlaceholderText("4532")
+        self.radio_profile_control_rigctld_port_edit.setPlaceholderText(str(RIGCTLD_DEFAULT_PORT))
         rigctld_control_row = QWidget()
         rigctld_control_layout = QHBoxLayout(rigctld_control_row)
         rigctld_control_layout.setContentsMargins(0, 0, 0, 0)
@@ -5267,6 +5610,9 @@ class SettingsTab(QWidget):
         rigctld_control_layout.addWidget(QLabel("Port"))
         rigctld_control_layout.addWidget(self.radio_profile_control_rigctld_port_edit, 0)
         radio_profile_connection_layout.addRow("RigCtlD TCP:", rigctld_control_row)
+        self.radio_profile_rigctld_defaults_btn = QPushButton("Use local RigCtlD defaults")
+        self.radio_profile_rigctld_defaults_btn.clicked.connect(self._use_inline_rigctld_defaults)
+        radio_profile_connection_layout.addRow("", self.radio_profile_rigctld_defaults_btn)
         self.radio_profile_control_js8_host_edit = QLineEdit()
         self.radio_profile_control_js8_host_edit.setPlaceholderText("127.0.0.1")
         self.radio_profile_control_js8_port_edit = QLineEdit()
@@ -5318,8 +5664,25 @@ class SettingsTab(QWidget):
         device_layout.addWidget(self.radio_profile_connections_section)
 
         radio_profile_frequency_content = QWidget()
-        radio_profile_frequency_layout = QFormLayout(radio_profile_frequency_content)
-        _style_radio_profile_form(radio_profile_frequency_layout)
+        radio_profile_frequency_outer = QVBoxLayout(radio_profile_frequency_content)
+        radio_profile_frequency_outer.setContentsMargins(0, 0, 0, 0)
+
+        def _timer_group(title: str) -> QFormLayout:
+            group = QWidget()
+            group_layout = QVBoxLayout(group)
+            group_layout.setContentsMargins(0, 0, 0, 0)
+            heading = QLabel(title)
+            group_layout.addWidget(heading)
+            form_widget = QWidget()
+            form = QFormLayout(form_widget)
+            _style_radio_profile_form(form)
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+            group_layout.addWidget(form_widget)
+            radio_profile_frequency_outer.addWidget(group)
+            return form
+
+        radio_profile_frequency_layout = _timer_group("Schedule and correction")
+        self._radio_profile_prompt_labels = {}
         self.radio_profile_frequency_schedule_label = QLabel("--")
         self.radio_profile_frequency_schedule_label.setWordWrap(True)
         self.radio_profile_frequency_scheduler_label = QLabel("--")
@@ -5328,8 +5691,13 @@ class SettingsTab(QWidget):
         self.radio_profile_frequency_js8_offset_label.setWordWrap(True)
         self.radio_profile_frequency_timer_source_label = QLabel("--")
         self.radio_profile_frequency_timer_source_label.setWordWrap(True)
-        radio_profile_frequency_layout.addRow("Schedule:", self.radio_profile_frequency_schedule_label)
-        radio_profile_frequency_layout.addRow("Scheduler:", self.radio_profile_frequency_scheduler_label)
+        for detail_label in (self.radio_profile_frequency_schedule_label,
+                             self.radio_profile_frequency_scheduler_label,
+                             self.radio_profile_frequency_js8_offset_label,
+                             self.radio_profile_frequency_timer_source_label):
+            detail_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        radio_profile_frequency_layout.addRow("Assigned plan / model:", self.radio_profile_frequency_schedule_label)
+        radio_profile_frequency_layout.addRow("Schedule policy:", self.radio_profile_frequency_scheduler_label)
         radio_profile_frequency_layout.addRow("JS8 offset:", self.radio_profile_frequency_js8_offset_label)
         radio_profile_frequency_layout.addRow("Timer source:", self.radio_profile_frequency_timer_source_label)
 
@@ -5341,12 +5709,10 @@ class SettingsTab(QWidget):
         self.radio_profile_edit_model_btn = QPushButton("Edit Operating Model…")
         self.radio_profile_edit_model_btn.setAccessibleName("Edit assigned Operating Model scheduling permission")
         self.radio_profile_edit_model_btn.clicked.connect(self._edit_selected_radio_operating_model)
-        scheduler_permission_row = QWidget()
-        scheduler_permission_layout = QHBoxLayout(scheduler_permission_row)
-        scheduler_permission_layout.setContentsMargins(0, 0, 0, 0)
-        scheduler_permission_layout.addWidget(self.radio_profile_model_scheduler_label, 1)
-        scheduler_permission_layout.addWidget(self.radio_profile_edit_model_btn)
-        radio_profile_frequency_layout.addRow("Scheduling permission:", scheduler_permission_row)
+        radio_profile_frequency_layout.addRow(QLabel("Scheduling permission:"))
+        radio_profile_frequency_layout.addRow(self.radio_profile_model_scheduler_label)
+        self.radio_profile_edit_model_btn.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        radio_profile_frequency_layout.addRow("", self.radio_profile_edit_model_btn)
 
         def _make_radio_profile_timer_combo(items: Sequence[str], *, minimum: int) -> QComboBox:
             combo = QComboBox()
@@ -5365,10 +5731,6 @@ class SettingsTab(QWidget):
         self._radio_profile_timer_policy_controls["schedule_hold_minutes_default"] = self.radio_profile_default_hold_combo
 
         def _add_radio_profile_timer_policy_row(label: str, mode_key: str, prompt_key: str) -> None:
-            row = QWidget()
-            row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(0, 0, 0, 0)
-            row_layout.setSpacing(8)
             mode_combo = _make_radio_profile_timer_combo(("On Schedule Change", "Prompt"), minimum=150)
             prompt_combo = _make_radio_profile_timer_combo(
                 ("Hourly", "Every 5 minutes", "Every 10 minutes", "Every 15 minutes", "Every 30 minutes"),
@@ -5376,25 +5738,83 @@ class SettingsTab(QWidget):
             )
             mode_combo.setAccessibleName(f"{label.rstrip(':')} mode")
             prompt_combo.setAccessibleName(f"{label.rstrip(':')} prompt interval")
-            row_layout.addWidget(QLabel("Mode"))
-            row_layout.addWidget(mode_combo, 0)
-            row_layout.addWidget(QLabel("Prompt"))
-            row_layout.addWidget(prompt_combo, 0)
-            row_layout.addStretch(1)
-            radio_profile_frequency_layout.addRow(label, row)
+            radio_profile_frequency_layout.addRow(label, mode_combo)
+            prompt_label = QLabel(f"{label.rstrip(':')} prompt interval:")
+            prompt_label.setWordWrap(True)
+            prompt_label.setBuddy(prompt_combo)
+            radio_profile_frequency_layout.addRow(prompt_label, prompt_combo)
+            self._radio_profile_prompt_labels[prompt_key] = prompt_label
             self._radio_profile_timer_policy_controls[mode_key] = mode_combo
             self._radio_profile_timer_policy_controls[prompt_key] = prompt_combo
 
         _add_radio_profile_timer_policy_row("Frequency timer:", "freq_enforcement_mode", "freq_prompt_interval")
-        _add_radio_profile_timer_policy_row("FLDigi mode timer:", "fldigi_enforcement_mode", "fldigi_prompt_interval")
         _add_radio_profile_timer_policy_row("JS8 offset timer:", "js8_enforcement_mode", "js8_prompt_interval")
 
+        radio_profile_frequency_layout = _timer_group("FLDigi mode return")
+        quiet_help = QLabel("FLDigi traffic renews the quiet time before the scheduled mode and offset return.")
+        quiet_help.setWordWrap(True)
+        radio_profile_frequency_layout.addRow(quiet_help)
+        quiet_combo = _make_radio_profile_timer_combo(("5 minutes", "10 minutes", "15 minutes"), minimum=140)
+        quiet_combo.setAccessibleName("Quiet Time after FLDigi Traffic TX RX")
+        radio_profile_frequency_layout.addRow("Quiet Time after FLDigi Traffic (TX/RX):", quiet_combo)
+        self._radio_profile_timer_policy_controls["fldigi_quiet_minutes"] = quiet_combo
+        radio_profile_frequency_layout.labelForField(quiet_combo).setWordWrap(True)
+
+        radio_profile_frequency_layout = _timer_group("FLDigi RX pane housekeeping")
+        clear_combo = _make_radio_profile_timer_combo(
+            ("Off", "3 hours", "6 hours", "9 hours", "12 hours", "24 hours", "48 hours"), minimum=140
+        )
+        clear_combo.currentIndexChanged.disconnect(self._on_radio_profile_timer_policy_changed)
+        clear_combo.currentIndexChanged.connect(self._on_rx_clear_policy_changed)
+        clear_combo.setAccessibleName("Clear RX pane after inactivity")
+        clear_label = QLabel("Clear RX pane after inactivity:")
+        clear_label.setWordWrap(True)
+        clear_label.setBuddy(clear_combo)
+        radio_profile_frequency_layout.addRow(clear_label, clear_combo)
+        self._radio_profile_timer_policy_controls["fldigi_rx_clear_hours"] = clear_combo
+        daily_check = QCheckBox("Enable")
+        daily_check.setAccessibleName("Clear RX pane before first daily scheduled net")
+        daily_check.toggled.connect(self._on_rx_clear_policy_changed)
+        daily_label = QLabel("Clear RX pane before first daily scheduled net:")
+        daily_label.setWordWrap(True)
+        daily_label.setBuddy(daily_check)
+        radio_profile_frequency_layout.addRow(daily_label, daily_check)
+        self._radio_profile_timer_policy_controls["fldigi_rx_clear_before_net"] = daily_check
+        lead_combo = _make_radio_profile_timer_combo(("5 minutes", "10 minutes", "15 minutes"), minimum=140)
+        lead_combo.currentIndexChanged.disconnect(self._on_radio_profile_timer_policy_changed)
+        lead_combo.currentIndexChanged.connect(self._on_rx_clear_policy_changed)
+        lead_combo.setAccessibleName("Before net clear RX pane lead time")
+        radio_profile_frequency_layout.addRow("Before first daily net:", lead_combo)
+        radio_profile_frequency_layout.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self._radio_profile_timer_policy_controls["fldigi_rx_clear_lead_minutes"] = lead_combo
+        clear_help = QLabel(
+            "Clearing removes visible RX scrollback. Use the daily option alone to review a whole day's nets. "
+            "If inactivity clearing is also enabled, it can clear between nets after the chosen quiet interval. "
+            "The daily option clears only before the first scheduled net each day."
+        )
+        clear_help.setWordWrap(True)
+        radio_profile_frequency_layout.addRow(clear_help)
+        self.radio_profile_rx_clear_status_label = QLabel("")
+        self.radio_profile_rx_clear_status_label.setWordWrap(True)
+        self.radio_profile_rx_clear_status_label.setAccessibleName("FLDigi RX pane clearing status")
+        radio_profile_frequency_layout.addRow("RX clearing status:", self.radio_profile_rx_clear_status_label)
+        self._fldigi_rx_clear_status_by_radio = {}
+        self._rx_clear_save_worker = None
+        self._rx_clear_save_pending = None
+        self._rx_clear_save_generation = 0
+        self._rx_clear_save_shutdown = False
+        radio_profile_frequency_outer.addStretch(1)
         self.radio_profile_frequency_section = _make_radio_profile_dashboard_section(
             "Frequency / Timer Behavior",
             radio_profile_frequency_content,
             checked=False,
         )
         device_layout.addWidget(self.radio_profile_frequency_section)
+        radio_save = QPushButton("Save radio changes")
+        radio_save.setEnabled(False)
+        radio_save.clicked.connect(self._radio_settings_drafts.save)
+        radio_profile_frequency_layout.addRow(radio_save)
+        self._radio_inline_save_buttons.append(radio_save)
 
         radio_profile_optional_content = QWidget()
         radio_profile_optional_layout = QFormLayout(radio_profile_optional_content)
@@ -5776,6 +6196,7 @@ class SettingsTab(QWidget):
         self.radio_profile_section_group = device_group
         self._add_settings_section(device_group, scope="radio")
 
+        phases.mark("radio_profiles")
         operating_group = QGroupBox("Operating Models")
         operating_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         operating_layout = QVBoxLayout()
@@ -6150,6 +6571,11 @@ class SettingsTab(QWidget):
         varac_clusters_row.addStretch()
         varac_clusters_row.addWidget(self.add_varac_cluster_btn)
         varac_clusters_row.addWidget(self.edit_varac_cluster_btn)
+        self.varac_cluster_tx_setup_button = QPushButton("Set up VarAC hold")
+        self.varac_cluster_tx_setup_button.clicked.connect(lambda: self._request_varac_tx_setup(
+            self._current_varac_cluster_focus_id()
+        ))
+        varac_clusters_row.addWidget(self.varac_cluster_tx_setup_button)
         varac_clusters_row.addWidget(self.delete_varac_cluster_btn)
         varac_clusters_layout.addLayout(varac_clusters_row)
         self.varac_clusters_table = QTableWidget(0, 8)
@@ -6274,6 +6700,7 @@ class SettingsTab(QWidget):
         self._register_collapsible_group(logging_section, self._summary_logging_settings)
         logging_section.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
+        phases.mark("operating_models_and_cluster")
         # HF Operating Groups panel
         ops_group = QGroupBox("HF Operating Groups")
         ops_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -6728,6 +7155,7 @@ class SettingsTab(QWidget):
         self.local_net_section_group = local_group
         self._add_settings_section(local_group, scope="global")
 
+        phases.mark("operating_and_local_groups")
         mesh_group = QGroupBox("Local Mesh")
         mesh_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         mesh_layout = QVBoxLayout(mesh_group)
@@ -6800,10 +7228,10 @@ class SettingsTab(QWidget):
             "Stop the selected local mesh connection and its automatic retry loop without removing the saved device."
         )
         self.mesh_disconnect_btn.clicked.connect(self.mesh_disconnect_requested.emit)
-        self.mesh_test_connection_btn = QPushButton("Check connection")
+        self.mesh_test_connection_btn = QPushButton("Review connection settings")
         self.mesh_test_connection_btn.setObjectName("meshCheckConnectionButton")
         self.mesh_test_connection_btn.setToolTip(
-            "Recheck the selected saved connection without changing its settings."
+            "Review the selected connection's configuration and last reported health."
         )
         self.mesh_test_connection_btn.clicked.connect(self._refresh_mesh_config_status)
         self.mesh_saved_device_action_buttons = (
@@ -7250,6 +7678,12 @@ class SettingsTab(QWidget):
             lambda payload: self._save_operator_application_payload(payload, action='load'))
         self.software_administration_workspace.operator_unfinished_discard_requested.connect(
             lambda payload: self._save_operator_application_payload(payload, action='discard'))
+        self.software_administration_workspace.operator_draft_save_requested.connect(
+            lambda payload: self._save_operator_application_payload(payload, action='keep_draft'))
+        self.software_administration_workspace.receiver_setup_requested.connect(
+            self._open_software_receiver_setup)
+        self.software_administration_workspace.draft_action_requested.connect(
+            self._open_software_draft_action)
         self.software_administration_workspace.instance_discovery_requested.connect(
             self._on_software_instance_discovery_requested
         )
@@ -7282,6 +7716,7 @@ class SettingsTab(QWidget):
         self.software_administration_section_group = software_administration_group
         self._add_settings_section(software_administration_group, scope="software")
 
+        phases.mark("local_mesh")
         software_scope_group = QGroupBox("Radio Software View")
         software_scope_layout = QVBoxLayout()
         software_scope_layout.setSpacing(6)
@@ -8012,6 +8447,7 @@ class SettingsTab(QWidget):
         varac_edit = QLineEdit()
         self.msg_paths_edits["varac"] = varac_edit
 
+        phases.mark("js8call_and_paths")
         # Fast Light Settings
         fast_light_group = QGroupBox("Fast Light Settings")
         fast_light_v = QVBoxLayout()
@@ -8703,6 +9139,7 @@ class SettingsTab(QWidget):
         self._register_collapsible_group(gpg_group, self._summary_gpg_settings)
         gpg_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
+        phases.mark("fast_light_and_message_auth")
         # VarAC Settings
         varac_group = QGroupBox("VarAC Settings")
         varac_v = QVBoxLayout()
@@ -8762,6 +9199,7 @@ class SettingsTab(QWidget):
 
         bbs_tabs = QTabWidget()
         bbs_tabs.setObjectName("varacBbsSettingsTabs")
+        bbs_tabs.currentChanged.connect(lambda _index: self.fit_navigation_controls())
         bbs_tabs.setDocumentMode(True)
         bbs_tabs.setUsesScrollButtons(True)
         bbs_tabs.setToolTip(
@@ -8828,12 +9266,12 @@ class SettingsTab(QWidget):
         vguard_v.setContentsMargins(8, 8, 8, 8)
         vguard_v.setSpacing(8)
         guard_scope_note = QLabel(
-            "BBS Access Guard protects inbound VarAC files by sender trust. It is separate from the Managed BBS Library and from message signatures."
+            "File RX Guard checks sender trust after receipt in the VarAC Incoming folder only. It does not control BBS access or scan for malware."
         )
         guard_scope_note.setWordWrap(True)
         vguard_v.addWidget(guard_scope_note)
         bbs_tabs.addTab(paths_tab, "Radio Paths")
-        bbs_tabs.addTab(vguard_tab, "Inbound Guard")
+        bbs_tabs.addTab(vguard_tab, "File RX Guard")
         varac_v.addWidget(bbs_tabs)
 
         varac_row = QHBoxLayout()
@@ -9084,7 +9522,7 @@ class SettingsTab(QWidget):
         self.varac_bbs_manage_source_btn.clicked.connect(self._manage_varac_bbs_group_sources)
         self.varac_bbs_remove_callsign_btn.clicked.connect(self._remove_selected_varac_bbs_allowed_callsigns)
         self.varac_bbs_callsigns_list.itemSelectionChanged.connect(self._refresh_varac_bbs_callsign_actions)
-        self._reload_varac_bbs_operator_lookup()
+        self.varac_bbs_callsign_lookup_edit.installEventFilter(self)
         self._refresh_varac_bbs_callsign_actions()
         self._refresh_varac_bbs_group_source_summary()
         bbs_settings_v.addWidget(bbs_callsigns_wrap)
@@ -9412,6 +9850,7 @@ class SettingsTab(QWidget):
         preview_note.setWordWrap(True)
         preview_v.addWidget(preview_note)
         self.varac_bbs_vault_structure_preview_edit = QPlainTextEdit()
+        self.varac_bbs_vault_structure_preview_edit.installEventFilter(self)
         self.varac_bbs_vault_structure_preview_edit.setReadOnly(True)
         self.varac_bbs_vault_structure_preview_edit.setMinimumHeight(
             multiline_height_for_font(
@@ -9626,11 +10065,11 @@ class SettingsTab(QWidget):
         self._clear_varac_bbs_sweeper_rule_editor()
         flamp_edit.textChanged.connect(lambda _text: self._maybe_autofill_varac_bbs_vault_flamp_relay_dir())
 
-        vguard_v.addWidget(QLabel("BBS Access Guard"))
+        vguard_v.addWidget(QLabel("File RX Guard"))
         guard_row = QHBoxLayout()
         guard_row.setContentsMargins(0, 0, 0, 0)
         guard_row.setSpacing(8)
-        self.varac_guard_enabled_chk = QCheckBox("Enable BBS Access Guard")
+        self.varac_guard_enabled_chk = QCheckBox("Enable File RX Guard")
         guard_row.addWidget(self.varac_guard_enabled_chk)
         self.varac_guard_mode_combo = QComboBox()
         self.varac_guard_mode_combo.addItems(
@@ -9641,25 +10080,19 @@ class SettingsTab(QWidget):
         guard_row.addStretch()
         vguard_v.addLayout(guard_row)
 
-        guard_trust_row = QHBoxLayout()
-        guard_trust_row.setContentsMargins(0, 0, 0, 0)
-        guard_trust_row.setSpacing(16)
-        self.varac_guard_allow_bbs_chk = QCheckBox("Allow BBS allowed callsigns")
+        self.varac_guard_allow_bbs_chk = QCheckBox("Use BBS access list as a trust source")
         self.varac_guard_allow_bbs_chk.setChecked(True)
-        self.varac_guard_allow_bbs_chk.setToolTip("Allow files from callsigns in Live BBS -> Allowed Callsigns.")
+        self.varac_guard_allow_bbs_chk.setToolTip("Optionally allow files from callsigns in the saved BBS access list.")
         self.varac_guard_allow_trusted_chk = QCheckBox("Allow Operator History TRUSTED")
         self.varac_guard_allow_trusted_chk.setChecked(True)
         self.varac_guard_allow_trusted_chk.setToolTip("Allow files from callsigns marked TRUSTED in Operator History.")
-        guard_trust_row.addWidget(self.varac_guard_allow_bbs_chk)
-        guard_trust_row.addWidget(self.varac_guard_allow_trusted_chk)
-        guard_trust_row.addStretch()
-        vguard_v.addLayout(guard_trust_row)
+        vguard_v.addWidget(CompactActionRow(self.varac_guard_allow_bbs_chk, self.varac_guard_allow_trusted_chk))
 
         self.varac_guard_access_mode_combo = QComboBox()
         self.varac_guard_access_mode_combo.addItems([
             "All trusted HF Operators (legacy)", "Only selected groups and callsigns",
         ])
-        self.varac_guard_access_mode_combo.setAccessibleName("Inbound Guard operator access scope")
+        self.varac_guard_access_mode_combo.setAccessibleName("File RX Guard operator access scope")
         vguard_v.addWidget(self.varac_guard_access_mode_combo)
         self.varac_guard_access_editor = BbsAccessEditor(
             self, operator_db_path=(
@@ -9698,7 +10131,7 @@ class SettingsTab(QWidget):
         guard_note_row = QHBoxLayout()
         guard_note_row.setContentsMargins(0, 0, 0, 0)
         self.varac_guard_note_label = QLabel(
-            "CommsPlan-only inbound safety: Guard checks inbound VarAC sender access. Save settings applies this policy in CommsPlan. Native Get/Update is in BBS > Radio Service."
+            "Either selected trust source may authorize a sender. Save applies this policy in CommsPlan; BBS access and Location Policies are separate."
         )
         self.varac_guard_note_label.setWordWrap(True)
         guard_note_row.addWidget(self.varac_guard_note_label, 1)
@@ -9706,7 +10139,7 @@ class SettingsTab(QWidget):
 
         guard_status_row = QHBoxLayout()
         guard_status_row.setContentsMargins(0, 0, 0, 0)
-        self.varac_guard_status_label = QLabel("No BBS Access Guard scan yet.")
+        self.varac_guard_status_label = QLabel("No File RX Guard scan yet.")
         self.varac_guard_status_label.setWordWrap(True)
         guard_status_row.addWidget(self.varac_guard_status_label, 1)
         vguard_v.addLayout(guard_status_row)
@@ -9811,6 +10244,7 @@ class SettingsTab(QWidget):
         self._add_settings_section(self.varac_memberships_section_group, scope="radio")
         self.message_auth_section_group = gpg_group
 
+        phases.mark("varac")
         # Condition Alerts
         condition_alert_group = QGroupBox("Condition Alerts")
         condition_alert_v = QVBoxLayout()
@@ -10007,6 +10441,9 @@ class SettingsTab(QWidget):
         self._register_collapsible_group(custom_tools_group, self._summary_custom_tools)
         custom_tools_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.custom_tools_section_group = custom_tools_group
+        self.save_custom_tools_btn = QPushButton('Save Custom Tools')
+        self.save_custom_tools_btn.clicked.connect(lambda: self._section_saves.save('custom_tools'))
+        custom_tools_group.layout().addWidget(self.save_custom_tools_btn)
 
         # Launch Control
         launch_group = QGroupBox("Launch Control")
@@ -10185,13 +10622,20 @@ class SettingsTab(QWidget):
         )
         self._register_collapsible_group(sop_export_group, self._summary_sop_export)
         sop_export_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.sop_export_section_group = sop_export_group
+        self.logging_section_group = logging_section
         self._add_settings_section(sop_export_group, scope="global")
         self._add_settings_section(self.message_auth_section_group, scope="global")
         self._add_settings_section(self.condition_alert_section_group, scope="global")
         self._add_settings_section(logging_section, scope="global")
+        for key, group in (('logging', logging_section), ('sop', sop_export_group),
+                ('auth', self.message_auth_section_group), ('conditions', self.condition_alert_section_group),
+                ('local_nets', self.local_net_section_group)):
+            self._set_section_health_key(group, key)
 
         # bottom save
         bottom_row = QHBoxLayout()
+        self._settings_footer_layout = bottom_row
         self.settings_action_feedback_label = QLabel("Settings ready.")
         self.settings_action_feedback_label.setWordWrap(True)
         bottom_row.addWidget(self.settings_action_feedback_label, 1)
@@ -10204,6 +10648,7 @@ class SettingsTab(QWidget):
         self.save_btn.clicked.connect(self._save_settings_button)
         bottom_row.addWidget(self.save_btn)
         main_layout.addLayout(bottom_row)
+        phases.mark("alerts_launch_and_export")
         self._wire_dirty_tracking()
         self._configure_unified_radio_navigation()
         # The shell has a separate cached launch monitor projection. Populate
@@ -10218,6 +10663,8 @@ class SettingsTab(QWidget):
         self._refresh_settings_mode_visibility()
         self._update_sections_nav_size()
         self._apply_accessibility_width_guards()
+        phases.mark("wiring_visibility_and_layout")
+        phases.publish()
 
     def _queue_settings_callback(self, callback, *, delay: int = 0, context: QObject | None = None):
         """Deliver deferred UI work only while its Settings owner/context live."""
@@ -10573,6 +11020,16 @@ class SettingsTab(QWidget):
         self._refresh_radio_profile_connection_details(profile)
         self._update_device_profile_action_buttons()
 
+    def _open_software_receiver_setup(self, radio_id: object) -> None:
+        """Open the actual receiver owner from cached software navigation."""
+        try:
+            profile = self._device_profile_by_id(int(radio_id or 0))
+        except (TypeError, ValueError):
+            profile = None
+        if not profile or str(profile.get('device_class') or '').strip().lower() != 'observer':
+            return
+        self._edit_device_profile_at_step(dict(profile), initial_step='connection')
+
     def _open_selected_receiver_setup(self) -> None:
         """Open an observer profile directly at its receiver-control task."""
 
@@ -10619,8 +11076,31 @@ class SettingsTab(QWidget):
         family_key: str = "",
         radio_id: int | None = None,
         task_key: str | None = None,
-    ) -> None:
+        expected_instance_id: int | None = None,
+    ) -> bool:
         workspace = getattr(self, "software_administration_workspace", None)
+        if expected_instance_id is not None and getattr(getattr(self, '_software_task_saves', None), 'job', None) is not None:
+            return False
+        if getattr(self, '_defer_initial_load', False) and not getattr(self, '_initial_settings_loaded', False):
+            host = resolve_help_host(self)
+            opener = getattr(host, 'open_settings_section', None)
+            if not callable(opener):
+                return False
+            opener('software_administration', radio_id=radio_id, settings_nav_context='software')
+            self._pending_software_administration_route = (
+                dict(family_key=family_key, radio_id=radio_id, task_key=task_key,
+                     expected_instance_id=expected_instance_id),
+                getattr(host, '_screen_index_by_label', {}).get('Settings', -1),
+                getattr(host, '_navigation_epoch', 0),
+            )
+            return True
+        if expected_instance_id is not None:
+            if not isinstance(workspace, SoftwareAdministrationWorkspace):
+                return False
+            family = workspace._snapshot.family(str(family_key or '').strip().lower())
+            assignment = next((row for row in family.assignments if row.radio_id == radio_id), None) if family else None
+            if assignment is None or assignment.instance_id != expected_instance_id or not assignment.software_enabled:
+                return False
         if isinstance(workspace, SoftwareAdministrationWorkspace):
             selected_family = str(family_key or workspace.selected_family_key() or "js8call").strip().lower()
             if radio_id is None:
@@ -10629,8 +11109,9 @@ class SettingsTab(QWidget):
                     radio_id = int((self._selected_settings_radio_profile() or {}).get("id") or 0) or None
             workspace.select_context(selected_family, radio_id, task_key)
             # A dirty/busy assistant may reject the requested context.
-            if workspace.selected_family_key() != selected_family or workspace.selected_radio_id() != radio_id:
-                return
+            if (workspace.selected_family_key() != selected_family or workspace.selected_radio_id() != radio_id
+                    or (task_key is not None and workspace.selected_task_key() != task_key)):
+                return False
             self._software_administration_selected_radio_id = workspace.selected_radio_id()
         host = resolve_help_host(self)
         if host is not None and hasattr(host, "open_settings_section"):
@@ -10639,10 +11120,39 @@ class SettingsTab(QWidget):
                 radio_id=radio_id,
                 settings_nav_context="software",
             )
-            QTimer.singleShot(0, self._show_software_task_editor)
-            return
+            # The operator may leave Settings before this queued editor work.
+            # Reuse the shell's screen/epoch fence rather than reopening a task
+            # on a different workspace after a rapid navigation change.
+            expected = getattr(host, '_screen_index_by_label', {}).get('Settings', -1)
+            epoch = getattr(host, '_navigation_epoch', 0)
+            fence = getattr(host, '_run_if_screen_current', None)
+            if callable(fence) and expected >= 0:
+                QTimer.singleShot(0, lambda: fence(expected, epoch, self._show_software_task_editor))
+            else:
+                self._show_software_task_editor()
+            return True
         self.show_settings_context("software", health_key="software_administration", radio_id=radio_id)
         self._show_software_task_editor()
+        return True
+
+    def _deliver_pending_software_administration_route(self) -> None:
+        pending = getattr(self, '_pending_software_administration_route', None)
+        self._pending_software_administration_route = None
+        if pending is None:
+            return
+        request, expected, epoch = pending
+        host = resolve_help_host(self)
+        fence = getattr(host, '_run_if_screen_current', None)
+        if not callable(fence) or expected < 0:
+            return
+        def deliver():
+            if not self.open_software_administration(**request) and request.get("expected_instance_id") is not None:
+                workspace = getattr(self, 'software_administration_workspace', None)
+                if isinstance(workspace, SoftwareAdministrationWorkspace):
+                    workspace.editor_placeholder.setText(
+                        "The requested radio's VarAC assignment could not be verified. Refresh Software inventory or review its radio assignment. No settings were changed.")
+                    workspace.editor_stack.setCurrentWidget(workspace.editor_placeholder)
+        fence(expected, epoch, deliver)
 
     def _on_software_administration_family_selected(self, _family_key: str) -> None:
         self._software_administration_selected_radio_id = self.software_administration_workspace.selected_radio_id()
@@ -10899,6 +11409,13 @@ class SettingsTab(QWidget):
                 inventory = getattr(self, "_software_administration_inventory_by_family", {}).get(family, ())
                 linked_row = next((row for row in inventory
                                    if str(row.get("id") or "") == str(profile.get(link) or "")), None)
+                if family == "js8call" and not selected and linked_row is not None:
+                    issues = tuple(
+                        "JS8Call is not enabled for this radio. In Settings → Radios, open "
+                        "Software → Change software used… for this radio. Select Use for JS8Call, then choose Save radio."
+                        if issue == "radio selection no longer includes this identity" else issue
+                        for issue in issues
+                    )
                 if selected and linked_row is None:
                     issues += ("No complete saved instance assignment. Use Manage instances to assign or configure this software.",)
                 application_values = None
@@ -10978,6 +11495,11 @@ class SettingsTab(QWidget):
     def _software_saved_editor_values(self, radio_id: int) -> dict:
         profile = self._device_profile_by_id(radio_id) or {}
         baseline = self._radio_software_state_from_profile(profile)
+        for field in ("js8_host", "js8_port", "flrig_port"):
+            saved_key = f"saved_{field}"
+            if saved_key in profile:
+                value = profile[saved_key]
+                baseline[field] = "" if value is None else str(value).strip()
         inventory = getattr(self, "_software_administration_inventory_by_family", {}).get("fast_light", ())
         row = next((row for row in inventory if row.get("id") == profile.get("fast_light_config_id")), {})
         baseline["arq_port"] = str(row.get("arq_port") or row.get("fldigi_arq_port") or "")
@@ -11020,6 +11542,18 @@ class SettingsTab(QWidget):
                 return str(values.get(key) or "")
             for key, task in tasks.items():
                 if key in entries and any(value(draft, field.key) != value(baseline, field.key) for field in task.fields):
+                    entries[key] = attention(dirty=True)
+        workspace = getattr(self, 'software_administration_workspace', None)
+        assistant = getattr(workspace, '_instance_assistant', None)
+        if assistant is not None and assistant.family_key == family and assistant.selected_radio_id == radio_id:
+            from freqinout.core.software_task_configuration import application_task_fields
+            current, base = assistant.values(), assistant.operator_base_values
+            for key in entries:
+                try:
+                    fields = application_task_fields(family, key)
+                except ValueError:
+                    continue  # compact/shared-service owner
+                if fields and any(current.get(field) != base.get(field) for field in fields):
                     entries[key] = attention(dirty=True)
         return entries
 
@@ -11070,6 +11604,39 @@ class SettingsTab(QWidget):
             checked=profile_loaded,
             issues=radio_issues,
         )
+        local_health = self._build_section_health_snapshot() if hasattr(self, '_section_saves') else {}
+        if hasattr(self, '_section_saves') and hasattr(self, '_workspace_drafts'):
+            from freqinout.gui.settings_workspace_state import bindings, control_value
+            from freqinout.gui.settings_section_fields import SECTION_ATTRIBUTES
+            controls = bindings(self)
+            for section, attribute in {**SECTION_ATTRIBUTES,
+                    'mesh':'local_mesh_section_group'}.items():
+                group = getattr(self, attribute, None)
+                key = self._section_meta.get(group, {}).get('health_key') or section
+                health = local_health.get(key, {})
+                dirty = any(path in controls and group is not None and group.isAncestorOf(controls[path])
+                    and control_value(controls[path]) != (self._workspace_drafts.baseline or {}).get('control:'+path)
+                    for path in self._settings_input_paths)
+                reason = str(health.get('detail') or '')
+                if section in self._settings_section_drafts:
+                    reason = 'Saved draft / Needs setup: '+self._settings_section_drafts[section]
+                if key in entries and section not in self._settings_section_drafts:
+                    # These established owners compare meaningful saved model
+                    # values, including normalized group frequencies. Navigation
+                    # and a new workspace baseline must not override that evidence.
+                    if section == 'operator':
+                        saved_values = getattr(self, '_configuration_saved_settings', {})
+                        dirty = any(str(widget.text()).strip() != str(saved_values.get(field) or '').strip()
+                            for widget,field in ((self.callsign_edit,'operator_callsign'),(self.name_edit,'operator_name'),
+                                (self.state_edit,'operator_state'),(self.grid6_edit,'operator_grid6')))
+                        entries[key] = attention(checked=True, issues=(reason,) if reason else (), dirty=dirty)
+                    continue
+                if section == 'mesh' and not self._mesh_config_from_ui().enabled and not reason:
+                    entries[key] = attention(checked=False, optional=True, dirty=dirty,
+                        reason='Mesh is disabled. You can save its setup now and finish it later.')
+                else:
+                    entries[key] = attention(checked=self._workspace_drafts.baseline is not None,
+                        issues=(reason,) if reason else (), dirty=dirty and section not in self._settings_section_drafts)
         for group, button in getattr(self, "_section_nav_buttons", {}).items():
             meta = self._section_meta.get(group, {})
             health_key = meta.get("health_key")
@@ -11315,7 +11882,7 @@ class SettingsTab(QWidget):
             )
             editor.action_requested.connect(self._on_software_task_action_requested)
             editor.save_requested.connect(
-                lambda family_name, ident: self._save_selected_software_family(family_name, ident)
+                lambda family_name, ident, task=task_key: self._software_task_saves.save(family_name, ident, task)
             )
             editor.set_context(
                 family_key=family_key,
@@ -11336,13 +11903,13 @@ class SettingsTab(QWidget):
                     and self._fast_light_message_component_repair_needed(radio_id)
                 ),
             )
-            editor.set_dirty(bool(radio_id and (radio_id, family_key) in self._software_dirty_families))
+            editor.set_dirty(bool(radio_id and self._software_task_saves.dirty(family_key, radio_id, task_key)))
             self._software_task_editors[key] = editor
             workspace.register_task_editor(family_key, task_key, editor, radio_id=radio_id)
         else:
             editor.set_state(
                 state,
-                dirty=bool(radio_id and (radio_id, family_key) in self._software_dirty_families),
+                dirty=bool(radio_id and self._software_task_saves.dirty(family_key, radio_id, task_key)),
             )
             editor.set_canonical_identity_managed(
                 bool(assignment and assignment.canonical_identity_key),
@@ -11352,6 +11919,12 @@ class SettingsTab(QWidget):
                     and task_key in FAST_LIGHT_COMPONENT_REPAIR_TASK_KEYS
                     and self._fast_light_message_component_repair_needed(radio_id)
                 ),
+            )
+        if family_key == "varac" and task_key == "inbound_guard":
+            saved = getattr(self, "_configuration_saved_settings", None)
+            editor.set_file_rx_guard_configuration(
+                bool(saved.get("varac_guard_enabled", False)) if isinstance(saved, Mapping) else None,
+                str(saved.get("varac_guard_mode", "Log only") or "Log only") if isinstance(saved, Mapping) else "",
             )
         workspace.set_editor_widget(editor)
         self._publish_software_reference_presentations()
@@ -11390,16 +11963,21 @@ class SettingsTab(QWidget):
         ident = int(radio_id or 0)
         if ident <= 0:
             return
+        self._software_task_saves.edited(ident)
         state = self._software_editor_state(ident)
         self._software_radio_drafts[ident] = merge_draft_value(state, field_key, value)
         self._software_dirty_families.add((ident, str(family_key or "").strip().lower()))
-        if not self._software_family_has_unsaved_values(ident, family_key):
+        pending = (self._software_task_saves.job is not None
+                   and self._software_task_saves.request['radio_id'] == ident)
+        pending_family = pending and self._software_task_saves.request['family'] == family_key
+        if not pending_family and not self._software_family_has_unsaved_values(ident, family_key):
             self._software_dirty_families.discard((ident, family_key))
-        if not any(dirty_id == ident for dirty_id, _ in self._software_dirty_families):
+        if not pending and not any(dirty_id == ident for dirty_id, _ in self._software_dirty_families):
             self._software_radio_drafts.pop(ident, None)
+            self._software_task_bases.pop(ident, None)
         for (editor_family, editor_radio, _task), editor in self._software_task_editors.items():
             if editor_family == family_key and editor_radio == ident:
-                editor.set_dirty((ident, family_key) in self._software_dirty_families)
+                editor.set_dirty(self._software_task_saves.dirty(editor_family, editor_radio, _task))
         self._sync_software_dirty_ui()
 
     @staticmethod
@@ -11484,8 +12062,13 @@ class SettingsTab(QWidget):
             if selected_family in {'commstat', 'fio_spotter'}:
                 # These services bind to JS8; they have no standalone native
                 # application editor. Route the edit to the actual owner.
-                workspace.select_context('js8call', workspace.selected_radio_id(), 'api_radio')
+                radio_id = workspace.selected_radio_id()
+                profile = self._device_profile_by_id(int(radio_id or 0)) or {}
+                workspace.select_context('js8call', radio_id, 'api_radio')
                 if workspace.selected_family_key() != 'js8call':
+                    return
+                if not profile.get('js8_instance_id'):
+                    workspace._start_instance_action()
                     return
             opener = getattr(workspace, "open_selected_instance_editor", None)
             if not callable(opener) or not opener(task_key=workspace.selected_task_key()):
@@ -11695,6 +12278,9 @@ class SettingsTab(QWidget):
 
     def _confirm_shared_software_save(self, family_key: str, radio_id: int) -> bool:
         assignment = self._software_family_assignment(family_key, radio_id)
+        if (family_key == 'external_spotter' and assignment is not None
+                and str(getattr(assignment, 'canonical_identity_key', '') or '').strip()):
+            return True
         if assignment is None or not bool(getattr(assignment, "is_shared", False)):
             return True
         other_names = tuple(
@@ -11755,7 +12341,7 @@ class SettingsTab(QWidget):
             or (workspace is not None and workspace.selected_task_key() == 'inbound_guard'
                 and not any(self._configuration_field_value(draft, key) != self._configuration_field_value(persisted, key)
                             for key in family_state_keys('varac') if key not in VARAC_GUARD_FIELDS))))
-        if not guard_only and canonical_assignment is not None and str(
+        if not guard_only and family_key != 'external_spotter' and canonical_assignment is not None and str(
             getattr(canonical_assignment, "canonical_identity_key", "") or ""
         ).strip():
             QMessageBox.information(
@@ -11814,6 +12400,7 @@ class SettingsTab(QWidget):
             for ident, family_key in dirty
             if (
                 (ident, family_key) not in guard_contexts
+                and family_key != 'external_spotter'
                 and (assignment := self._software_family_assignment(family_key, ident)) is not None
                 and str(getattr(assignment, "canonical_identity_key", "") or "").strip()
             )
@@ -11866,6 +12453,7 @@ class SettingsTab(QWidget):
             self._replace_cached_device_profile(row)
         self._software_dirty_families.clear()
         self._software_radio_drafts.clear()
+        self._software_task_bases.clear()
         for editor in self._software_task_editors.values():
             editor.set_dirty(False)
         self._sync_software_dirty_ui()
@@ -12008,7 +12596,7 @@ class SettingsTab(QWidget):
         except Exception:
             log.exception("Failed loading radio links for software inventory review.")
             profiles = []
-        enriched = self._enrich_software_instance_rows(family, rows, manifests)
+        enriched = self._enrich_software_instance_rows(family, rows, manifests, profiles=profiles)
         snapshot = build_guided_instance_inventory(
             {family: enriched},
             linked_ids_by_family=self._linked_software_instance_ids(profiles),
@@ -12064,6 +12652,7 @@ class SettingsTab(QWidget):
                     family,
                     loaders[family](),
                     manifests,
+                    profiles=profiles,
                 )
                 for family in families
                 if family in loaders
@@ -12120,6 +12709,8 @@ class SettingsTab(QWidget):
         family: str,
         rows: Sequence[Mapping[str, Any]],
         manifests: Sequence[Mapping[str, Any]],
+        *,
+        profiles: Sequence[Mapping[str, Any]] = (),
     ) -> tuple[Dict[str, Any], ...]:
         """Join already-loaded lifecycle evidence without another I/O pass."""
 
@@ -12131,11 +12722,23 @@ class SettingsTab(QWidget):
             for row in manifests
             if isinstance(row, Mapping)
         }
+        stopped_instance_ids = set()
+        link_column = {"fast_light": "fast_light_config_id", "js8call": "js8_instance_id"}.get(family)
+        if link_column:
+            stopped_instance_ids = {
+                profile.get(link_column) for profile in profiles
+            } - {
+                profile.get(link_column) for profile in profiles
+                if profile.get("enabled") and profile.get("runtime_active")
+            }
+            stopped_instance_ids.discard(None)
         enriched: List[Dict[str, Any]] = []
         for raw in rows:
             if not isinstance(raw, Mapping):
                 continue
             row = dict(raw)
+            if row.get("id") in stopped_instance_ids:
+                row["linked_radio_stopped"] = True
             manifest = by_application.get((family, str(row.get("system_key") or "").strip()))
             if manifest:
                 manifest_evidence = manifest.get("evidence", {})
@@ -12300,6 +12903,78 @@ class SettingsTab(QWidget):
         )
         return with_canonical_managed_directory_actions(plan, {family: payload})
 
+    def _request_configuration_draft_inventory(self) -> None:
+        """Configuration boundary refresh, never a render/selection query."""
+        if getattr(self, '_operator_station_shutdown', False):
+            return
+        if getattr(self, '_configuration_draft_inventory_job', None) is not None:
+            self._configuration_draft_inventory_pending = True
+            return
+        from freqinout.gui.operator_configuration_job import OperatorConfigurationJob
+        job = OperatorConfigurationJob(self.multi_radio_store.db_path, {}, action='draft_inventory')
+        self._configuration_draft_inventory_job = job
+        job.result_ready.connect(self._configuration_draft_inventory_ready)
+        job.finished.connect(self._configuration_draft_inventory_finished)
+        job.start()
+
+    def _configuration_draft_inventory_ready(self, response: object) -> None:
+        job = getattr(self, '_configuration_draft_inventory_job', None)
+        if (job is None or not isinstance(response, Mapping) or response.get('job_token') != job.token
+                or getattr(self, '_operator_station_shutdown', False)):
+            return
+        if getattr(self, '_configuration_draft_inventory_pending', False):
+            return  # A newer save boundary has already requested a replacement.
+        inventory = response.get('draft_inventory', {})
+        prior = getattr(self, '_configuration_draft_summaries', ())
+        if response.get('error') or inventory.get('truncated'):
+            rows = {row['scope']: {**row, 'error': 'Draft inventory needs refresh.'} for row in prior}
+            rows.update({row['scope']: row for row in inventory.get('drafts', ())})
+            rows = list(rows.values())
+        else:
+            rows = list(inventory.get('drafts', ()))
+        self._configuration_draft_summaries = rows
+        notice = ('Draft inventory could not be read completely. Open the application to review its draft.'
+                  if response.get('error') or inventory.get('errors') or inventory.get('truncated') else '')
+        self.software_administration_workspace.set_retained_drafts(rows, notice=notice)
+
+    def _configuration_draft_inventory_finished(self) -> None:
+        if self.sender() is getattr(self, '_configuration_draft_inventory_job', None):
+            self._configuration_draft_inventory_job = None
+            if getattr(self, '_configuration_draft_inventory_pending', False):
+                self._configuration_draft_inventory_pending = False
+                self._request_configuration_draft_inventory()
+
+    def _open_software_draft_action(self, payload: object) -> None:
+        if not isinstance(payload, Mapping) or payload.get('action') not in {'resume', 'delete'}:
+            return
+        workspace = self.software_administration_workspace
+        family, radio_id = payload.get('family_key'), payload.get('radio_id')
+        try:
+            radio_id = int(radio_id or 0)
+        except (TypeError, ValueError):
+            return
+        if family not in {'js8call', 'fast_light', 'varac'} or not self._device_profile_by_id(radio_id):
+            return
+        existing = getattr(workspace, '_instance_assistant', None)
+        if existing is not None:
+            if existing._busy or existing.editor.is_dirty():
+                existing.set_operation_status('Keep or save the current entries before opening another saved draft.')
+                return
+            workspace._close_instance_assistant()
+        workspace.select_context(family, radio_id, 'overview')
+        if (workspace.selected_family_key(), workspace.selected_radio_id()) != (family, radio_id):
+            return
+        if not workspace.open_selected_instance_editor():
+            link = {'js8call': 'js8_instance_id', 'fast_light': 'fast_light_config_id',
+                    'varac': 'varac_node_id'}[family]
+            if (self._device_profile_by_id(radio_id) or {}).get(link):
+                workspace.set_observation_summary('The assigned profile is unavailable in this inventory. Refresh Settings before opening its draft.')
+                return
+            workspace.begin_instance_setup(family, radio_id, source='manual')
+        assistant = getattr(workspace, '_instance_assistant', None)
+        if assistant is not None:
+            assistant._requested_draft_action = dict(payload)
+
     def _save_operator_application_payload(self, payload: Mapping[str, Any], *, action="save") -> None:
         from freqinout.gui.operator_configuration_job import OperatorConfigurationJob
         workspace = self.software_administration_workspace
@@ -12330,18 +13005,22 @@ class SettingsTab(QWidget):
         if assistant is not getattr(workspace, '_instance_assistant', None):
             return
         assistant.set_busy(False)
+        refresh_context = getattr(workspace, '_update_context', None)
+        if callable(refresh_context):
+            refresh_context(workspace._snapshot.family(workspace.selected_family_key()))
         if not isinstance(response, Mapping):
             return
         if response.get('unfinished', {}).get('payload'):
             assistant.set_unfinished(response['unfinished'])
         if response.get('error'):
+            assistant._requested_draft_action = None
             assistant.set_operation_status(response['error'], error=True)
             if response.get('conflict_context'):
                 assistant.set_conflict_review(response['conflict_context'])
             return
         if response.get('discarded'):
-            assistant.set_unfinished(None)
-            assistant.set_operation_status('Saved unfinished work discarded. The active configuration is unchanged.')
+            assistant.acknowledge_unfinished_discard(response['draft_revision'])
+            self._request_configuration_draft_inventory()
             return
         result = response.get('result')
         if result is None:
@@ -12355,19 +13034,38 @@ class SettingsTab(QWidget):
                 assistant._replacement_instance_id = context.get('expected_current_instance_id')
                 assistant.operator_draft_revision = context.get('operator_draft_revision')
                 assistant._raw_fields.update(context)
-                assistant.set_operation_status('Saved unfinished work is available; choose Recover or Discard.' if response.get('unfinished',{}).get('payload') else 'Ready to edit. Save changes only CommsPlan settings.')
+                if not getattr(assistant, '_task_attention_wired', False):
+                    assistant._task_attention_wired = True
+                    assistant.editor.value_changed.connect(lambda *_: self._refresh_configuration_attention_presentations())
+                    assistant.received_enabled.toggled.connect(lambda *_: self._refresh_configuration_attention_presentations())
+                    assistant.received_path.textChanged.connect(lambda *_: self._refresh_configuration_attention_presentations())
+                assistant.set_operation_status('A saved draft is available. Resume draft to continue it, or Delete draft to remove only that unfinished work.' if response.get('unfinished',{}).get('payload') else 'Ready to edit. Save applies CommsPlan settings; Save draft keeps unfinished work.')
+                intent = getattr(assistant, '_requested_draft_action', None)
+                if intent:
+                    assistant._requested_draft_action = None
+                    envelope = response.get('unfinished') or {}
+                    if intent.get('draft_revision') != envelope.get('revision') or not envelope.get('payload'):
+                        assistant.set_operation_status('This draft changed. Review the current draft before continuing.', error=True)
+                    elif intent['action'] == 'resume':
+                        assistant._recover_unfinished()
+                    else:
+                        assistant._discard_unfinished()
             return
-        if result.state == 'incomplete':
+        if result.state in {'incomplete', 'draft_saved'}:
             assistant.set_saved_incomplete(result)
-            assistant.set_operation_status('Saved · incomplete. ' + ' '.join(result.issues))
+            self._request_configuration_draft_inventory()
             return
         profile = response.get('profile')
         if isinstance(profile, Mapping):
             self._replace_cached_device_profile(dict(profile))
-        workspace.complete_instance_add(success=True, message='Application settings saved in CommsPlan.')
+        if getattr(self, '_operator_application_payload', {}).get('operator_task_key'):
+            assistant.acknowledge_task_save(response, self._operator_application_payload)
+        else:
+            workspace.complete_instance_add(success=True, message='Application settings saved in CommsPlan.')
         self._refresh_device_profiles_table()
         self._emit_device_profiles_changed()
         self._operator_station_request_review()
+        self._request_configuration_draft_inventory()
 
     def _on_software_instance_add_requested(self, raw_payload: object) -> None:
         """Persist one reviewed instance, radio link, manifest, and launch recipe."""
@@ -12662,13 +13360,13 @@ class SettingsTab(QWidget):
                 "verification_state": (
                     "verified"
                     if str(payload.get("native_configuration_status") or "").strip()
-                    == "native_applied_readback_verified"
+                    in VERIFIED_NATIVE_CONFIGURATION_STATUSES
                     else ("detected" if payload.get("mode") == "discover" else "configured")
                 ),
                 "verification_summary": (
-                    "Native application configuration applied and read back; run Health for live endpoint readiness."
+                    "Native application settings match the reviewed values; run Health for live endpoint readiness."
                     if str(payload.get("native_configuration_status") or "").strip()
-                    == "native_applied_readback_verified"
+                    in VERIFIED_NATIVE_CONFIGURATION_STATUSES
                     else (
                         "Imported into CommsPlan; run Health to verify the live endpoint and files."
                         if payload.get("mode") == "discover"
@@ -13037,6 +13735,10 @@ class SettingsTab(QWidget):
         profile: Optional[Dict[str, Any]] = None,
         readiness_report: Any | None = None,
     ) -> None:
+        if getattr(self, "_loading_settings", False) and not getattr(self, "_initial_settings_loaded", False):
+            self._radio_guidance_deferred = True
+            return
+        self._radio_guidance_deferred = False
         buttons = getattr(self, "radio_profile_guided_task_buttons", {})
         if not buttons:
             return
@@ -13110,6 +13812,29 @@ class SettingsTab(QWidget):
         self._sync_settings_section_combo_to_group(group)
         self._refresh_settings_task_buttons()
         self._refresh_settings_mode_visibility()
+        self._refresh_deferred_section_advice(group)
+        self.fit_navigation_controls()
+
+    def _refresh_deferred_section_advice(self, group) -> None:
+        if not self._initial_settings_loaded:
+            return
+        if self._current_settings_section_scope() == "radio" and getattr(self, "_radio_guidance_deferred", False):
+            self._refresh_radio_profile_guided_task_buttons()
+        preview = getattr(self, "varac_bbs_vault_structure_preview_edit", None)
+        if preview is not None and preview.isVisible() and getattr(self, "_bbs_inline_preview_deferred", False):
+            self._refresh_varac_bbs_vault_inline_preview()
+        if self._current_settings_section_scope() != "global" and getattr(self, "_software_scope_labels_deferred", False):
+            self._refresh_software_scope_labels()
+        if group is getattr(self, "launch_control_section_group", None) and getattr(self, "_launch_preview_deferred", False):
+            self._refresh_launch_startup_preview()
+
+    def fit_navigation_controls(self) -> None:
+        # isVisibleTo works before the top-level window is shown, but excludes
+        # hidden stack pages. Later section selection fits its own controls.
+        from freqinout.gui.theme import fit_combo_box_to_contents
+        for combo in self.findChildren(QComboBox):
+            if combo.isVisibleTo(self):
+                fit_combo_box_to_contents(combo)
 
     def _settings_section_short_label(self, title: str) -> str:
         normalized = str(title or "").strip()
@@ -13406,7 +14131,7 @@ class SettingsTab(QWidget):
             self.settings_task_hint_label.setText(
                 "Select the radio, then choose the setting area to review or finish."
                 if radio_mode
-                else "These settings apply to the whole CommsPlan station."
+                else "Save this section independently. Other sections can be completed later."
             )
         if hasattr(self, "settings_compact_header"):
             self.settings_compact_header.setVisible(False)
@@ -13415,6 +14140,8 @@ class SettingsTab(QWidget):
             owns_save = not software_mode and (not radio_mode or current is self.launch_control_section_group)
             self.save_btn.setVisible(owns_save)
             self.save_btn.setText("Save Settings")
+            if hasattr(self, '_section_saves'):
+                self._section_saves.refresh_button()
 
     def _apply_settings_nav_scope_visibility(self) -> None:
         if not hasattr(self, "sections_nav_list"):
@@ -13507,7 +14234,7 @@ class SettingsTab(QWidget):
             "}"
         )
 
-    def _set_settings_section_visible(self, group: QGroupBox | None, visible: bool) -> None:
+    def _set_settings_section_visible(self, group: QGroupBox | None, visible: bool, *, refresh_navigation: bool = True) -> None:
         if group is None:
             return
         meta = self._section_meta.get(group, {})
@@ -13535,6 +14262,11 @@ class SettingsTab(QWidget):
         current_widget = self.sections_stack.currentWidget() if hasattr(self, "sections_stack") else None
         if not visible and current_widget is group:
             self._select_first_visible_settings_section()
+        if not refresh_navigation:
+            return
+        self._refresh_settings_section_visibility_navigation()
+
+    def _refresh_settings_section_visibility_navigation(self) -> None:
         self._refresh_settings_nav_button_styles()
         self._update_sections_nav_size()
         self._refresh_settings_section_combo()
@@ -13780,6 +14512,8 @@ class SettingsTab(QWidget):
                         self._queue_settings_callback(lambda: self._refresh_gpg_keys_table(show_dialog_on_error=False))
             except Exception:
                 pass
+            self._refresh_deferred_section_advice(self.sections_stack.currentWidget())
+            self.fit_navigation_controls()
 
     def _reset_sections_scroll_to_top(self) -> None:
         scroll = getattr(self, "sections_scroll", None)
@@ -13832,6 +14566,11 @@ class SettingsTab(QWidget):
         self._refresh_section_titles()
 
     def _refresh_section_titles(self) -> None:
+        # First hydration updates many tables. Publish titles/health at its
+        # complete tail. Preserve ordinary projection and draft-restore
+        # callbacks after the first load, including their existing refreshes.
+        if getattr(self, "_loading_settings", False) and not getattr(self, "_initial_settings_loaded", False):
+            return
         stacked_mode = hasattr(self, "sections_stack") and self.sections_stack.count() > 0
         if stacked_mode:
             for group, meta in self._section_meta.items():
@@ -13892,13 +14631,14 @@ class SettingsTab(QWidget):
             if issue.section_key == "radio_profiles" and issue.severity in {"required", "recommended"}
         ]
 
+        operator_issues: List[str] = []
         freqinout_issues: List[str] = []
         callsign = self.callsign_edit.text().strip().upper() if hasattr(self, "callsign_edit") else ""
         grid = self.grid6_edit.text().strip().upper() if hasattr(self, "grid6_edit") else ""
         if not callsign:
-            freqinout_issues.append("Callsign missing")
+            operator_issues.append("Callsign missing")
         if not grid:
-            freqinout_issues.append("Grid missing")
+            operator_issues.append("Grid missing")
         prompt_pairs = [
             ("Frequency", getattr(self, "freq_enforce_combo", None), getattr(self, "freq_prompt_combo", None)),
             ("FLDigi", getattr(self, "fldigi_enforce_combo", None), getattr(self, "fldigi_prompt_combo", None)),
@@ -13913,6 +14653,7 @@ class SettingsTab(QWidget):
                 prompt_txt = ""
             if mode_txt == "Prompt" and prompt_txt == "Select Interval":
                 freqinout_issues.append(f"{label} prompt interval missing")
+        snapshot['operator_info'] = self._build_section_health_entry(engaged=True, issues=operator_issues)
         snapshot["freqinout"] = self._build_section_health_entry(engaged=True, issues=freqinout_issues)
         snapshot["radio_profiles"] = self._build_section_health_entry(engaged=True, issues=radio_profile_issues)
 
@@ -14015,18 +14756,19 @@ class SettingsTab(QWidget):
             ]
         )
         varac_issues: List[str] = []
+        bbs_issues: List[str] = []
         if varac_install and not varac_incoming:
             varac_issues.append("VarAC incoming files path missing")
-        if (varac_incoming or varac_outbox or varac_bbs_dir or varac_bbs_archive or varac_auto_archive) and not (
+        if (varac_incoming or varac_outbox) and not (
             varac_install or varac_launch
         ):
             varac_issues.append("Install folder or launch override missing")
         if bool(varac_bbs_dir) != bool(varac_bbs_archive):
-            varac_issues.append("BBS directory/archive setup incomplete")
+            bbs_issues.append("BBS directory/archive setup incomplete")
         if varac_auto_archive and not (varac_bbs_dir and varac_bbs_archive):
-            varac_issues.append("Auto-archive requires both BBS directories")
+            bbs_issues.append("Auto-archive requires both BBS directories")
         if varac_bbs_limit_access and not varac_bbs_allowed_callsigns:
-            varac_issues.append("BBS access limit has no allowed callsigns")
+            bbs_issues.append("BBS access limit has no allowed callsigns")
         varac_guard_enabled = bool(
             hasattr(self, "varac_guard_enabled_chk") and self.varac_guard_enabled_chk.isChecked()
         )
@@ -14039,9 +14781,9 @@ class SettingsTab(QWidget):
             else ""
         )
         if varac_guard_enabled and not varac_incoming:
-            varac_issues.append("BBS Access Guard has no VarAC incoming files path")
+            bbs_issues.append("File RX Guard has no VarAC incoming files path")
         if varac_guard_enabled and varac_guard_mode == "Quarantine unauthorized files" and not varac_guard_quarantine:
-            varac_issues.append("BBS Access Guard quarantine folder missing")
+            bbs_issues.append("File RX Guard quarantine folder missing")
         varac_vault_enabled = bool(
             hasattr(self, "varac_bbs_vault_enabled_chk_main") and self.varac_bbs_vault_enabled_chk_main.isChecked()
         )
@@ -14062,15 +14804,15 @@ class SettingsTab(QWidget):
                                       and row.get('use_varac') and row.get('varac_bbs_enabled')
                                       and row.get('varac_bbs_dir')), '')
         if varac_vault_enabled and not varac_bbs_dir:
-            varac_issues.append("Managed BBS Library has no live BBS directory")
+            bbs_issues.append("Managed BBS Library has no live BBS directory")
         if varac_vault_enabled and not varac_vault_root:
-            varac_issues.append("Managed BBS Library root missing")
+            bbs_issues.append("Managed BBS Library root missing")
         if varac_vault_enabled and not vault_locations:
-            varac_issues.append("Managed BBS Library has no locations")
+            bbs_issues.append("Managed BBS Library has no locations")
         elif varac_vault_enabled and catalog is not None:
             default = next((row for row in vault_locations if row.get('id') == catalog.get('default_location_id')), None)
             if default is None or not default.get('source_dir'):
-                varac_issues.append('Managed BBS Library Default location needs repair')
+                bbs_issues.append('Managed BBS Library Default location needs repair')
         varac_engaged = any(
             [
                 varac_engaged,
@@ -14080,7 +14822,15 @@ class SettingsTab(QWidget):
                 varac_vault_root,
             ]
         )
-        snapshot["varac"] = self._build_section_health_entry(engaged=varac_engaged, issues=varac_issues)
+        snapshot["varac"] = self._build_section_health_entry(engaged=bool(varac_install or varac_launch or varac_incoming or varac_outbox), issues=varac_issues)
+        snapshot["station_bbs"] = self._build_section_health_entry(engaged=varac_engaged, issues=bbs_issues)
+        if hasattr(self, '_section_saves'):
+            from freqinout.gui.settings_section_fields import SECTION_ATTRIBUTES
+            for section, attribute in {**SECTION_ATTRIBUTES, 'mesh':'local_mesh_section_group'}.items():
+                group = getattr(self, attribute, None)
+                key = self._section_meta.get(group, {}).get('health_key') or section
+                if section in self._settings_section_drafts:
+                    snapshot[key] = {'state':'warn', 'detail':'Saved draft / Needs setup: '+self._settings_section_drafts[section]}
         return snapshot
 
     def _apply_section_nav_item_health(
@@ -14124,6 +14874,17 @@ class SettingsTab(QWidget):
             entry = snapshot.get(health_key, {"state": "neutral", "detail": ""})
             nav_item.setData(self.SECTION_HEALTH_KEY_ROLE, health_key)
             state = str(entry.get("state", "neutral"))
+            if group is self.sections_stack.currentWidget():
+                hint = meta.get('configuration_reason_label')
+                if hint is None:
+                    hint = QLabel(group)
+                    hint.setWordWrap(True)
+                    hint.setTextFormat(Qt.PlainText)
+                    group.layout().insertWidget(1, hint)
+                    meta['configuration_reason_label'] = hint
+                detail = str(entry.get('detail', '') or '')
+                hint.setText('Needs setup: '+detail if state == 'warn' else '')
+                hint.setVisible(bool(detail) and state == 'warn')
             self._apply_section_nav_item_health(
                 nav_item,
                 base_title=base_title,
@@ -15483,7 +16244,26 @@ class SettingsTab(QWidget):
     def shutdown(self) -> None:
         """Cancel Settings-owned device work before QObject teardown."""
 
+        self._rx_clear_save_shutdown = True
+        rx_worker = getattr(self, "_rx_clear_save_worker", None)
+        if rx_worker is not None:
+            # A SQLite lock can outlive the window. Keep the detached thread
+            # and controller alive until the in-flight save actually returns.
+            rx_worker.thread.setParent(None)
+            job_id = id(rx_worker)
+            _DETACHED_RX_CLEAR_WORKERS[job_id] = rx_worker
+            rx_worker.thread.finished.connect(
+                lambda ident=job_id: _release_detached_rx_clear_worker(ident)
+            )
+            if rx_worker.stop(timeout_ms=1):
+                _release_detached_rx_clear_worker(job_id)
+            self._rx_clear_save_worker = None
+
         self._operator_station_shutdown = True
+        lookup_cache = getattr(self, "_bbs_lookup_read_cache", None)
+        if lookup_cache is not None:
+            self._bbs_lookup_poll_timer.stop()
+            lookup_cache.close()
         self._operator_station_review_pending = False
         self._operator_station_pending_action = None
 
@@ -15566,17 +16346,20 @@ class SettingsTab(QWidget):
         for job_id, (native_thread, native_worker) in tuple(
             getattr(self, "_varac_native_jobs", {}).items()
         ):
-            if native_thread.isRunning():
-                native_thread.requestInterruption()
-                native_thread.quit()
-                if not native_thread.wait(1200):
-                    native_thread.setParent(None)
-                    _DETACHED_SOFTWARE_AUTOFILL_JOBS[job_id] = (native_thread, native_worker)
-                    native_thread.finished.connect(
-                        lambda ident=job_id: _release_detached_software_autofill_job(ident)
-                    )
+            native_thread.requestInterruption()
+            native_thread.quit()
+            if native_thread.wait(1200):
+                native_worker.deleteLater()
+                native_thread.deleteLater()
+            else:
+                native_thread.setParent(None)
+                _DETACHED_SOFTWARE_AUTOFILL_JOBS[job_id] = (native_thread, native_worker)
+                _release_varac_native_thread_when_stopped(job_id)
             self._varac_native_jobs.pop(job_id, None)
         self._varac_native_job_callbacks.clear()
+        for relay in getattr(self, "_varac_native_job_relays", {}).values():
+            relay.deleteLater()
+        self._varac_native_job_relays = {}
         timer = getattr(self, "_mesh_ble_scan_timer", None)
         if isinstance(timer, QTimer):
             timer.stop()
@@ -15681,9 +16464,21 @@ class SettingsTab(QWidget):
             callbacks[1](detail)
 
     def _on_varac_native_job_released(self, job_id: int) -> None:
-        """Release VarAC worker ownership after its QThread has stopped."""
+        """Release both wrappers after Qt has finished deleting the worker."""
 
-        self._varac_native_jobs.pop(int(job_id), None)
+        job = self._varac_native_jobs.get(int(job_id))
+        if job is None:
+            return
+        thread, worker = job
+        if not thread.wait(0):
+            QTimer.singleShot(10, self, lambda: self._on_varac_native_job_released(job_id))
+            return
+        self._varac_native_jobs.pop(int(job_id))
+        relay = getattr(self, "_varac_native_job_relays", {}).pop(int(job_id), None)
+        if relay is not None:
+            relay.deleteLater()
+        worker.deleteLater()
+        thread.deleteLater()
 
     def _on_multi_rig_preview_finished(self, job_id: int, payload: object) -> None:
         callbacks = self._multi_rig_preview_callbacks.get(int(job_id))
@@ -15798,58 +16593,27 @@ class SettingsTab(QWidget):
         device = combo.currentData()
         if not isinstance(device, MeshCoreBleAdvertisement):
             return
-        had_unrelated_pending_edits = bool(self._settings_dirty)
+        # Choosing a discovered endpoint stages form values. It must not
+        # persist a library entry or connect before the explicit Settings Save.
         try:
-            existing_values = self.settings.all()
+            saved_configs = load_saved_mesh_connection_configs(self.settings.all())
         except Exception:
-            existing_values = {}
-        saved_configs = load_saved_mesh_connection_configs(existing_values)
+            saved_configs = ()
         endpoint_config = MeshConnectionConfig(
             adapter_id=next_mesh_adapter_id("meshcore", saved_configs, preferred_name=device.name),
             protocol="meshcore",
             connection_name=str(device.name or "").strip() or next_mesh_connection_name("meshcore", saved_configs),
             connection_name_auto=not bool(str(device.name or "").strip()),
-            enabled=True,
-            connection_type=MeshConnectionType.BLE,
+            enabled=True, connection_type=MeshConnectionType.BLE,
             ble_device_id=str(device.address or "").strip(),
             ble_device_name=str(device.name or "").strip(),
             ble_scan_timeout_sec=int(self.mesh_ble_timeout_spin.value()),
         )
-        endpoint_key = mesh_connection_config_key(endpoint_config)
-        existing = next(
-            (config for config in saved_configs if mesh_connection_config_key(config) == endpoint_key),
-            None,
-        )
-        if existing is None:
-            library = (*saved_configs, endpoint_config)
-            activation_values = dict(existing_values)
-            activation_values["mesh_connection_library"] = serialize_mesh_connection_library(library)
-        else:
-            activation_values = existing_values
-        payload = activate_mesh_connection_config(activation_values, endpoint_key, prefix="meshcore")
-        if not payload:
-            self.mesh_status_label.setText(f"Could not prepare {device.name or device.address} for connection.")
-            return
-        try:
-            self.settings.set_many(payload, save=True)
-        except Exception as exc:
-            log.warning("SettingsTab: failed to save selected MeshCore BLE device: %s", exc)
-            self.mesh_status_label.setText(
-                f"Could not save MeshCore BLE device {device.name or device.address}: {exc}"
-            )
-            self._mark_settings_dirty()
-            return
-        self._mesh_selected_connection_key = endpoint_key
-        self._mesh_adding_new_connection = False
-        self._load_mesh_settings_from_data({**existing_values, **payload})
-        self.mesh_status_label.setText(f"Connecting to {device.name or device.address}…")
-        self._settings_dirty = had_unrelated_pending_edits
-        self._set_save_button_state("info" if self._settings_dirty else "success")
-        self._refresh_section_nav_health()
-        QTimer.singleShot(
-            0,
-            lambda connection_key=endpoint_key: self.mesh_connect_requested.emit(connection_key),
-        )
+        self._load_mesh_config_into_ui(endpoint_config)
+        self._mesh_selected_connection_key = mesh_connection_config_key(endpoint_config)
+        self._mesh_adding_new_connection = True
+        self._mark_settings_dirty()
+        self.mesh_status_label.setText(f"Selected {device.name or device.address}. Save Settings, then Connect when ready.")
 
     def _on_mesh_settings_changed(self, *_args) -> None:
         self._refresh_mesh_connection_visibility()
@@ -15863,7 +16627,7 @@ class SettingsTab(QWidget):
             )
         self._mark_settings_dirty()
 
-    def _refresh_mesh_connection_visibility(self) -> None:
+    def _refresh_mesh_connection_visibility(self, *, preserve_raw: bool = False) -> None:
         if not hasattr(self, "mesh_connection_type_combo"):
             return
         selected = MeshConnectionType.from_value(
@@ -15873,7 +16637,7 @@ class SettingsTab(QWidget):
         serial_baud = getattr(self, "mesh_serial_baud_spin", None)
         if isinstance(serial_baud, QSpinBox):
             meshtastic_serial = protocol == "meshtastic" and selected is MeshConnectionType.SERIAL
-            if meshtastic_serial and not bool(getattr(self, "_mesh_preserve_legacy_serial_baud", False)):
+            if meshtastic_serial and not preserve_raw and not bool(getattr(self, "_mesh_preserve_legacy_serial_baud", False)):
                 blocker = QSignalBlocker(serial_baud)
                 serial_baud.setValue(115200)
                 del blocker
@@ -16468,20 +17232,7 @@ class SettingsTab(QWidget):
         self._mark_settings_dirty()
 
     def _save_condition_alert_rules(self) -> None:
-        self.condition_alert_rules = self._table_to_condition_alert_rules()
-        payload = condition_alert_rules_to_settings(self.condition_alert_rules)
-        if hasattr(self.settings, "set"):
-            self.settings.set(CONDITION_ALERT_RULES_SETTING_KEY, payload)
-            self.settings.set(
-                AUTO_SOP_INVOCATION_SETTING_KEY,
-                bool(
-                    self.condition_alert_auto_sop_chk.isChecked()
-                    if hasattr(self, "condition_alert_auto_sop_chk")
-                    else False
-                ),
-            )
-        self._set_settings_action_feedback_status("success", "Condition alert rules saved.")
-        self._refresh_section_nav_health()
+        self._section_saves.save('conditions')
 
     def _summary_varac_settings(self) -> str:
         install_set = bool(hasattr(self, "varac_path_edit") and self.varac_path_edit.text().strip())
@@ -16642,11 +17393,9 @@ class SettingsTab(QWidget):
             and self.varac_bbs_vault_flamp_listing_age_combo.currentData() is not None
             else DEFAULT_FLAMP_LISTING_MAX_AGE_DAYS
         )
-        data["varac_bbs_sweeper_rules_v1"] = (
-            self._varac_bbs_sweeper_rules_from_editor()
-            if hasattr(self, "varac_bbs_sweeper_rules_edit")
-            else [dict(row) for row in self._varac_bbs_sweeper_rules_cache]
-        )
+        # The unregistered legacy Sweeper editor is rollback-only. Readiness
+        # uses the saved BBS owner; unrelated navigation must not parse it.
+        data["varac_bbs_sweeper_rules_v1"] = self.settings.all().get('varac_bbs_sweeper_rules_v1', [])
         if hasattr(self, "msg_paths_edits"):
             for origin, edit in self.msg_paths_edits.items():
                 message_paths[origin] = edit.text().strip()
@@ -17689,6 +18438,10 @@ class SettingsTab(QWidget):
     # ---------- LOAD/SAVE ---------- #
 
     def _load_settings(self):
+        controller = getattr(self, '_workspace_drafts', None)
+        if controller is not None and controller.opened and controller.has_pending_work():
+            controller._notice('Settings refresh deferred: unfinished values are preserved. Save or discard them before reloading.')
+            return
         _perf_t0 = time.perf_counter()
         self._loading_settings = True
         data = self.settings.all()
@@ -17778,13 +18531,8 @@ class SettingsTab(QWidget):
         except Exception:
             offset_int = 0
         if offset_int <= 0:
+            # Normalizing the display is not a configuration save.
             offset_int = coerce_js8_offset_hz(offset_int)
-            if hasattr(self.settings, "set"):
-                self.settings.set("js8_offset_hz", offset_int)
-            else:
-                data["js8_offset_hz"] = offset_int
-                if hasattr(self.settings, "_data"):
-                    self.settings._data = data  # type: ignore[attr-defined]
         self.js8_offset_edit.setText(str(offset_int))
         self.js8_forms_edit.setText(data.get("js8_forms_path", "") or "")
         if hasattr(self, "js8spotter_import_db_edit"):
@@ -17921,7 +18669,7 @@ class SettingsTab(QWidget):
             self.varac_guard_retry_combo.setCurrentText(retry_txt)
         if hasattr(self, "varac_guard_status_label"):
             guard_summary = str(data.get("varac_guard_last_summary", "") or "").strip()
-            self.varac_guard_status_label.setText(guard_summary or "No BBS Access Guard scan yet.")
+            self.varac_guard_status_label.setText(guard_summary or "No File RX Guard scan yet.")
         if hasattr(self, "varac_cluster_mode_chk"):
             self.varac_cluster_mode_chk.setChecked(bool(data.get("varac_cluster_mode_enabled", False)))
         try:
@@ -17940,13 +18688,9 @@ class SettingsTab(QWidget):
             self.fldigi_log_path_edit.setText(fldigi_log_path)
         fldigi_dir = (data.get("fldigi_checkin_dir", "") or "").strip()
         if not fldigi_dir:
+            # Display the established default without saving configuration
+            # merely because the form was opened. Explicit Save owns this.
             fldigi_dir = str(get_fldigi_checkin_dir())
-            if hasattr(self.settings, "set"):
-                self.settings.set("fldigi_checkin_dir", fldigi_dir)
-            else:
-                data["fldigi_checkin_dir"] = fldigi_dir
-                if hasattr(self.settings, "_data"):
-                    self.settings._data = data  # type: ignore[attr-defined]
         self.fldigi_checkin_dir_edit.setText(fldigi_dir)
         self._refresh_fldigi_checkin_file_labels()
         fldigi_host_txt = self._resolved_fldigi_host_value(data)
@@ -18030,14 +18774,18 @@ class SettingsTab(QWidget):
         self._update_device_assignment_action_buttons()
         self._update_op_group_action_buttons()
         self._update_local_net_action_buttons()
+        self._refresh_radio_context_labels()
         self._loading_settings = False
         self._settings_dirty = False
         self._set_save_button_state("success")
         if self._varac_bbs_helper_refresh_deferred:
             self._varac_bbs_helper_refresh_deferred = False
-            self._autofill_varac_bbs_vault_location_defaults()
-            self._maybe_autofill_varac_bbs_vault_flamp_relay_dir()
-        self._refresh_radio_context_labels()
+            # Loading saved values may request helper updates. Suggestions
+            # belong in hints here; applying them after hydration would turn
+            # opening Settings into an edit of an existing location.
+            self._refresh_varac_bbs_vault_helper_preview()
+            self._refresh_varac_bbs_vault_source_hint()
+            self._refresh_varac_bbs_vault_flamp_hint()
         self._refresh_section_titles()
         self._refresh_contextual_autofill_buttons()
         if hasattr(self, "_operator_station_setup") and self._operator_station_setup is not None:
@@ -18048,20 +18796,13 @@ class SettingsTab(QWidget):
             settings=self.settings,
             min_ms=10.0,
         )
+        self._request_configuration_draft_inventory()
+        self._workspace_drafts.loaded()
+        self._radio_settings_drafts.refresh_buttons()
 
     def _save_settings_button(self):
-        """Explicit save via the button (shows confirmation)."""
-        saved = self._save_settings(show_message=True)
-        if saved is not True:
-            # Validation and guarded child saves return False. Keep the dirty
-            # fence and do not broadcast a station-wide saved event.
-            return False
-        # Defer settings fanout one tick to keep Save interaction responsive.
-        QTimer.singleShot(0, self._emit_settings_saved)
-        QTimer.singleShot(0, self._maybe_backfill_js8_geo)
-        self._settings_dirty = False
-        self._set_save_button_state("success")
-        return True
+        """Save only the currently displayed configuration owner."""
+        return self._section_saves.save()
 
     def _emit_settings_saved(self) -> None:
         self._status_identity_epoch = int(getattr(self, "_status_identity_epoch", 0)) + 1
@@ -18083,17 +18824,11 @@ class SettingsTab(QWidget):
             pass
 
     def _save_settings_quiet(self):
-        """Auto-save on application exit (no dialog)."""
-        if self._defer_initial_load and not self._initial_settings_loaded:
-            # No settings form was populated or edited in this process.  Do
-            # not let blank deferred controls overwrite persisted settings at
-            # shutdown.
-            return
-        self._shutdown_autosave = True
-        try:
-            self._save_settings(show_message=False)
-        finally:
-            self._shutdown_autosave = False
+        """Compatibility hook: exit must never publish Settings configuration."""
+        return False
+
+    def prepare_close(self, callback):
+        self._workspace_drafts.prepare_close(callback)
 
     def _resolved_fldigi_host_value(self, data: Optional[Dict[str, object]] = None) -> str:
         if isinstance(data, dict):
@@ -18118,606 +18853,18 @@ class SettingsTab(QWidget):
         return "127.0.0.1"
 
     def _save_settings(self, show_message: bool = True):
-        _perf_t0 = time.perf_counter()
-        if getattr(self, "_op_group_editor_dirty", False):
-            if show_message:
-                self._publish_settings_action_feedback(status="blocked",
-                    summary="Operating Group changes are still in the editor. Choose Save Changes or Cancel there first.")
-                self._select_settings_section_group(self.op_groups_section_group)
-                self._reveal_operating_group_editor()
-            return False
-        if self._varac_bbs_vault_editor_has_pending_changes():
-            if not show_message:
-                log.info("SettingsTab: skipped pending Managed BBS location editor changes during quiet shutdown save.")
-                return False
-            if not self._save_varac_bbs_vault_location():
-                return False
-        # Work on a detached payload. Validation may return False; mutating
-        # SettingsManager's live cache before durable persistence would make a
-        # blocked save appear partially applied to later callers.
-        data = dict(self.settings.all())
-        prev_operator = {
-            "callsign": str(data.get("operator_callsign", "") or "").strip().upper(),
-            "name": str(data.get("operator_name", "") or "").strip(),
-            "state": str(data.get("operator_state", "") or "").strip().upper(),
-            "grid6": str(data.get("operator_grid6", "") or "").strip().upper(),
-        }
-
-        data["operator_callsign"] = self.callsign_edit.text().strip()
-        data["operator_name"] = self.name_edit.text().strip()
-        data["operator_state"] = self.state_edit.text().strip()
-        data["operator_grid6"] = self.grid6_edit.text().strip().upper()
-        data["operator_grid6"] = self.grid6_edit.text().strip().upper()
-        data["wefax_station_override"] = self._current_wefax_station_override()
-        operator_changed = (
-            prev_operator["callsign"] != str(data["operator_callsign"]).strip().upper()
-            or prev_operator["name"] != str(data["operator_name"]).strip()
-            or prev_operator["state"] != str(data["operator_state"]).strip().upper()
-            or prev_operator["grid6"] != str(data["operator_grid6"]).strip().upper()
-        )
-
-        # Timezone is not user-editable; keep existing value (or detect if missing)
-        tz = data.get("timezone")
-        if not tz:
-            tz = self._detect_system_timezone()
-            data["timezone"] = tz
-
-        data["control_via"] = self.control_combo.currentText().strip()
-        data["log_level"] = (
-            self.log_level_combo.currentText().strip().upper() if hasattr(self, "log_level_combo") else "DISABLED"
-        )
-        freq_mode = self.freq_enforce_combo.currentText().strip()
-        fldigi_mode = self.fldigi_enforce_combo.currentText().strip()
-        js8_mode = self.js8_enforce_combo.currentText().strip()
-        freq_prompt = self.freq_prompt_combo.currentText().strip()
-        fldigi_prompt = self.fldigi_prompt_combo.currentText().strip()
-        js8_prompt = self.js8_prompt_combo.currentText().strip()
-        missing = []
-        if freq_mode == "Prompt" and freq_prompt == "Select Interval":
-            missing.append("Frequency Prompt Interval")
-        if fldigi_mode == "Prompt" and fldigi_prompt == "Select Interval":
-            missing.append("FLDigi Prompt Interval")
-        if js8_mode == "Prompt" and js8_prompt == "Select Interval":
-            missing.append("JS8 Prompt Interval")
-        if missing:
-            if not show_message:
-                if freq_mode == "Prompt" and freq_prompt == "Select Interval":
-                    freq_prompt = str(data.get("freq_prompt_interval", "Hourly") or "Hourly")
-                    if freq_prompt == "Select Interval":
-                        freq_prompt = "Hourly"
-                if fldigi_mode == "Prompt" and fldigi_prompt == "Select Interval":
-                    fldigi_prompt = str(data.get("fldigi_prompt_interval", "Hourly") or "Hourly")
-                    if fldigi_prompt == "Select Interval":
-                        fldigi_prompt = "Hourly"
-                if js8_mode == "Prompt" and js8_prompt == "Select Interval":
-                    js8_prompt = str(data.get("js8_prompt_interval", "Hourly") or "Hourly")
-                    if js8_prompt == "Select Interval":
-                        js8_prompt = "Hourly"
-                log.info("SettingsTab: defaulted missing prompt interval(s) during quiet shutdown save: %s", ", ".join(missing))
-            else:
-                missing_text = self._human_join(missing)
-                self._block_settings_action(
-                    f"Save blocked: select {missing_text}.",
-                    "Choose a prompt interval for each Prompt enforcement mode before saving.",
-                )
-                return False
-        data["freq_enforcement_mode"] = freq_mode
-        data["freq_prompt_interval"] = freq_prompt
-        data["fldigi_enforcement_mode"] = fldigi_mode
-        data["fldigi_prompt_interval"] = fldigi_prompt
-        data["js8_enforcement_mode"] = js8_mode
-        data["js8_prompt_interval"] = js8_prompt
-        data["ui_theme"] = self.theme_combo.currentText().strip().lower()
-        data["ui_text_size"] = normalize_ui_text_size(self.text_size_combo.currentText())
-        data["radio_apps_base_folder"] = (
-            self.radio_apps_base_folder_edit.text().strip()
-            if hasattr(self, "radio_apps_base_folder_edit")
-            else str(data.get("radio_apps_base_folder", "") or "").strip()
-        )
-
-        host_val = self.js8_host_edit.text().strip() if hasattr(self, "js8_host_edit") else ""
-        if not host_val:
-            host_val = "127.0.0.1"
-            if hasattr(self, "js8_host_edit"):
-                self.js8_host_edit.setText(host_val)
-        data["js8_host"] = host_val
-        try:
-            port_val = int(self.js8_port_edit.text().strip() or "2442")
-        except ValueError:
-            port_val = 2442
-            self.js8_port_edit.setText("2442")
-        data["js8_port"] = port_val
-        try:
-            flrig_port_val = int(self.flrig_port_edit.text().strip() or "12345")
-        except ValueError:
-            flrig_port_val = 12345
-            self.flrig_port_edit.setText("12345")
-        data["flrig_port"] = flrig_port_val
-        fldigi_host_val = self.fldigi_host_edit.text().strip() if hasattr(self, "fldigi_host_edit") else ""
-        if not fldigi_host_val:
-            fldigi_host_val = self._resolved_fldigi_host_value(data)
-            if hasattr(self, "fldigi_host_edit"):
-                self.fldigi_host_edit.setText(fldigi_host_val)
-        data["fldigi_host"] = fldigi_host_val
-        try:
-            fldigi_port_val = int(self.fldigi_port_edit.text().strip() or "7362")
-        except ValueError:
-            fldigi_port_val = 7362
-            self.fldigi_port_edit.setText("7362")
-        data["fldigi_port"] = fldigi_port_val
-        try:
-            offset_val = int(self.js8_offset_edit.text().strip() or "0")
-        except ValueError:
-            offset_val = coerce_js8_offset_hz(0)
-            self.js8_offset_edit.setText(str(offset_val))
-        if offset_val <= 0:
-            offset_val = coerce_js8_offset_hz(offset_val)
-            self.js8_offset_edit.setText(str(offset_val))
-        data["js8_offset_hz"] = offset_val
-
-        data["js8_forms_path"] = self.js8_forms_edit.text().strip()
-        data["js8spotter_import_db_path"] = (
-            self.js8spotter_import_db_edit.text().strip() if hasattr(self, "js8spotter_import_db_edit") else ""
-        )
-        # Form mappings are exclusively owned by the CommsPlan Spotter Forms surface.
-        # Preserve its persisted data here without rebuilding or rewriting its UI.
-        data["path_js8call"] = self.js8call_path_edit.text().strip() if hasattr(self, "js8call_path_edit") else ""
-        data["path_js8spotter"] = (
-            self.js8spotter_path_edit.text().strip() if hasattr(self, "js8spotter_path_edit") else ""
-        )
-        data["path_commstat"] = self.commstat_path_edit.text().strip() if hasattr(self, "commstat_path_edit") else ""
-        data["js8_inbox_mark_retrieved_sync"] = bool(self.js8_mark_retrieved_chk.isChecked())
-        msg_paths = {}
-        for origin, edit in self.msg_paths_edits.items():
-            msg_paths[origin] = edit.text().strip()
-        data["message_paths"] = msg_paths
-        data["varac_incoming_path"] = str(msg_paths.get("varac", "") or "").strip()
-        data["gpg_verify_flamp_k2s_enabled"] = bool(
-            self.gpg_verify_enabled_chk.isChecked() if hasattr(self, "gpg_verify_enabled_chk") else False
-        )
-        data["hash_verify_flamp_k2s_enabled"] = bool(
-            self.hash_verify_enabled_chk.isChecked() if hasattr(self, "hash_verify_enabled_chk") else True
-        )
-        data["js8_msg_auth_enabled"] = bool(
-            self.js8_msg_auth_enabled_chk.isChecked() if hasattr(self, "js8_msg_auth_enabled_chk") else True
-        )
-        data["gpg_executable_path"] = self.gpg_path_edit.text().strip() if hasattr(self, "gpg_path_edit") else ""
-        data["gpg_trusted_signers"] = sorted(
-            [fp for fp in self._gpg_trusted_fingerprints if normalize_fingerprint(fp)]
-        )
-        data["gpg_compose_signing_key_fingerprint"] = normalize_fingerprint(
-            str(self.gpg_signing_key_combo.currentData() or "")
-            if hasattr(self, "gpg_signing_key_combo")
-            else ""
-        )
-        data["trusted_file_hashes"] = [
-            {
-                "enabled": bool(row.get("enabled", True)),
-                "algorithm": normalize_hash_algorithm(str(row.get("algorithm", "") or "")),
-                "hash": normalize_hash_hex(str(row.get("hash", "") or "")),
-                "label": str(row.get("label", "") or "").strip(),
-            }
-            for row in normalize_trusted_hash_entries(self._trusted_hash_entries)
-        ]
-        varac_path = self.varac_path_edit.text().strip() if hasattr(self, "varac_path_edit") else ""
-        data["varac_path"] = varac_path
-        data["varac_db_path"] = str(Path(varac_path) / "VarAC.db") if varac_path else ""
-        data["varac_ini_path"] = (
-            self.varac_ini_path_edit.text().strip() if hasattr(self, "varac_ini_path_edit") else ""
-        )
-        data["varac_launch_cmd"] = (
-            self.varac_launch_cmd_edit.text().strip() if hasattr(self, "varac_launch_cmd_edit") else ""
-        )
-        data["varac_outbox_dir"] = (
-            self.varac_outbox_dir_edit.text().strip() if hasattr(self, "varac_outbox_dir_edit") else ""
-        )
-        data["varac_bbs_dir"] = (
-            self.varac_bbs_dir_edit.text().strip() if hasattr(self, "varac_bbs_dir_edit") else ""
-        )
-        data["varac_bbs_archive_dir"] = (
-            self.varac_bbs_archive_dir_edit.text().strip() if hasattr(self, "varac_bbs_archive_dir_edit") else ""
-        )
-        days_text = (
-            self.varac_bbs_archive_days_combo.currentText().strip()
-            if hasattr(self, "varac_bbs_archive_days_combo")
-            else "14"
-        )
-        if days_text not in {"1", "3", "5", "7", "10", "14", "21", "30"}:
-            days_text = "14"
-        data["varac_bbs_auto_archive_enabled"] = bool(
-            self.varac_bbs_auto_archive_chk.isChecked() if hasattr(self, "varac_bbs_auto_archive_chk") else False
-        )
-        data["varac_bbs_auto_archive_days"] = int(days_text)
-        data["varac_bbs_enabled"] = bool(
-            self.varac_bbs_enabled_chk.isChecked() if hasattr(self, "varac_bbs_enabled_chk") else False
-        )
-        data["varac_bbs_limit_access_enabled"] = bool(
-            self.varac_bbs_limit_access_chk.isChecked() if hasattr(self, "varac_bbs_limit_access_chk") else False
-        )
-        data["varac_bbs_announce_enabled"] = bool(
-            self.varac_bbs_announce_chk.isChecked() if hasattr(self, "varac_bbs_announce_chk") else False
-        )
-        data["varac_bbs_allowed_callsigns"] = self._varac_bbs_selected_callsigns_text()
-        data["varac_bbs_allowed_group_sources"] = self._varac_bbs_group_source_selections_json()
-        data["varac_guard_enabled"] = bool(
-            self.varac_guard_enabled_chk.isChecked() if hasattr(self, "varac_guard_enabled_chk") else False
-        )
-        data["varac_guard_mode"] = (
-            self.varac_guard_mode_combo.currentText().strip() if hasattr(self, "varac_guard_mode_combo") else "Log only"
-        )
-        data["varac_guard_allow_bbs_allowed_callsigns"] = bool(
-            self.varac_guard_allow_bbs_chk.isChecked() if hasattr(self, "varac_guard_allow_bbs_chk") else True
-        )
-        data["varac_guard_allow_operator_trusted"] = bool(
-            self.varac_guard_allow_trusted_chk.isChecked() if hasattr(self, "varac_guard_allow_trusted_chk") else True
-        )
-        data["varac_guard_access_policy_v1"] = self._varac_guard_access_policy_json()
-        retry_txt = self.varac_guard_retry_combo.currentText().strip() if hasattr(self, "varac_guard_retry_combo") else "120"
-        if retry_txt not in {"30", "60", "120", "300", "600"}:
-            retry_txt = "120"
-        data["varac_guard_retry_seconds"] = int(retry_txt)
-        data["varac_guard_quarantine_dir"] = (
-            self.varac_guard_quarantine_dir_edit.text().strip() if hasattr(self, "varac_guard_quarantine_dir_edit") else ""
-        )
-        try:
-            if hasattr(self, "varac_ini_path_edit") and self.varac_ini_path_edit.text().strip():
-                self._varac_bbs_ini_sync_state = varac_ini_sync_state_to_json(
-                    get_varac_ini_sync_state(self.varac_ini_path_edit.text().strip())
-                )
-        except Exception:
-            pass
-        data["varac_cluster_mode_enabled"] = bool(
-            self.varac_cluster_mode_chk.isChecked() if hasattr(self, "varac_cluster_mode_chk") else False
-        )
-        data["sop_export_preamble"] = (
-            self.sop_export_preamble_edit.toPlainText() if hasattr(self, "sop_export_preamble_edit") else ""
-        )
-        data["sop_export_postamble"] = (
-            self.sop_export_postamble_edit.toPlainText() if hasattr(self, "sop_export_postamble_edit") else ""
-        )
-        station_catalog = self.settings.all().get('station_bbs_catalog')
-        if data["varac_bbs_auto_archive_enabled"]:
-            bbs_dir_txt = data["varac_bbs_dir"]
-            bbs_archive_txt = data["varac_bbs_archive_dir"]
-            if not bbs_dir_txt or not bbs_archive_txt:
-                QMessageBox.warning(
-                    self,
-                    "Settings",
-                    "When Auto-Archive BBS Files is enabled, both BBS Directory and BBS Archive are required.",
-                )
-                return False
-            bbs_dir = Path(bbs_dir_txt)
-            bbs_archive = Path(bbs_archive_txt)
-            if not bbs_dir.exists() or not bbs_dir.is_dir() or not bbs_archive.exists() or not bbs_archive.is_dir():
-                QMessageBox.warning(
-                    self,
-                    "Settings",
-                    "BBS Directory and BBS Archive must both exist and be directories when auto-archive is enabled.",
-                )
-                return False
-            try:
-                if bbs_dir.resolve() == bbs_archive.resolve():
-                    QMessageBox.warning(
-                        self,
-                        "Settings",
-                        "BBS Directory and BBS Archive must be different directories.",
-                    )
-                    return False
-            except Exception:
-                pass
-        if data["varac_bbs_limit_access_enabled"] and not data["varac_bbs_allowed_callsigns"]:
-            QMessageBox.warning(
-                self,
-                "Settings",
-                "Limit Access To Callsigns is enabled, but no allowed callsigns are configured.",
-            )
-            return False
-        if station_catalog is None and hasattr(self, "varac_bbs_vault_enabled_chk_main") and self.varac_bbs_vault_enabled_chk_main.isChecked():
-            root_txt = self.varac_bbs_vault_root_edit.text().strip()
-            if not data["varac_bbs_dir"]:
-                QMessageBox.warning(
-                    self,
-                    "Managed BBS Library",
-                    "Set the VarAC BBS directory before enabling Managed BBS Library.",
-                )
-                return False
-            if not root_txt:
-                QMessageBox.warning(
-                    self,
-                    "Managed BBS Library",
-                    "Set the Managed Root before enabling Managed BBS Library.",
-                )
-                return False
-            locations = load_vault_locations(self._varac_bbs_vault_locations_cache)
-            if not locations:
-                QMessageBox.warning(
-                    self,
-                    "Managed BBS Library",
-                    "Initialize the Managed BBS Library or add at least one location before saving.",
-                )
-                return False
-            default_location_id = (
-                str(self.varac_bbs_vault_default_location_combo.currentData() or "").strip() or DEFAULT_LOCATION_ID
-            )
-            default_location = next((loc for loc in locations if loc.id == default_location_id), None)
-            if default_location is None:
-                QMessageBox.warning(
-                    self,
-                    "Managed BBS Library",
-                    "Choose a valid Default location before saving.",
-                )
-                return False
-            missing_sources = [
-                str(loc.source_dir)
-                for loc in locations
-                if loc.enabled and (not loc.source_dir or not Path(loc.source_dir).expanduser().is_dir())
-            ]
-            if missing_sources:
-                QMessageBox.warning(
-                    self,
-                    "Managed BBS Library",
-                    "Every enabled location must point to an existing directory.\n\n"
-                    + "\n".join(missing_sources[:5]),
-                )
-                return False
-            code_policy = str(data.get("varac_bbs_vault_global_code_policy", DEFAULT_GLOBAL_CODE_POLICY) or DEFAULT_GLOBAL_CODE_POLICY).strip()
-            if code_policy != "Allow public locations":
-                missing_codes = [
-                    loc.name
-                    for loc in locations
-                    if loc.id != data["varac_bbs_vault_default_location_id"]
-                    and loc.enabled
-                    and str(loc.open_rule or "Public").strip() != "Public"
-                    and not str(loc.access_code_hash or "").strip()
-                ]
-                if missing_codes:
-                    QMessageBox.warning(
-                        self,
-                        "Managed BBS Library",
-                        "Current code policy requires access codes for these enabled locations:\n\n"
-                        + "\n".join(missing_codes[:8]),
-                    )
-                    return False
-            if data.get("varac_bbs_vault_flamp_enabled", False):
-                relay_dir = str(data.get("varac_bbs_vault_flamp_relay_dir", "") or "").strip()
-                if not relay_dir or not Path(relay_dir).expanduser().is_dir():
-                    QMessageBox.warning(
-                        self,
-                        "Managed BBS Library",
-                        "Set a valid FLAMP relay folder before enabling FLAMP relay service.",
-                    )
-                    return False
-        data["fldigi_log_path"] = (
-            self.fldigi_log_path_edit.text().strip() if hasattr(self, "fldigi_log_path_edit") else ""
-        )
-        fldigi_dir = self.fldigi_checkin_dir_edit.text().strip()
-        if not fldigi_dir:
-            fldigi_dir = str(get_fldigi_checkin_dir())
-            self.fldigi_checkin_dir_edit.setText(fldigi_dir)
-        data["fldigi_checkin_dir"] = fldigi_dir
-
-        groups = [le.text().strip().upper() for le in self.js8_groups_edits if le.text().strip()]
-        data["primary_js8_groups"] = groups
-
-        data["js8_directed_path"] = self.js8_directed_edit.text().strip()
-        data["js8_profile_path"] = self.js8_profile_edit.text().strip() if hasattr(self, "js8_profile_edit") else ""
-
-        # Radio software paths from UI
-        for prog_name, meta in self.PROGRAMS.items():
-            path_key = meta["setting_key"]
-
-            if path_key:
-                data[path_key] = self.path_edits[prog_name].text().strip()
-
-        # Launch Control settings
-        self._sync_launch_cache_from_table()
-        data["custom_tool_items"] = [dict(item) for item in self._custom_tool_items_cache]
-        data["launch_readiness_timeout_sec"] = int(
-            self.settings.get("launch_readiness_timeout_sec", DEFAULT_LAUNCH_READINESS_TIMEOUT_SEC)
-            or DEFAULT_LAUNCH_READINESS_TIMEOUT_SEC
-        )
-        startup_by_name = {
-            str(item.get("name", "")).strip(): bool(item.get("startup", False))
-            for item in self._launch_items_cache
-            if isinstance(item, dict)
-        }
-        enabled_by_name = {
-            str(item.get("name", "")).strip(): bool(item.get("enabled", False))
-            for item in self._launch_items_cache
-            if isinstance(item, dict)
-        }
-
-        launch_target_by_name: Dict[str, str] = {
-            "FLRig": str(data.get("path_flrig", "") or "").strip(),
-            "FLDigi": str(data.get("path_fldigi", "") or "").strip(),
-            "FLMsg": str(data.get("path_flmsg", "") or "").strip(),
-            "FLAmp": str(data.get("path_flamp", "") or "").strip(),
-            "VarAC": str(data.get("varac_path", "") or "").strip(),
-            "JS8Call": str(data.get("path_js8call", "") or "").strip(),
-            "JS8Spotter": str(data.get("path_js8spotter", "") or "").strip(),
-            "CommStat": str(data.get("path_commstat", "") or "").strip(),
-        }
-        for item in data.get("custom_tool_items", []):
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("name", "")).strip()
-            command = str(item.get("command", "")).strip()
-            if name and command:
-                launch_target_by_name[name] = command
-        self_target_apps = [
-            name
-            for name, target in launch_target_by_name.items()
-            if enabled_by_name.get(name, False) and self._looks_like_self_launch_target(target)
-        ]
-        if self_target_apps:
-            QMessageBox.warning(
-                self,
-                "Launch Control",
-                "Launch path appears to point back to CommsPlan for:\n"
-                f"{', '.join(self_target_apps)}\n\n"
-                "This can cause repeated already-running windows and extra Python processes. "
-                "Choose the correct app executable/script path.",
-            )
-            return False
-
-        data["operating_groups"] = self._table_to_operating_groups()
-        data["local_net_profiles"] = self._table_to_local_net_profiles()
-        data.update(self._mesh_settings_payload_from_ui())
-        data[CONDITION_ALERT_RULES_SETTING_KEY] = condition_alert_rules_to_settings(
-            self._table_to_condition_alert_rules()
-        )
-        data[AUTO_SOP_INVOCATION_SETTING_KEY] = bool(
-            self.condition_alert_auto_sop_chk.isChecked()
-            if hasattr(self, "condition_alert_auto_sop_chk")
-            else False
-        )
-        # Launch bundles are radio-scoped.  The shared Save button is also
-        # used by the dedicated Launch section, while a global Settings save
-        # must not commit a hidden radio draft.  Quiet shutdown remains an
-        # explicit autosave boundary for drafts already staged in this tab.
-        save_launch_bundles = bool(getattr(self, "_shutdown_autosave", False))
-        if not save_launch_bundles and hasattr(self, "sections_stack"):
-            save_launch_bundles = (
-                self.sections_stack.currentWidget()
-                is getattr(self, "launch_control_section_group", None)
-            )
-        if save_launch_bundles and not self._persist_launch_radio_bundles():
-            return False
-        if not self._persist_staged_radio_software_bundles():
-            return False
-        try:
-            set_log_level(str(data.get("log_level", "DISABLED") or "DISABLED"))
-        except Exception:
-            pass
-
-        # Persist with a single write when possible.
-        batch = {
-            "operator_callsign": data["operator_callsign"],
-            "operator_name": data["operator_name"],
-            "operator_state": data["operator_state"],
-            "operator_grid6": data["operator_grid6"],
-            "wefax_station_override": data.get("wefax_station_override", ""),
-            "timezone": data["timezone"],
-            "log_level": data.get("log_level", "DISABLED"),
-            "freq_enforcement_mode": data.get("freq_enforcement_mode", "On Schedule Change"),
-            "freq_prompt_interval": data.get("freq_prompt_interval", "Hourly"),
-            "fldigi_enforcement_mode": data.get("fldigi_enforcement_mode", "On Schedule Change"),
-            "fldigi_prompt_interval": data.get("fldigi_prompt_interval", "Hourly"),
-            "js8_enforcement_mode": data.get("js8_enforcement_mode", "On Schedule Change"),
-            "js8_prompt_interval": data.get("js8_prompt_interval", "Hourly"),
-            "ui_theme": data.get("ui_theme", "light"),
-            "primary_js8_groups": data["primary_js8_groups"],
-            MAPPER_SETTINGS_KEY: data.get(MAPPER_SETTINGS_KEY, []),
-            "js8_inbox_mark_retrieved_sync": data.get("js8_inbox_mark_retrieved_sync", False),
-            "gpg_verify_flamp_k2s_enabled": data.get("gpg_verify_flamp_k2s_enabled", False),
-            "hash_verify_flamp_k2s_enabled": data.get("hash_verify_flamp_k2s_enabled", True),
-            "js8_msg_auth_enabled": data.get("js8_msg_auth_enabled", True),
-            "js8spotter_import_db_path": data.get("js8spotter_import_db_path", ""),
-            "gpg_executable_path": data.get("gpg_executable_path", ""),
-            "gpg_trusted_signers": data.get("gpg_trusted_signers", []),
-            "gpg_compose_signing_key_fingerprint": data.get("gpg_compose_signing_key_fingerprint", ""),
-            "trusted_file_hashes": data.get("trusted_file_hashes", []),
-            "varac_bbs_dir": data.get("varac_bbs_dir", ""),
-            "varac_bbs_archive_dir": data.get("varac_bbs_archive_dir", ""),
-            "varac_bbs_enabled": data.get("varac_bbs_enabled", False),
-            "varac_bbs_limit_access_enabled": data.get("varac_bbs_limit_access_enabled", False),
-            "varac_bbs_allowed_callsigns": data.get("varac_bbs_allowed_callsigns", ""),
-            "varac_bbs_allowed_group_sources": data.get("varac_bbs_allowed_group_sources", ""),
-            "varac_bbs_announce_enabled": data.get("varac_bbs_announce_enabled", False),
-            "varac_bbs_auto_archive_enabled": data.get("varac_bbs_auto_archive_enabled", False),
-            "varac_bbs_auto_archive_days": data.get("varac_bbs_auto_archive_days", 14),
-            "varac_cluster_mode_enabled": data.get("varac_cluster_mode_enabled", False),
-            "sop_export_preamble": data.get("sop_export_preamble", ""),
-            "sop_export_postamble": data.get("sop_export_postamble", ""),
-            "custom_tool_items": data.get("custom_tool_items", []),
-            "launch_readiness_timeout_sec": data.get(
-                "launch_readiness_timeout_sec",
-                DEFAULT_LAUNCH_READINESS_TIMEOUT_SEC,
-            ),
-            "operating_groups": data.get("operating_groups", []),
-            "local_net_profiles": data.get("local_net_profiles", []),
-            **self._mesh_settings_payload_from_ui(),
-            CONDITION_ALERT_RULES_SETTING_KEY: data.get(CONDITION_ALERT_RULES_SETTING_KEY, []),
-            AUTO_SOP_INVOCATION_SETTING_KEY: data.get(AUTO_SOP_INVOCATION_SETTING_KEY, False),
-        }
-        if hasattr(self.settings, "set_many"):
-            self.settings.set_many(batch, save=True)  # type: ignore[attr-defined]
-        elif hasattr(self.settings, "set"):
-            for key, value in batch.items():
-                self.settings.set(key, value)
-        elif hasattr(self.settings, "_data"):
-            # An in-memory dict is not a durable persistence boundary.  Do
-            # not mutate it and report failure so the caller keeps dirty state.
-            log.error("SettingsTab: settings object has no durable persistence API.")
-            return False
-        else:
-            log.error("SettingsTab: settings object has no persistence API.")
-            return False
-
-
-        log.info("SettingsTab: settings saved.")
-        self._cache_configuration_attention()
-        self._refresh_runtime_projection_ui(refresh_multi_radio=False)
-        if show_message:
-            radio_id, target = self._selected_settings_feedback_target()
-            summary = f"Saved settings for {target}." if target and target != "Settings" else "Settings saved."
-            self._publish_settings_action_feedback(
-                status="succeeded",
-                summary=summary,
-                radio_profile_id=radio_id,
-                target_label=target,
-            )
-            self._publish_save_guardrail_feedback()
-
-        # Persist operator grid into operator_checkins for map usage
-        self._persist_operator_grid_to_db(
-            data.get("operator_callsign", ""),
-            data.get("operator_grid6", ""),
-            data.get("operator_name", ""),
-            data.get("operator_state", ""),
-        )
-        if operator_changed:
-            QTimer.singleShot(0, self._refresh_operator_history_views)
-        self._settings_dirty = False
-        self._set_save_button_state("success")
-        emit_span(
-            "settings.save_settings",
-            (time.perf_counter() - _perf_t0) * 1000.0,
-            settings=self.settings,
-            meta={"operator_changed": operator_changed},
-            min_ms=0.0,
-        )
-        return True
+        """Compatibility entry point with the same current-section boundary."""
+        return self._section_saves.save()
 
     def _on_theme_changed(self):
-        theme = self.theme_combo.currentText().strip().lower() or "light"
-        self._set_loading(True, "Wilco. Standby for Spectrum QSY...")
-        try:
-            if hasattr(self.settings, "set"):
-                self.settings.set("ui_theme", theme)
-                if hasattr(self.settings, "save"):
-                    self.settings.save()
-        except Exception:
-            pass
-        self._emit_appearance_changed()
+        if self._loading_settings:
+            return
         self._mark_settings_dirty()
-        # apply_theme will clear the toast once the app theme is applied
 
     def _on_text_size_changed(self):
         if self._loading_settings:
             return
-        ui_text_size = normalize_ui_text_size(self.text_size_combo.currentText())
-        self._set_loading(True, "Applying text size...")
-        try:
-            if hasattr(self.settings, "set"):
-                self.settings.set("ui_text_size", ui_text_size)
-                if hasattr(self.settings, "save"):
-                    self.settings.save()
-        except Exception:
-            pass
-        self._emit_appearance_changed()
         self._mark_settings_dirty()
-        # apply_theme will clear the toast once the app theme is applied
 
     def _request_open_logs(self) -> None:
         try:
@@ -18728,46 +18875,7 @@ class SettingsTab(QWidget):
     def _on_log_level_changed(self, level: str) -> None:
         if self._loading_settings:
             return
-        level = (level or "DISABLED").strip().upper()
-        if level not in {"DISABLED", "ERROR", "WARNING", "INFO", "DEBUG"}:
-            level = "DISABLED"
-        prev_level = (self.settings.get("log_level", "") or "DISABLED").strip().upper()
-        if not prev_level:
-            try:
-                prev_level = get_log_level().strip().upper()
-            except Exception:
-                prev_level = "DISABLED"
-        if level == prev_level:
-            return
-        if level == "DEBUG":
-            confirm = QMessageBox.question(
-                self,
-                "Enable DEBUG Logging",
-                "DEBUG logging can impact performance and disk usage.\n\nEnable DEBUG now?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if confirm != QMessageBox.Yes:
-                self.log_level_combo.blockSignals(True)
-                idx = self.log_level_combo.findText(prev_level)
-                self.log_level_combo.setCurrentIndex(idx if idx >= 0 else self.log_level_combo.findText("DISABLED"))
-                self.log_level_combo.blockSignals(False)
-                return
-        try:
-            set_log_level(level)
-            self.settings.set_many(
-                {
-                    "log_level": level,
-                    "timed_debug_until_utc": "",
-                    "timed_debug_prev_level": "",
-                }
-            )
-        except Exception:
-            pass
-        try:
-            self.log_level_changed.emit(level)
-        except Exception:
-            pass
+        self._mark_settings_dirty()
         self._refresh_section_titles()
 
     def _enable_timed_debug(self) -> None:
@@ -18822,6 +18930,18 @@ class SettingsTab(QWidget):
         controller = getattr(self, '_diagnostic_export_controller', None)
         if controller is not None and controller._pending:
             return
+        choice = QMessageBox.question(
+            self, "Export Diagnostics",
+            "The ZIP can contain your configuration and message databases and raw logs. "
+            "These files may include station settings and message content. The ZIP is saved "
+            "locally. Review it before sharing.\n\n"
+            "For a summary of cached station health, use Support report in Station Health.\n\n"
+            "Continue to choose where to save the ZIP?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if choice != QMessageBox.StandardButton.Yes:
+            return
         default_name = f"commsplan_diagnostics_{datetime.datetime.now():%Y%m%d_%H%M%S}.zip"
         out_path, _ = QFileDialog.getSaveFileName(self, 'Export Diagnostics', default_name, 'ZIP Files (*.zip)')
         if not out_path:
@@ -18848,6 +18968,7 @@ class SettingsTab(QWidget):
             log.info('Diagnostic export finished for an earlier configuration profile.')
             return
         if message['error']:
+            log.warning('Diagnostic export failed: %s', message['error'])
             QMessageBox.critical(self, 'Export Diagnostics', 'Diagnostics were not exported. Any previous archive was kept.\n' + message['error'])
             return
         result = message['result']
@@ -18856,7 +18977,7 @@ class SettingsTab(QWidget):
             'Export complete. Database snapshots include committed changes and were verified.\n'
             + 'Files included: ' + ', '.join(result['included']) + missing)
 
-    def _update_enforcement_visibility(self) -> None:
+    def _update_enforcement_visibility(self, *, preserve_raw: bool = False) -> None:
         freq_prompt = self.freq_enforce_combo.currentText().strip() == "Prompt"
         fldigi_prompt = self.fldigi_enforce_combo.currentText().strip() == "Prompt"
         js8_prompt = self.js8_enforce_combo.currentText().strip() == "Prompt"
@@ -18880,7 +19001,8 @@ class SettingsTab(QWidget):
         ):
             combo.setEnabled(enabled)
             if not enabled:
-                combo.setCurrentText("Select Interval")
+                if not preserve_raw:
+                    combo.setCurrentText("Select Interval")
                 combo.setStyleSheet(muted_style)
                 continue
             if combo.currentText().strip() == "Select Interval":
@@ -19146,8 +19268,23 @@ class SettingsTab(QWidget):
             chk.stateChanged.connect(self._mark_settings_dirty)
 
     def _mark_settings_dirty(self) -> None:
-        if self._loading_settings:
+        if (self._loading_settings
+                or getattr(self, "_varac_bbs_vault_editor_loading", False)
+                or getattr(self, "_varac_bbs_vault_root_loading", False)):
             return
+        controller = getattr(self, '_workspace_drafts', None)
+        if controller is not None:
+            from freqinout.gui.settings_workspace_state import bindings
+            sender = self.sender()
+            if hasattr(self, '_section_saves'):
+                section = self._section_saves.current_section()
+                group = self.sections_stack.currentWidget()
+                if sender is not None and group is not None and group.isAncestorOf(sender):
+                    self._settings_section_drafts.pop(section, None)
+            for path, widget in bindings(self).items():
+                if widget is sender:
+                    self._settings_input_paths.add(path)
+                    break
         if not self._settings_dirty:
             self._settings_dirty = True
             self._set_save_button_state("info")
@@ -19871,8 +20008,12 @@ class SettingsTab(QWidget):
                 for flag in ("use_flrig", "use_fldigi", "use_flmsg", "use_flamp")))
         }
         inventory_by_family = {
-            "js8call": self._enrich_software_instance_rows("js8call", js8_instances, manifests),
-            "fast_light": self._enrich_software_instance_rows("fast_light", fast_light_configs, manifests),
+            "js8call": self._enrich_software_instance_rows(
+                "js8call", js8_instances, manifests, profiles=self.device_profiles,
+            ),
+            "fast_light": self._enrich_software_instance_rows(
+                "fast_light", fast_light_configs, manifests, profiles=self.device_profiles,
+            ),
             "varac": self._enrich_software_instance_rows("varac", varac_nodes, manifests),
         }
         self._software_administration_snapshot = snapshot
@@ -20140,6 +20281,11 @@ class SettingsTab(QWidget):
         if radio_id <= 0 or not self._device_profile_by_id(radio_id):
             return
         focus_changed = radio_id != int(self._settings_radio_focus_id or 0)
+        if focus_changed and getattr(self, '_radio_form_drafts', {}):
+            self._publish_settings_action_feedback(status='blocked',
+                summary='Save or discard the current radio form before selecting another radio. Its unsaved values are still on screen.')
+            self._rebuild_device_profile_selector()
+            return
         if focus_changed:
             self._stash_current_launch_radio_state()
         self._settings_radio_focus_id = radio_id
@@ -20160,6 +20306,7 @@ class SettingsTab(QWidget):
         self._refresh_launch_control_table(probe_status=probe_launch_status)
         self._update_device_profiles_hint()
         self._refresh_multi_rig_status_card()
+        self._radio_settings_drafts.refresh_buttons()
 
     def _selected_launch_radio_id(self) -> Optional[int]:
         profile = self._selected_settings_radio_profile()
@@ -20198,6 +20345,7 @@ class SettingsTab(QWidget):
         if not isinstance(draft, dict):
             try:
                 draft = self.launch_orchestrator.get_radio_launch_bundle(radio_id)
+                self._launch_radio_saved_versions[radio_id] = str(draft.get('updated_utc') or '')
             except Exception:
                 draft = {}
         items = draft.get("items", []) if isinstance(draft, dict) else []
@@ -20209,6 +20357,8 @@ class SettingsTab(QWidget):
         self._stash_current_launch_radio_state()
         try:
             for radio_id, draft in list(self._launch_radio_bundle_drafts.items()):
+                if hasattr(self, "_launch_radio_dirty_ids") and radio_id not in self._launch_radio_dirty_ids:
+                    continue
                 if not isinstance(draft, dict):
                     continue
                 self.launch_orchestrator.set_radio_launch_bundle(
@@ -20221,6 +20371,8 @@ class SettingsTab(QWidget):
             QMessageBox.warning(self, "Launch Control", "Unable to save the selected radio Launch Control bundle.")
             return False
         self._launch_radio_bundle_drafts.clear()
+        if hasattr(self, "_launch_radio_dirty_ids"):
+            self._launch_radio_dirty_ids.clear()
         return True
 
     def _refresh_radio_settings_nav_label(self) -> None:
@@ -20919,6 +21071,9 @@ class SettingsTab(QWidget):
         combo.setCurrentIndex(found)
 
     def _refresh_radio_profile_identity_inline_controls(self, profile: Optional[Dict[str, Any]]) -> None:
+        if (hasattr(self, '_radio_settings_drafts') and not self._loading_settings
+                and self._radio_settings_drafts.keep_form('identity')):
+            return
         controls = (
             getattr(self, "radio_profile_identity_name_edit", None),
             getattr(self, "radio_profile_identity_manufacturer_edit", None),
@@ -20962,7 +21117,13 @@ class SettingsTab(QWidget):
         finally:
             self._refreshing_radio_profile_inline_controls = previous_loading
 
+        if hasattr(self, '_radio_settings_drafts'):
+            self._radio_settings_drafts.form_loaded('identity', profile)
+
     def _refresh_radio_profile_control_inline_controls(self, profile: Optional[Dict[str, Any]]) -> None:
+        if (hasattr(self, '_radio_settings_drafts') and not self._loading_settings
+                and self._radio_settings_drafts.keep_form('control')):
+            return
         controls = (
             getattr(self, "radio_profile_control_backend_combo", None),
             getattr(self, "radio_profile_control_flrig_host_edit", None),
@@ -20984,6 +21145,7 @@ class SettingsTab(QWidget):
         )
         for widget in widgets:
             widget.setEnabled(has_profile)
+        self.radio_profile_rigctld_defaults_btn.setEnabled(has_profile)
         previous_loading = getattr(self, "_refreshing_radio_profile_inline_controls", False)
         self._refreshing_radio_profile_inline_controls = True
         try:
@@ -20993,12 +21155,21 @@ class SettingsTab(QWidget):
             )
             self.radio_profile_control_flrig_host_edit.setText(str((profile or {}).get("flrig_host", "") or "").strip() or "127.0.0.1")
             self.radio_profile_control_flrig_port_edit.setText(str((profile or {}).get("flrig_port", "") or "12345"))
-            self.radio_profile_control_rigctld_host_edit.setText(str((profile or {}).get("rig_host", "") or "").strip() or "127.0.0.1")
-            self.radio_profile_control_rigctld_port_edit.setText(str((profile or {}).get("rig_port", "") or "4532"))
+            self.radio_profile_control_rigctld_host_edit.setText(str((profile or {}).get("rig_host") or "").strip())
+            port = (profile or {}).get("rig_port")
+            self.radio_profile_control_rigctld_port_edit.setText("" if port is None else str(port))
             self.radio_profile_control_js8_host_edit.setText(str((profile or {}).get("js8_host", "") or "").strip() or "127.0.0.1")
             self.radio_profile_control_js8_port_edit.setText(str((profile or {}).get("js8_port", "") or "2442"))
         finally:
             self._refreshing_radio_profile_inline_controls = previous_loading
+
+        if hasattr(self, '_radio_settings_drafts'):
+            self._radio_settings_drafts.form_loaded('control', profile)
+
+    def _use_inline_rigctld_defaults(self) -> None:
+        for field in (self.radio_profile_control_rigctld_host_edit, self.radio_profile_control_rigctld_port_edit):
+            if not field.text().strip():
+                field.setText(field.placeholderText())
 
     def _refresh_radio_profile_connection_details(self, profile: Optional[Dict[str, Any]]) -> None:
         rows = dict(self._selected_radio_connection_detail_rows(profile))
@@ -21189,32 +21360,11 @@ class SettingsTab(QWidget):
         scheduler_allowed: Optional[bool] = None,
         has_assigned_model: bool = False,
     ) -> str:
-        def _value(key: str, default: str) -> str:
-            value = str(profile.get(key, default) or default).strip()
-            return value or default
-
-        scheduler = (
-            "Scheduling allowed"
-            if scheduler_allowed is True
-            else "Scheduling not allowed"
-            if scheduler_allowed is False
-            else "Scheduling permission unavailable"
-            if has_assigned_model
-            else "No assigned Operating Model"
-        )
-        hold_minutes = SettingsTab._radio_profile_hold_duration_minutes(profile)
-        freq_mode = _value("freq_enforcement_mode", "On Schedule Change")
-        fldigi_mode = _value("fldigi_enforcement_mode", "On Schedule Change")
-        js8_mode = _value("js8_enforcement_mode", "On Schedule Change")
-        freq_prompt = _value("freq_prompt_interval", "Hourly")
-        fldigi_prompt = _value("fldigi_prompt_interval", "Hourly")
-        js8_prompt = _value("js8_prompt_interval", "Hourly")
+        # Timer choices are saved per radio; scheduling permission is shown separately.
         return (
-            f"Assigned model: {scheduler}; "
-            f"Hold {hold_minutes} min; "
-            f"Freq {freq_mode} ({freq_prompt}); "
-            f"FLDigi {fldigi_mode} ({fldigi_prompt}); "
-            f"JS8 {js8_mode} ({js8_prompt})"
+            "Saved radio settings · Operating Model assigned"
+            if has_assigned_model
+            else "Saved radio settings · No Operating Model assigned"
         )
 
     @staticmethod
@@ -21307,6 +21457,8 @@ class SettingsTab(QWidget):
             return
         if profile is None:
             profile = self._selected_settings_radio_profile()
+        if hasattr(self, "_radio_settings_drafts"):
+            profile = self._radio_settings_drafts.overlay(profile)
         has_profile = isinstance(profile, dict)
         mode_choices = ("On Schedule Change", "Prompt")
         prompt_choices = ("Hourly", "Every 5 minutes", "Every 10 minutes", "Every 15 minutes", "Every 30 minutes")
@@ -21352,9 +21504,54 @@ class SettingsTab(QWidget):
                     if has_profile
                     else "Select a radio before changing timer behavior."
                 )
+            quiet_combo = controls.get("fldigi_quiet_minutes")
+            if isinstance(quiet_combo, QComboBox):
+                try:
+                    quiet_minutes = int((profile or {}).get("fldigi_quiet_minutes", 5))
+                except (TypeError, ValueError):
+                    quiet_minutes = 5
+                if quiet_minutes not in (5, 10, 15):
+                    quiet_minutes = 5
+                was_blocked = quiet_combo.blockSignals(True)
+                quiet_combo.setCurrentText(f"{quiet_minutes} minutes")
+                quiet_combo.blockSignals(was_blocked)
+                quiet_combo.setEnabled(has_profile)
+                quiet_combo.setToolTip("Wait after FLDigi TX or a confirmed receive before applying scheduled changes.")
+            clear_combo = controls.get("fldigi_rx_clear_hours")
+            daily_check = controls.get("fldigi_rx_clear_before_net")
+            lead_combo = controls.get("fldigi_rx_clear_lead_minutes")
+            try:
+                hours = int((profile or {}).get("fldigi_rx_clear_hours", 0) or 0)
+                daily = bool(int((profile or {}).get("fldigi_rx_clear_before_net", 0) or 0))
+                lead = int((profile or {}).get("fldigi_rx_clear_lead_minutes", 5) or 5)
+            except (TypeError, ValueError):
+                hours, daily, lead = 0, False, 5
+            if hours not in (0, 3, 6, 9, 12, 24, 48):
+                hours = 0
+            if lead not in (5, 10, 15):
+                lead = 5
+            rx_save_available = has_profile and not getattr(self, "_rx_clear_save_pending", None)
+            if isinstance(clear_combo, QComboBox):
+                blocked = clear_combo.blockSignals(True)
+                clear_combo.setCurrentText(f"{hours} hours" if hours else "Off")
+                clear_combo.blockSignals(blocked)
+                clear_combo.setEnabled(rx_save_available)
+            if isinstance(daily_check, QCheckBox):
+                blocked = daily_check.blockSignals(True)
+                daily_check.setChecked(daily)
+                daily_check.blockSignals(blocked)
+                daily_check.setEnabled(rx_save_available)
+            if isinstance(lead_combo, QComboBox):
+                blocked = lead_combo.blockSignals(True)
+                lead_combo.setCurrentText(f"{lead} minutes")
+                lead_combo.blockSignals(blocked)
+                lead_combo.setEnabled(rx_save_available and daily)
+            label = getattr(self, "radio_profile_rx_clear_status_label", None)
+            if isinstance(label, QLabel):
+                radio_id = (profile or {}).get("id")
+                label.setText(self._rx_clear_status_text(getattr(self, "_fldigi_rx_clear_status_by_radio", {}).get(radio_id, "")))
             for mode_key, prompt_key in (
                 ("freq_enforcement_mode", "freq_prompt_interval"),
-                ("fldigi_enforcement_mode", "fldigi_prompt_interval"),
                 ("js8_enforcement_mode", "js8_prompt_interval"),
             ):
                 mode_combo = controls.get(mode_key)
@@ -21375,6 +21572,10 @@ class SettingsTab(QWidget):
                     prompt_combo.blockSignals(was_blocked)
                     prompt_enabled = has_profile and str(values[mode_key]) == "Prompt"
                     prompt_combo.setEnabled(prompt_enabled)
+                    prompt_combo.setVisible(str(values[mode_key]) == "Prompt")
+                    prompt_label = getattr(self, "_radio_profile_prompt_labels", {}).get(prompt_key)
+                    if isinstance(prompt_label, QLabel):
+                        prompt_label.setVisible(str(values[mode_key]) == "Prompt")
                     prompt_combo.setToolTip(
                         "Choose how often CommsPlan should prompt while this timer is in Prompt mode."
                         if prompt_enabled
@@ -21393,7 +21594,6 @@ class SettingsTab(QWidget):
             return default
 
         freq_mode = combo_text("freq_enforcement_mode", "On Schedule Change")
-        fldigi_mode = combo_text("fldigi_enforcement_mode", "On Schedule Change")
         js8_mode = combo_text("js8_enforcement_mode", "On Schedule Change")
         hold_combo = controls.get("schedule_hold_minutes_default")
         hold_minutes = DEFAULT_HOLD_DURATION_MINUTES
@@ -21414,27 +21614,81 @@ class SettingsTab(QWidget):
             ),
             "freq_enforcement_mode": freq_mode,
             "freq_prompt_interval": prompt_text(freq_mode, "freq_prompt_interval"),
-            "fldigi_enforcement_mode": fldigi_mode,
-            "fldigi_prompt_interval": prompt_text(fldigi_mode, "fldigi_prompt_interval"),
+            "fldigi_quiet_minutes": int(combo_text("fldigi_quiet_minutes", "5 minutes").split()[0]),
+            "fldigi_rx_clear_hours": int(combo_text("fldigi_rx_clear_hours", "Off").split()[0]) if combo_text("fldigi_rx_clear_hours", "Off") != "Off" else 0,
+            "fldigi_rx_clear_before_net": int(isinstance(controls.get("fldigi_rx_clear_before_net"), QCheckBox) and controls["fldigi_rx_clear_before_net"].isChecked()),
+            "fldigi_rx_clear_lead_minutes": int(combo_text("fldigi_rx_clear_lead_minutes", "5 minutes").split()[0]),
             "js8_enforcement_mode": js8_mode,
             "js8_prompt_interval": prompt_text(js8_mode, "js8_prompt_interval"),
         }
 
     def _on_radio_profile_timer_policy_changed(self) -> None:
-        if getattr(self, "_refreshing_radio_profile_timer_policy", False):
+        if getattr(self, "_refreshing_radio_profile_timer_policy", False) or self._loading_settings:
             return
         profile = self._selected_settings_radio_profile()
         if not isinstance(profile, dict):
-            self._refresh_radio_profile_timer_policy_controls(None)
             return
-        payload = {"id": profile["id"], **self._radio_profile_timer_policy_control_values()}
-        if not self._persist_device_profile(payload, existing=profile, profile_only=True):
-            self._refresh_radio_profile_timer_policy_controls(profile)
+        values = self._radio_profile_timer_policy_control_values()
+        for key in ('fldigi_rx_clear_hours', 'fldigi_rx_clear_before_net', 'fldigi_rx_clear_lead_minutes'):
+            values.pop(key, None)
+        sender = self.sender()
+        changed = next((key for key, widget in self._radio_profile_timer_policy_controls.items() if widget is sender), None)
+        if changed in values:
+            keys = {changed}
+            if changed.endswith('_enforcement_mode'):
+                keys.add(changed.replace('_enforcement_mode', '_prompt_interval'))
+            values = {key:value for key,value in values.items() if key in keys}
+        self._radio_settings_drafts.stage(profile, values, scope='metadata')
+        self._refresh_radio_profile_timer_policy_controls(profile)
+
+    def _on_rx_clear_policy_changed(self, *_args: object) -> None:
+        if getattr(self, "_refreshing_radio_profile_timer_policy", False) or self._loading_settings:
             return
-        refreshed = self._selected_settings_radio_profile() or payload
-        self._refresh_radio_profile_frequency_timer_details(refreshed)
-        self._update_device_profile_readiness_detail()
-        self._publish_radio_profile_timer_policy_feedback(refreshed)
+        profile = self._selected_settings_radio_profile()
+        if not isinstance(profile, dict):
+            return
+        keys = ('fldigi_rx_clear_hours', 'fldigi_rx_clear_before_net', 'fldigi_rx_clear_lead_minutes')
+        values = self._radio_profile_timer_policy_control_values()
+        self._radio_settings_drafts.stage(profile, {key:values[key] for key in keys}, scope='metadata')
+        self._refresh_radio_profile_timer_policy_controls(profile)
+
+    def _on_rx_clear_policy_saved(self, generation: int, result: object, error: object) -> None:
+        pending = getattr(self, "_rx_clear_save_pending", None)
+        if not pending or pending[0] != generation or getattr(self, "_rx_clear_save_shutdown", False):
+            return
+        _, radio_id, expected = pending
+        self._rx_clear_save_pending = None
+        keys = ("fldigi_rx_clear_hours", "fldigi_rx_clear_before_net", "fldigi_rx_clear_lead_minutes")
+        if error is None and isinstance(result, dict):
+            # Preserve unrelated cache changes made while the worker was saving.
+            for profile in getattr(self, "device_profiles", []):
+                if int(profile.get("id", 0) or 0) == radio_id:
+                    profile.update({key: result[key] for key in keys if key in result})
+                    break
+            self.rx_clear_policy_applied.emit(radio_id, {key: result[key] for key in keys})
+            message = "RX clearing settings saved."
+        else:
+            message = f"Could not save RX clearing settings: {error or 'No saved profile returned'}"
+        self.rx_clear_policy_saving.emit(radio_id, False)
+        self.set_fldigi_rx_clear_status(radio_id, message)
+        self._refresh_radio_profile_timer_policy_controls()
+
+    @staticmethod
+    def _rx_clear_status_text(text: str) -> str:
+        state, separator, history = str(text or "").partition(" · ")
+        state = {"Idle": "No RX pane clear due", "Off": "RX pane clearing is off"}.get(state, state)
+        return state + separator + history
+
+    def set_fldigi_rx_clear_status(self, radio_id: int, text: str) -> None:
+        """Cache scheduler-published status without querying a worker from the UI."""
+        cache = getattr(self, "_fldigi_rx_clear_status_by_radio", None)
+        if cache is None:
+            cache = self._fldigi_rx_clear_status_by_radio = {}
+        cache[radio_id] = str(text or "")
+        profile = self._selected_settings_radio_profile()
+        label = getattr(self, "radio_profile_rx_clear_status_label", None)
+        if isinstance(profile, dict) and profile.get("id") == radio_id and isinstance(label, QLabel):
+            label.setText(self._rx_clear_status_text(cache[radio_id]))
 
     def _edit_selected_radio_operating_model(self) -> None:
         profile = self._selected_settings_radio_profile()
@@ -21499,6 +21753,9 @@ class SettingsTab(QWidget):
         )
 
     def _save_radio_profile_identity_from_inline(self) -> None:
+        if self._radio_settings_drafts.job is not None:
+            self._publish_settings_action_feedback(status='blocked', summary='Finish the radio Save before saving another radio form.')
+            return
         if getattr(self, "_refreshing_radio_profile_inline_controls", False):
             return
         profile = self._selected_settings_radio_profile()
@@ -21532,7 +21789,10 @@ class SettingsTab(QWidget):
                 "enabled": 1 if self.radio_profile_identity_enabled_chk.isChecked() else 0,
             }
         )
-        if not self._persist_device_profile(payload, existing=profile, profile_only=True):
+        expected = self._radio_settings_drafts.form_source('identity', profile)
+        if expected is None:
+            return
+        if not self._persist_device_profile(payload, existing=expected, profile_only=True):
             self._refresh_radio_profile_identity_inline_controls(profile)
             return
         refreshed = self._selected_settings_radio_profile() or payload
@@ -21543,7 +21803,12 @@ class SettingsTab(QWidget):
             action_type="radio_identity",
         )
 
+        self._radio_settings_drafts.ack_form('identity', refreshed)
+
     def _save_radio_profile_control_from_inline(self) -> None:
+        if self._radio_settings_drafts.job is not None:
+            self._publish_settings_action_feedback(status='blocked', summary='Finish the radio Save before saving another radio form.')
+            return
         if getattr(self, "_refreshing_radio_profile_inline_controls", False):
             return
         profile = self._selected_settings_radio_profile()
@@ -21562,7 +21827,8 @@ class SettingsTab(QWidget):
                 "control_backend": backend,
                 "flrig_host": self.radio_profile_control_flrig_host_edit.text().strip() or "127.0.0.1",
                 "flrig_port": self.radio_profile_control_flrig_port_edit.text().strip(),
-                "rig_host": self.radio_profile_control_rigctld_host_edit.text().strip() or "127.0.0.1",
+                "rig_host": self.radio_profile_control_rigctld_host_edit.text().strip() or (
+                    "127.0.0.1" if backend != "rigctld" else ""),
                 "rig_port": self.radio_profile_control_rigctld_port_edit.text().strip(),
                 "js8_host": self.radio_profile_control_js8_host_edit.text().strip() or "127.0.0.1",
                 "js8_port": self.radio_profile_control_js8_port_edit.text().strip(),
@@ -21572,9 +21838,12 @@ class SettingsTab(QWidget):
             payload["use_flrig"] = True
         elif backend == "js8call":
             payload["use_js8call"] = True
-        if not self._persist_device_profile(payload, existing=profile, inline_scope="control"):
+        expected = self._radio_settings_drafts.form_source('control', profile)
+        if expected is None:
             return
-        refreshed = self._selected_settings_radio_profile() or payload
+        if not self._persist_device_profile(payload, existing=expected, inline_scope="control"):
+            return
+        refreshed = self._last_persisted_device_profile or self._selected_settings_radio_profile()
         self._update_device_profile_readiness_detail()
         self._publish_radio_profile_inline_feedback(
             refreshed,
@@ -21583,7 +21852,12 @@ class SettingsTab(QWidget):
             action_type="rig_control",
         )
 
+        self._radio_settings_drafts.ack_form('control', refreshed)
+
     def _save_radio_profile_advanced_from_inline(self) -> None:
+        if self._radio_settings_drafts.job is not None:
+            self._publish_settings_action_feedback(status='blocked', summary='Finish the radio Save before saving another radio form.')
+            return
         if getattr(self, "_refreshing_radio_profile_inline_controls", False):
             return
         profile = self._selected_settings_radio_profile()
@@ -21620,7 +21894,10 @@ class SettingsTab(QWidget):
                 "notes": self.radio_profile_advanced_notes_edit.toPlainText().strip(),
             }
         )
-        if not self._persist_device_profile(payload, existing=profile, profile_only=True):
+        expected = self._radio_settings_drafts.form_source('advanced', profile)
+        if expected is None:
+            return
+        if not self._persist_device_profile(payload, existing=expected, profile_only=True):
             self._refresh_radio_profile_advanced_inline_controls(profile)
             return
         refreshed = self._selected_settings_radio_profile() or payload
@@ -21631,6 +21908,8 @@ class SettingsTab(QWidget):
             detail="RF guard groups and notes updated.",
             action_type="advanced_radio",
         )
+
+        self._radio_settings_drafts.ack_form('advanced', refreshed)
 
     @staticmethod
     def _radio_profile_optional_value(profile: Optional[Dict[str, Any]], key: str) -> str:
@@ -21699,6 +21978,9 @@ class SettingsTab(QWidget):
         self._refresh_radio_profile_advanced_inline_controls(profile)
 
     def _refresh_radio_profile_advanced_inline_controls(self, profile: Optional[Dict[str, Any]]) -> None:
+        if (hasattr(self, '_radio_settings_drafts') and not self._loading_settings
+                and self._radio_settings_drafts.keep_form('advanced')):
+            return
         controls = (
             getattr(self, "radio_profile_advanced_ptt_edit", None),
             getattr(self, "radio_profile_advanced_antenna_edit", None),
@@ -21756,6 +22038,9 @@ class SettingsTab(QWidget):
             self.radio_profile_advanced_notes_edit.setPlainText(str((profile or {}).get("notes", "") or ""))
         finally:
             self._refreshing_radio_profile_inline_controls = previous_loading
+
+        if hasattr(self, '_radio_settings_drafts'):
+            self._radio_settings_drafts.form_loaded('advanced', profile)
 
     def _selected_radio_inventory_rows(
         self,
@@ -21967,6 +22252,8 @@ class SettingsTab(QWidget):
             return
         if profile is None:
             profile = self._selected_settings_radio_profile()
+        if hasattr(self, "_radio_settings_drafts"):
+            profile = self._radio_settings_drafts.overlay(profile)
         has_profile = isinstance(profile, dict)
         locked = set(self._radio_profile_backend_locked_software(profile))
         observer_mode = bool(
@@ -22070,19 +22357,7 @@ class SettingsTab(QWidget):
         payload = {"id": profile["id"], field: requested_enable}
         if key in self._radio_profile_backend_locked_software(profile):
             payload[field] = True
-        if self._persist_device_profile(payload, existing=profile, inline_scope="use") is False:
-            self._refresh_radio_profile_software_flag_controls(profile)
-            return
-        saved_profile = getattr(self, "_last_persisted_device_profile", None)
-        if isinstance(saved_profile, dict) and int(saved_profile.get("id", 0) or 0) > 0:
-            self._settings_radio_focus_id = int(saved_profile.get("id", 0) or 0)
-        self._refresh_radio_specific_section_visibility()
-        self._update_device_profile_readiness_detail()
-        self._publish_radio_profile_software_flag_feedback(
-            key,
-            bool(payload.get(field)),
-            saved_profile if isinstance(saved_profile, dict) else profile,
-        )
+        self._radio_settings_drafts.stage(profile, payload, scope='use')
 
     def _publish_radio_profile_software_flag_feedback(
         self,
@@ -22538,19 +22813,22 @@ class SettingsTab(QWidget):
         # radio, including an empty bundle that still needs software choices.
         launch_visible = has_profile
 
-        self._set_settings_section_visible(getattr(self, "radio_software_scope_section_group", None), False)
-        self._set_settings_section_visible(getattr(self, "js8_section_group", None), js8_visible)
-        self._set_settings_section_visible(getattr(self, "fast_light_section_group", None), fast_light_visible)
-        self._set_settings_section_visible(getattr(self, "varac_section_group", None), varac_visible)
+        self._set_settings_section_visible(getattr(self, "radio_software_scope_section_group", None), False, refresh_navigation=False)
+        self._set_settings_section_visible(getattr(self, "js8_section_group", None), js8_visible, refresh_navigation=False)
+        self._set_settings_section_visible(getattr(self, "fast_light_section_group", None), fast_light_visible, refresh_navigation=False)
+        self._set_settings_section_visible(getattr(self, "varac_section_group", None), varac_visible, refresh_navigation=False)
         self._set_settings_section_visible(
             getattr(self, "varac_clusters_section_group", None),
             varac_visible and self._varac_cluster_mode_enabled(),
+            refresh_navigation=False,
         )
         self._set_settings_section_visible(
             getattr(self, "varac_memberships_section_group", None),
             varac_visible and self._varac_cluster_mode_enabled(),
+            refresh_navigation=False,
         )
-        self._set_settings_section_visible(getattr(self, "launch_control_section_group", None), launch_visible)
+        self._set_settings_section_visible(getattr(self, "launch_control_section_group", None), launch_visible, refresh_navigation=False)
+        self._refresh_settings_section_visibility_navigation()
         self._refresh_radio_profile_software_chips()
         self._select_radio_profile_guided_task(getattr(self, "radio_profile_guided_task_key", "review"), scroll=False)
 
@@ -22606,15 +22884,20 @@ class SettingsTab(QWidget):
             return summary
         backend = str(profile.get("control_backend", "") or "").strip().lower()
         if backend == "rigctld":
-            host = str(profile.get("rig_host", "") or "").strip() or "127.0.0.1"
-            port = str(profile.get("rig_port", "") or "").strip() or "4532"
-            return f"RIGCTLD {host}:{port}"
+            from freqinout.core.operator_radio_configuration import rigctld_endpoint_issues
+            if rigctld_endpoint_issues(profile):
+                return "RIGCTLD · incomplete saved endpoint"
+            return f"RIGCTLD {str(profile['rig_host']).strip()}:{profile['rig_port']}"
         if backend == "js8call":
+            if "saved_js8_host" in profile and not str(profile["saved_js8_host"] or "").strip():
+                return "JS8 · incomplete saved endpoint"
             host = str(profile.get("js8_host", "") or "").strip() or "127.0.0.1"
             port = str(profile.get("js8_port", "") or "").strip() or "2442"
             return f"JS8 {host}:{port}"
         if backend == "manual":
             return "Manual / no control endpoint"
+        if "saved_flrig_host" in profile and not str(profile["saved_flrig_host"] or "").strip():
+            return "FLRig · incomplete saved endpoint"
         flrig_host = str(profile.get("flrig_host", "") or "").strip() or "127.0.0.1"
         flrig_port = str(profile.get("flrig_port", "") or "").strip() or "12345"
         fldigi_host = str(profile.get("fldigi_host", "") or "").strip() or flrig_host
@@ -23001,6 +23284,10 @@ class SettingsTab(QWidget):
         self.device_assignments_scope_label.setText(self._radio_assignment_scope_text(profile))
 
     def _refresh_software_scope_labels(self) -> None:
+        if getattr(self, "_loading_settings", False):
+            self._software_scope_labels_deferred = True
+            return
+        self._software_scope_labels_deferred = False
         profile = self._selected_software_radio_profile()
         radio_name = self._profile_display_name(profile) if isinstance(profile, dict) else "No radio selected"
         scope_text = self._radio_software_scope_text(profile)
@@ -23406,6 +23693,9 @@ class SettingsTab(QWidget):
             self.fldigi_host_edit.setText(str(state.get("fldigi_host", "") or "").strip() or "127.0.0.1")
             self.fldigi_port_edit.setText(str(state.get("fldigi_port", "") or "7362"))
             self.fldigi_checkin_dir_edit.setText(str(state.get("fldigi_checkin_dir", "") or "").strip())
+            # Keep an inherited default visible without staging it as an
+            # explicit per-radio override merely on radio selection.
+            self.fldigi_checkin_dir_edit.setPlaceholderText(f"Default: {get_fldigi_checkin_dir()}")
             self.fldigi_log_path_edit.setText(str(state.get("fldigi_log_path", "") or "").strip())
             if self.path_edits.get("FLRig"):
                 self.path_edits["FLRig"].setText(str(state.get("path_flrig", "") or "").strip())
@@ -23501,6 +23791,9 @@ class SettingsTab(QWidget):
             self._refresh_varac_bbs_vault_flamp_hint()
         finally:
             self._loading_settings = previous_loading
+        preview = getattr(self, "varac_bbs_vault_structure_preview_edit", None)
+        if not previous_loading and preview is not None and preview.isVisible():
+            self._refresh_varac_bbs_vault_inline_preview()
         self._refresh_fldigi_checkin_file_labels()
         self._refresh_varac_bbs_vault_status_label()
         self._sync_varac_bbs_vault_root_from_bbs_dir(force=False)
@@ -23554,6 +23847,10 @@ class SettingsTab(QWidget):
             state = self._radio_software_state_from_profile(profile)
         else:
             state = self._radio_software_state_from_profile({})
+        if isinstance(profile, dict) and radio_id not in self._legacy_software_bases:
+            from copy import deepcopy
+            self._legacy_software_bases[radio_id] = {'profile':deepcopy(profile),
+                'values':self._radio_software_state_from_profile(profile)}
         self._apply_radio_software_view_state(state)
         self._refresh_software_scope_labels()
 
@@ -25096,6 +25393,19 @@ class SettingsTab(QWidget):
     def _update_varac_cluster_guidance_detail(self) -> None:
         if not hasattr(self, "varac_clusters_guidance_card"):
             return
+        self._update_varac_tx_setup_action()
+        self._render_varac_cluster_guidance_detail()
+
+    def _update_varac_tx_setup_action(self) -> None:
+        if not hasattr(self, "varac_cluster_tx_setup_button"):
+            return
+        cluster_id = self._current_varac_cluster_focus_id()
+        self.varac_cluster_tx_setup_button.setVisible(str(cluster_id) in getattr(self, "_varac_tx_saved_scopes", {}) or any(
+            self._varac_tx_cluster_for_radio(row.get("device_profile_id")) == cluster_id
+            for row in getattr(self, "varac_cluster_members", ()) if cluster_id
+        ))
+
+    def _render_varac_cluster_guidance_detail(self) -> None:
         if not self._varac_cluster_mode_enabled():
             self._set_guidance_card_state(
                 self.varac_clusters_guidance_card,
@@ -25529,6 +25839,8 @@ class SettingsTab(QWidget):
             refresh_memberships=True,
             refresh_section_titles=refresh_section_titles,
         )
+        if hasattr(self, "tx_coordination_radio_combo"):
+            self._tx_coordination_selection_changed()
         self._refresh_software_radio_selector(preserve_current=True)
 
     def _summary_varac_clusters(self) -> str:
@@ -28098,12 +28410,28 @@ class SettingsTab(QWidget):
 
     def _open_device_profile_dialog(self, existing=None, *, initial_step='', retry_draft=None, resume_draft=False):
         """All Add/Change/Edit radio routes share one operator-owned draft."""
+        owner_id = int((existing or {}).get('id') or 0)
+        if owner_id in self._radio_inline_drafts or any(
+                draft.get('radio_id') == owner_id for draft in self._radio_form_drafts.values()):
+            self._publish_settings_action_feedback(status='blocked',
+                summary='Save or discard this radio’s quick changes before opening its setup editor. The unsaved work is still retained.')
+            return None
         from freqinout.gui.operator_radio_editor import OperatorRadioEditor
         if getattr(self, '_operator_radio_dialog', None) is not None:
             self._operator_radio_dialog.raise_()
             return None
         editor = OperatorRadioEditor(profile={**dict(existing or {}), **dict(retry_draft or {})},
                                      initial_step=initial_step or 'radio',parent=self)
+        intent = self.settings.get("tx_coordination_by_radio", {}) or {}
+        coordinated_clusters = {
+            int(row["cluster_db_id"]) for row in self.varac_cluster_members
+            if row.get("enabled") and row.get("runtime_active")
+            and intent.get(str(row["device_profile_id"])) is True
+        }
+        editor.set_varac_hold_review_context(
+            value for cluster in self.varac_clusters if int(cluster["id"]) in coordinated_clusters
+            for value in (cluster.get("id"), cluster.get("cluster_id"), cluster.get("name")) if value
+        )
         editor.set_receiver_control_test_service_ready(
             getattr(self, '_receiver_control_test_service_is_ready', lambda: False)())
         receiver_request = getattr(self, 'receiver_control_test_requested', None)
@@ -28147,6 +28475,17 @@ class SettingsTab(QWidget):
         self._operator_station_request_review()
         if pending_owner_route:
             self._open_owner_software_route(pending_owner_route, saved)
+        elif not existing:
+            cluster_id = self._varac_tx_cluster_for_radio(int(saved["id"]))
+            if cluster_id:
+                box = QMessageBox(QMessageBox.Information, "VarAC hold", "This radio joined a shared VarAC cluster.", parent=self)
+                box.setInformativeText("Choose which VarAC instances CommsPlan may hold during a net.")
+                setup = box.addButton("Set up now", QMessageBox.ActionRole)
+                later = box.addButton("Later", QMessageBox.RejectRole)
+                box.setDefaultButton(later)
+                box.exec()
+                if box.clickedButton() is setup:
+                    self._request_varac_tx_setup(cluster_id)
         return {**dict(saved), '_operator_saved':True}
 
     def _operator_radio_owner_route_requested(
@@ -28432,21 +28771,44 @@ class SettingsTab(QWidget):
                     first_radio = False
                     observer_profile = str(saved.get("device_class", "")) == "observer"
                 else:
+                    from freqinout.core.inline_radio_configuration import _equivalent, _field
+                    from freqinout.core.operator_radio_configuration import (
+                        RIGCTLD_ENDPOINT_FIELDS, reviewed_rigctld_endpoint, verify_rigctld_endpoint,
+                    )
+                    rigctld_endpoint = None
+                    if target_backend == "rigctld":
+                        reviews_endpoint = not existing or any(
+                            key in payload and not _equivalent(payload[key], existing_profile.get(key))
+                            for key in RIGCTLD_ENDPOINT_FIELDS
+                        )
+                        if reviews_endpoint:
+                            rigctld_endpoint = reviewed_rigctld_endpoint({**existing_profile, **payload})
+                            payload.update(rigctld_endpoint)
+                        else:
+                            payload.pop("rig_host", None)
+                            payload.pop("rig_port", None)
+
+                    def baseline(profile, key):
+                        if rigctld_endpoint is not None and key in RIGCTLD_ENDPOINT_FIELDS:
+                            return profile.get(key)
+                        return _field(profile, key)
+
                     for port_key in ("flrig_port", "fldigi_port", "js8_port", "rig_port"):
                         if port_key in payload:
                             payload[port_key] = _profile_int(port_key, {"flrig_port": 12345, "fldigi_port": 7362,
                                                                       "js8_port": 2442, "rig_port": 4532}[port_key])
                     if existing:
-                        from freqinout.core.inline_radio_configuration import _equivalent, _field
                         current = self.multi_radio_store.get_device_profile(int(existing["id"]))
                         if current is None:
                             raise ValueError("This radio no longer exists. Reopen the radio list.")
                         reviewed = {key: value for key, value in payload.items() if key != "id"
-                                    and not _equivalent(value, _field(existing, key))}
+                                    and not _equivalent(value, baseline(existing, key))}
                         watch = set(reviewed) | {"device_class", "control_backend", "runtime_active", "runtime_primary",
                                                  "js8_instance_id", "fast_light_config_id", "varac_node_id"}
+                        if rigctld_endpoint is not None:
+                            watch.update(RIGCTLD_ENDPOINT_FIELDS)
                         for key in watch:
-                            if not _equivalent(_field(current, key), _field(existing, key)):
+                            if not _equivalent(baseline(current, key), baseline(existing, key)):
                                 raise ValueError(f"{key.replace('_', ' ')} changed after this editor opened. Reopen the radio to review it.")
                         payload = {"id": existing["id"], **reviewed}
                         existing_profile = current
@@ -28534,7 +28896,12 @@ class SettingsTab(QWidget):
                         # only after its selected model has been assigned.
                         payload["runtime_active"] = 0
                         payload["runtime_primary"] = 0
+                    if existing and rigctld_endpoint is not None and set(payload).intersection(RIGCTLD_ENDPOINT_FIELDS):
+                        payload["scheduler_enabled"] = 0
                     saved = self.multi_radio_store.save_device_profile(payload)
+                    if rigctld_endpoint is not None:
+                        verify_rigctld_endpoint(self.multi_radio_store.get_device_profile(int(saved["id"])) or {},
+                                                rigctld_endpoint)
                 if receiver_launch_bundle is not None:
                     self.multi_radio_store.save_radio_launch_bundle(
                         int(saved["id"]),
@@ -29225,13 +29592,13 @@ class SettingsTab(QWidget):
                 "verification_state": (
                     "verified"
                     if str(draft.get("native_configuration_status") or "").strip()
-                    == "native_applied_readback_verified"
+                    in VERIFIED_NATIVE_CONFIGURATION_STATUSES
                     else ("detected" if str(draft.get("mode") or "") == "discover" else "configured")
                 ),
                 "verification_summary": (
-                    "Native application configuration applied and read back; run Health for live endpoint readiness."
+                    "Native application settings match the reviewed values; run Health for live endpoint readiness."
                     if str(draft.get("native_configuration_status") or "").strip()
-                    == "native_applied_readback_verified"
+                    in VERIFIED_NATIVE_CONFIGURATION_STATUSES
                     else "Saved in CommsPlan; complete the application action if shown, then run Health before operational use."
                 ),
                 "evidence": evidence,
@@ -29740,24 +30107,30 @@ class SettingsTab(QWidget):
         job_id = id(thread)
         jobs[job_id] = (thread, worker)
         self._varac_native_job_callbacks[job_id] = (on_finished, on_failed)
+        relays = getattr(self, "_varac_native_job_relays", None)
+        if relays is None:
+            relays = self._varac_native_job_relays = {}
+        relay = _VarACNativeJobRelay(self, job_id)
+        relays[job_id] = relay
 
-        # VarAC callbacks update presenters, caches, and save transactions.
-        # Relay them through this GUI-owned object for the same reason as the
-        # guided native configuration path above.
-        worker.finished.connect(
-            lambda payload, ident=job_id: self._varac_native_job_finished.emit(ident, payload)
-        )
-        worker.failed.connect(
-            lambda detail, ident=job_id: self._varac_native_job_failed.emit(ident, detail)
-        )
+        # Return the QObject while still executing on its owning worker thread.
+        # Destruction on that thread can acquire a QThread connection mutex and
+        # then the Python GIL while GUI-side timer disposal holds them in the
+        # opposite order. Keep both wrappers until wait(0) proves full exit,
+        # then delete them together on the GUI thread instead.
+        gui_thread = self.thread()
+        def return_worker_to_gui(*_args):
+            worker.moveToThread(gui_thread)
+        worker.finished.connect(return_worker_to_gui, Qt.DirectConnection)
+        worker.failed.connect(return_worker_to_gui, Qt.DirectConnection)
+
+        worker.finished.connect(relay.succeeded)
+        worker.failed.connect(relay.failed)
         worker.finished.connect(thread.quit)
         worker.failed.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        worker.failed.connect(worker.deleteLater)
-        thread.finished.connect(
-            lambda ident=job_id: self._varac_native_job_released.emit(ident)
-        )
-        thread.finished.connect(thread.deleteLater)
+        # Terminal signals repatriate the worker; the GUI release path owns
+        # deletion only after all worker execution and thread teardown finish.
+        thread.finished.connect(relay.released)
         thread.started.connect(worker.run)
         thread.start()
 
@@ -30138,7 +30511,9 @@ class SettingsTab(QWidget):
 
         self._start_guided_native_config_job(
             applied=applied,
-            on_finished=lambda _result: None,
+            on_finished=lambda result: _failed("; ".join(
+                item.error for item in result.restore.items if item.status == "failed"
+            )) if result.restore is not None and not result.restore.ok else None,
             on_failed=_failed,
         )
 
@@ -30165,8 +30540,12 @@ class SettingsTab(QWidget):
         for family, statuses in states.items():
             if family not in annotated:
                 continue
-            if "applied" in statuses:
+            if any(status in {"failed", "rolled_back"} for status in statuses):
+                status = "native_apply_failed"
+            elif "applied" in statuses:
                 status = "native_applied_readback_verified"
+            elif "unchanged" in statuses:
+                status = "native_unchanged_readback_verified"
             elif "operator_action_required" in statuses:
                 status = "operator_action_required"
             elif "skipped" in statuses:
@@ -30174,6 +30553,7 @@ class SettingsTab(QWidget):
             else:
                 status = statuses[0] if statuses else ""
             annotated[family]["native_configuration_status"] = status
+            annotated[family]["external_configuration_changed"] = "applied" in statuses
         return annotated
 
     def start_guided_add_radio(self) -> None:
@@ -31150,6 +31530,11 @@ class SettingsTab(QWidget):
         if not selected:
             QMessageBox.information(self, "Delete VarAC Clusters", "Select one or more VarAC clusters to delete.")
             return
+        scopes = getattr(self, "_varac_tx_saved_scopes", {})
+        if any(scopes.get(str(row["id"]), {}).get("ports") for row in selected):
+            QMessageBox.information(self, "Restore VarAC direct control",
+                                    "Open Set up VarAC hold and verify the original endpoints before deleting this cluster.")
+            return
         confirm = QMessageBox.question(
             self,
             "Delete VarAC Clusters",
@@ -31773,33 +32158,19 @@ class SettingsTab(QWidget):
         except Exception:
             selected_radio_id = None
         try:
-            snapshot = self._selected_radio_status_snapshot(
+            return self._selected_radio_status_snapshot(
                 force=False,
                 verify_control_readback=bool(selected_radio_id),
             )
-            if snapshot or selected_radio_id:
-                return snapshot
-        except Exception:
-            if selected_radio_id:
-                return {}
-        try:
-            fallback = self._software_status_probe.status_snapshot(force=False)
-            if not isinstance(fallback, dict):
-                return {}
-            # The shared probe is not scoped to the selected radio endpoint;
-            # it cannot provide control readback proof for a launch row.
-            return {
-                key: (
-                    {**row, "radio_readback_ready": False}
-                    if key in self._CONTROL_LAUNCH_STATUS_KEYS and isinstance(row, dict)
-                    else row
-                )
-                for key, row in fallback.items()
-            }
         except Exception:
             return {}
 
     def _refresh_launch_startup_preview(self) -> None:
+        if getattr(self, "_loading_settings", False):
+            self._launch_preview_deferred = True
+            self.launch_preview_label.setText("Open Launch Control to review startup.")
+            return
+        self._launch_preview_deferred = False
         label = getattr(self, "launch_preview_label", None)
         if label is None:
             return
@@ -31855,8 +32226,6 @@ class SettingsTab(QWidget):
             candidate["enabled"] = bool(is_target)
             candidate["startup"] = bool(is_target)
             manual_items.append(candidate)
-        if hasattr(self.settings, "set"):
-            self.settings.set("custom_tool_items", [dict(row) for row in self._custom_tool_items_cache])
         try:
             started = self.launch_orchestrator.start_radio_startup_sequence(
                 radio_id,
@@ -31946,7 +32315,7 @@ class SettingsTab(QWidget):
         self._launch_table_loading = True
         self.launch_control_table.blockSignals(True)
         self.launch_control_table.setRowCount(len(visible_items))
-        snapshot = self._launch_control_status_snapshot() if probe_status else {}
+        snapshot = self._launch_control_status_snapshot() if probe_status and visible_items else {}
         for row, item in enumerate(visible_items):
             name = str(item.get("name", "")).strip()
             app_item = QTableWidgetItem(name)
@@ -32122,6 +32491,7 @@ class SettingsTab(QWidget):
         self._refresh_launch_control_table()
         if 0 <= target_row < self.launch_control_table.rowCount():
             self.launch_control_table.selectRow(target_row)
+        self._mark_launch_radio_dirty()
         self._mark_settings_dirty()
 
     def _reset_launch_order(self) -> None:
@@ -32134,6 +32504,7 @@ class SettingsTab(QWidget):
             [dict(item) for item in self._launch_items_cache if isinstance(item, dict)],
             key=lambda item: ranks.get(str(item.get("name", "")), len(ranks)))
         self._refresh_launch_control_table()
+        self._mark_launch_radio_dirty()
         self._mark_settings_dirty()
 
     def _on_launch_table_item_changed(self, _item: QTableWidgetItem) -> None:
@@ -32157,15 +32528,22 @@ class SettingsTab(QWidget):
                         snapshot = self._launch_control_status_snapshot()
                         status_key = self._launch_control_status_key(name_item.text())
                         status_item.setText(self._launch_control_status_text(snapshot.get(status_key, {}), status_key))
+        self._mark_launch_radio_dirty()
         self._mark_settings_dirty()
         self._update_launch_control_buttons()
         self._refresh_section_titles()
         self._refresh_launch_startup_preview()
 
+    def _mark_launch_radio_dirty(self):
+        owner = self._selected_launch_radio_id()
+        if owner:
+            self._launch_radio_dirty_ids.add(owner)
+
     def _on_launch_master_changed(self, _state: int) -> None:
         if self._loading_settings:
             return
         self._stash_current_launch_radio_state()
+        self._mark_launch_radio_dirty()
         self._mark_settings_dirty()
         self._refresh_launch_control_guidance()
         self._refresh_section_titles()
@@ -32182,18 +32560,14 @@ class SettingsTab(QWidget):
             )
             return
         self._stash_current_launch_radio_state()
-        if hasattr(self.settings, "set"):
-            self.settings.set("custom_tool_items", [dict(item) for item in self._custom_tool_items_cache])
         manual_bundle = {
             # This is an explicit operator action.  Preserve the saved
             # automatic-start switch, but override that one gate for this run.
             "launch_enabled": True,
             "items": [dict(item) for item in self._launch_items_cache if isinstance(item, dict)],
         }
-        # Commit the selected bundle before invoking the shared planner. This
-        # keeps saved startup membership aligned with the automatic preview.
-        if not self._persist_launch_radio_bundles():
-            return
+        # This run uses the detached override; staged startup choices apply
+        # to future sessions only after an explicit Save.
         try:
             started = self.launch_orchestrator.start_radio_startup_sequence(
                 radio_id,
@@ -32636,6 +33010,37 @@ class SettingsTab(QWidget):
         except Exception:
             return ("", None, None, "", None)
 
+    def _legacy_status_probe_services(self) -> Tuple[str, ...]:
+        """Find station-level endpoints with saved intent when no radio is selected."""
+
+        def saved_text(key: str) -> str:
+            return str(self.settings.get(key, "") or "").strip()
+
+        def custom_endpoint(host_key: str, port_key: str, default_port: int) -> bool:
+            host = saved_text(host_key).casefold()
+            port = self._int_override_from_text(saved_text(port_key))
+            return host not in {"", "localhost", "127.0.0.1", "::1", "[::1]"} or (
+                port is not None and port <= 65535 and port != default_port
+            )
+
+        backend = saved_text("control_via").casefold()
+        services = []
+        for service, enabled_key, inferred in (
+            ("JS8Call_API", "use_js8call", backend == "js8call" or bool(saved_text("path_js8call"))
+             or custom_endpoint("js8_host", "js8_port", JS8_DEFAULT_PORT)),
+            ("FLRig", "use_flrig", backend == "flrig" or bool(saved_text("path_flrig"))
+             or custom_endpoint("flrig_host", "flrig_port", FLRIG_DEFAULT_PORT)),
+            ("RigCtlD", "use_rigctld", backend == "rigctld"
+             or custom_endpoint("rig_host", "rig_port", RIGCTLD_DEFAULT_PORT)),
+            ("FLDigi", "use_fldigi", bool(saved_text("path_fldigi") or saved_text("fldigi_log_path"))
+             or custom_endpoint("fldigi_host", "fldigi_port", FLDIGI_DEFAULT_PORT)),
+        ):
+            enabled = self.settings.get(enabled_key, None)
+            should_probe = inferred if enabled in (None, "") else LaunchOrchestrator.is_truthy(enabled)
+            if should_probe:
+                services.append(service)
+        return tuple(services)
+
     def _selected_radio_process_identities(self) -> Dict[str, Dict[str, object]]:
         """Return exact selected-radio process selectors from its launch bundle."""
 
@@ -32694,6 +33099,8 @@ class SettingsTab(QWidget):
                     "process_ini": str(readiness.get("process_ini") or readiness.get("profile_selector") or ""),
                     "wine_prefix": str(readiness.get("wine_prefix") or (readiness.get("environment") or {}).get("WINEPREFIX") or ""),
                 }
+                if name == "JS8Call":
+                    identities[name].update(LaunchOrchestrator.js8_launcher_process_identity(item))
         return identities
 
     def _selected_radio_status_snapshot(
@@ -32704,25 +33111,29 @@ class SettingsTab(QWidget):
         verify_control_readback: bool = False,
     ) -> Dict[str, Dict[str, object]]:
         try:
-            js8_host, js8_port, flrig_port, fldigi_host, fldigi_port = self._selected_radio_status_endpoint_sig()
-            try:
-                if instance_identities is None:
+            status_radio_id = self._selected_launch_radio_id()
+            if status_radio_id and instance_identities is None:
+                try:
                     instance_identities = self._selected_radio_process_identities()
-            except Exception:
-                instance_identities = {}
-            if getattr(self, "_status_identity_pending", False):
+                except Exception:
+                    instance_identities = {}
+            if status_radio_id and getattr(self, "_status_identity_pending", False):
                 return {key: {"state": "idle", "running": False, "reachable": False, "stale": True,
                               "tooltip": "Checking the selected radio's launch identity…"}
                         for key, _label in self._current_visible_status_items()}
+
             status_service = getattr(self, "_status_service", None)
             if status_service is None or not hasattr(status_service, "status_snapshot"):
                 return {key: {"state": "idle", "running": False, "reachable": False, "stale": True,
                               "tooltip": "Software status worker is unavailable."}
                         for key, _label in self._current_visible_status_items()}
-            try:
-                status_radio_id = self._selected_launch_radio_id()
-            except Exception:
-                status_radio_id = None
+            if not status_radio_id:
+                services = self._legacy_status_probe_services()
+                if not services:
+                    return status_service.software_status_snapshot()
+                return status_service.status_snapshot(force=force, endpoint_services=services)
+
+            js8_host, js8_port, flrig_port, fldigi_host, fldigi_port = self._selected_radio_status_endpoint_sig()
             status_kwargs = dict(
                 radio_id=status_radio_id,
                 force=force,
@@ -33046,7 +33457,7 @@ class SettingsTab(QWidget):
                 QMessageBox.warning(self, "Validation", "Group Name is required.")
                 return
             if not self._validate_band_frequency(band, mode, freq_txt):
-                QMessageBox.warning(self, "Validation", f"Frequency {freq_txt} invalid for {band} {mode}.")
+                self._warn_invalid_operating_group_frequency(band, mode, freq_txt)
                 return
             freq_val = self._parse_freq_mhz(freq_txt)
             if freq_val is None:
@@ -33083,11 +33494,14 @@ class SettingsTab(QWidget):
         dlg.exec()
 
     def _validate_band_frequency(self, band: str, mode: str, freq_txt: str) -> bool:
+        band = str(band or "").strip().upper()
+        mode = normalize_operating_group_mode(mode, band)
+        if band == "60M":
+            hz = _settings_frequency_hz(str(freq_txt or "").replace(",", "."))
+            return mode in {"Digi", "SSB"} and is_us_60m_frequency_hz(hz)
         freq = self._parse_freq_mhz(freq_txt)
         if freq is None:
             return False
-        band = str(band or "").strip().upper()
-        mode = normalize_operating_group_mode(mode, band)
         # Simple band/mode ranges (same as daily schedule)
         if mode in {"USB", "LSB"}:
             mode = "SSB"
@@ -33114,8 +33528,6 @@ class SettingsTab(QWidget):
             ("17M", "SSB"): (18.110, 18.168),
             ("30M", "Digi"): (10.100, 10.150),
             ("30M", "SSB"): (10.100, 10.150),
-            ("60M", "Digi"): (5.332, 5.405),
-            ("60M", "SSB"): (5.332, 5.405),
             ("2MHZ", "Digi"): (2.000, 2.500),
             ("2MHZ", "SSB"): (2.000, 2.500),
             ("4MHZ", "Digi"): (4.000, 4.500),
@@ -33146,6 +33558,12 @@ class SettingsTab(QWidget):
             return False
         lo, hi = limits[key]
         return lo <= freq <= hi
+
+    def _warn_invalid_operating_group_frequency(self, band: str, mode: str, frequency: str) -> None:
+        message = f"Frequency {frequency} invalid for {band} {mode}."
+        if band == "60M":
+            message += f"\n\n{US_60M_FREQUENCY_GUIDANCE}"
+        QMessageBox.warning(self, "Validation", message)
 
     @staticmethod
     def _parse_freq_mhz(val) -> float | None:
@@ -33340,11 +33758,9 @@ class SettingsTab(QWidget):
             combo.blockSignals(False)
 
     def _on_wefax_station_override_changed(self, _idx: int) -> None:
-        override = self._current_wefax_station_override()
-        try:
-            self.settings.set("wefax_station_override", override)
-        except Exception:
-            log.exception("Failed persisting WEFAX station override.")
+        if self._loading_settings:
+            return
+        self._mark_settings_dirty()
         self._load_known_operating_group_catalog()
 
     def _refresh_known_operating_group_combo(self) -> None:
@@ -34236,7 +34652,7 @@ class SettingsTab(QWidget):
             QMessageBox.warning(self, "Validation", "Group Name is required.")
             return
         if not self._validate_band_frequency(new_band, new_mode, new_freq_txt):
-            QMessageBox.warning(self, "Validation", f"Frequency {new_freq_txt} invalid for {new_band} {new_mode}.")
+            self._warn_invalid_operating_group_frequency(new_band, new_mode, new_freq_txt)
             return
         offset_txt = self.op_group_fldigi_offset_edit.text().strip()
         if offset_txt:
@@ -34627,9 +35043,7 @@ class SettingsTab(QWidget):
                 QMessageBox.warning(self, "Validation", "Group Name is required.")
                 return
             if not self._validate_band_frequency(new_band, new_mode, new_freq_txt):
-                QMessageBox.warning(
-                    self, "Validation", f"Frequency {new_freq_txt} invalid for {new_band} {new_mode}."
-                )
+                self._warn_invalid_operating_group_frequency(new_band, new_mode, new_freq_txt)
                 return
             offset_txt = fldigi_offset_edit.text().strip()
             if offset_txt:
@@ -34732,10 +35146,8 @@ class SettingsTab(QWidget):
         ]
         self._refresh_operating_groups_table()
         try:
-            self._save_settings_quiet()
-            self._settings_dirty = False
-            self._set_save_button_state("success")
-            self._emit_operating_groups_changed()
+            if not self._persist_operating_groups_quiet():
+                return
         except Exception:
             log.exception("Failed to persist Operating Group deletions; will remain in-memory only.")
         QMessageBox.information(self, "Delete Groups", f"Deleted {len(to_remove)} configured frequency variant(s).")
@@ -35188,6 +35600,8 @@ class SettingsTab(QWidget):
         elif target:
             summary += f" / {target}"
         self.local_net_summary_label.setText(summary)
+        if hasattr(self, "_workspace_drafts"):
+            self._workspace_drafts.editor_loaded("local_net")
 
     def _focus_local_net_editor(self) -> None:
         self._refresh_local_net_editor()
@@ -35202,6 +35616,8 @@ class SettingsTab(QWidget):
         self._set_local_combo_text_if_present(self.local_net_mode_combo, "Voice")
         self.local_net_target_edit.clear()
         self.local_net_notes_edit.clear()
+        if hasattr(self, "_workspace_drafts"):
+            self._workspace_drafts.editor_loaded("local_net")
         self.local_net_group_edit.setFocus()
 
     def _save_local_net_editor(self) -> None:
@@ -35247,8 +35663,7 @@ class SettingsTab(QWidget):
             return False
         # UI feedback cannot turn a successful durable write into a failure.
         try:
-            self._settings_dirty = False
-            self._set_save_button_state("success")
+            self._set_save_button_state("info" if self._settings_dirty else "success")
             self.local_net_profiles_changed.emit()
         except Exception:
             log.exception("Failed to update Local Net Profiles save feedback.")
@@ -36213,6 +36628,9 @@ class SettingsTab(QWidget):
         return dict(self._js8_msg_auth_key_rows[row_idx])
 
     def _load_selected_js8_msg_auth_key(self) -> None:
+        if hasattr(self, '_workspace_drafts') and self._workspace_drafts.security_guard('auth'):
+            self._workspace_drafts.project_security_references()
+            return
         self._update_js8_msg_auth_key_actions()
         row = self._selected_js8_msg_auth_key_row()
         if not row:
@@ -36231,10 +36649,20 @@ class SettingsTab(QWidget):
             self.js8_msg_auth_generate_callsign_edit.setText(callsign)
         self._on_js8_msg_auth_scope_changed()
 
+        if hasattr(self, '_workspace_drafts'):
+            self._workspace_drafts.editor_record_loaded('auth', row)
+
     def _clear_js8_msg_auth_key_editor(self) -> None:
+        if hasattr(self, '_workspace_drafts'):
+            if not self._workspace_drafts.clear_security_editor('auth'):
+                return
         self._js8_msg_auth_selected_id = 0
         if hasattr(self, "js8_msg_auth_keys_table"):
+            from PySide6.QtCore import QSignalBlocker, QModelIndex
+            blockers = [QSignalBlocker(self.js8_msg_auth_keys_table), QSignalBlocker(self.js8_msg_auth_keys_table.selectionModel())]
             self.js8_msg_auth_keys_table.clearSelection()
+            self.js8_msg_auth_keys_table.setCurrentIndex(QModelIndex())
+            del blockers
         self._set_msg_auth_scope_combo(self.js8_msg_auth_scope_combo, MSG_AUTH_SCOPE_SIGNING)
         self.js8_msg_auth_group_edit.clear()
         self.js8_msg_auth_callsign_edit.clear()
@@ -36465,11 +36893,14 @@ class SettingsTab(QWidget):
                     "key_text": key_text,
                     "enabled": self.js8_msg_auth_key_enabled_chk.isChecked(),
                     "id": self._js8_msg_auth_selected_id,
-                }
+                },
+                expected_reference=getattr(self, '_settings_editor_bases', {}).get('auth'),
             )
         except Exception as exc:
             QMessageBox.warning(self, "JS8 Text Auth", f"Could not save key:\n{exc}")
             return
+        if hasattr(self, '_workspace_drafts'):
+            self._settings_editor_dirty.discard('auth')
         self._js8_msg_auth_selected_id = int(row_id)
         self._refresh_js8_msg_auth_keys_table()
         for row_idx, row in enumerate(self._js8_msg_auth_key_rows):
@@ -36483,11 +36914,17 @@ class SettingsTab(QWidget):
         row_id = int(row.get("id", 0) or 0) if row else 0
         if row_id <= 0:
             return
+        if 'auth' in self._settings_editor_dirty:
+            if QMessageBox.question(self, 'Delete record and unfinished edits?',
+                    'Delete this saved record and discard the unfinished values in its editor?',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
         try:
             delete_msg_auth_key(row_id)
         except Exception as exc:
             QMessageBox.warning(self, "JS8 Text Auth", f"Could not delete key:\n{exc}")
             return
+        self._settings_editor_dirty.discard('auth')
         self._clear_js8_msg_auth_key_editor()
         self._refresh_js8_msg_auth_keys_table()
         self._refresh_section_titles()
@@ -36597,6 +37034,9 @@ class SettingsTab(QWidget):
         self.js8_expect_delete_policy_btn.setEnabled(bool(self.js8_expect_policies_table.selectionModel().selectedRows()))
 
     def _load_selected_js8_expect_policy(self) -> None:
+        if hasattr(self, '_workspace_drafts') and self._workspace_drafts.security_guard('expect_policy'):
+            self._workspace_drafts.project_security_references()
+            return
         self._update_js8_expect_policy_actions()
         row = self._selected_js8_expect_policy_row()
         if not row:
@@ -36609,10 +37049,20 @@ class SettingsTab(QWidget):
         self.js8_expect_scope_combo.setCurrentText(str(row.get("source_scope", "") or "all"))
         self.js8_expect_policy_enabled_chk.setChecked(bool(row.get("enabled", True)))
 
+        if hasattr(self, '_workspace_drafts'):
+            self._workspace_drafts.editor_record_loaded('expect_policy', row)
+
     def _clear_js8_expect_policy_editor(self) -> None:
+        if hasattr(self, '_workspace_drafts'):
+            if not self._workspace_drafts.clear_security_editor('expect_policy'):
+                return
         self._js8_expect_policy_selected_id = 0
         if hasattr(self, "js8_expect_policies_table"):
+            from PySide6.QtCore import QSignalBlocker, QModelIndex
+            blockers = [QSignalBlocker(self.js8_expect_policies_table), QSignalBlocker(self.js8_expect_policies_table.selectionModel())]
             self.js8_expect_policies_table.clearSelection()
+            self.js8_expect_policies_table.setCurrentIndex(QModelIndex())
+            del blockers
         self.js8_expect_policy_name_edit.clear()
         self.js8_expect_allowed_groups_edit.clear()
         self.js8_expect_allowed_callsigns_edit.clear()
@@ -36638,11 +37088,14 @@ class SettingsTab(QWidget):
                     "source_scope": self.js8_expect_scope_combo.currentText(),
                     "enabled": self.js8_expect_policy_enabled_chk.isChecked(),
                     "import_source": "fio-settings",
-                }
+                },
+                expected_reference=getattr(self, '_settings_editor_bases', {}).get('expect_policy'),
             )
         except Exception as exc:
             QMessageBox.warning(self, "Expect Allow Policy", f"Could not save policy:\n{exc}")
             return
+        if hasattr(self, '_workspace_drafts'):
+            self._settings_editor_dirty.discard('expect_policy')
         self._js8_expect_policy_selected_id = int(result.id)
         self._refresh_js8_expect_policies_table()
         self._refresh_js8_expect_entries_table()
@@ -36657,11 +37110,17 @@ class SettingsTab(QWidget):
         row_id = int(row.get("id", 0) or 0) if row else 0
         if row_id <= 0:
             return
+        if 'expect_policy' in self._settings_editor_dirty:
+            if QMessageBox.question(self, 'Delete record and unfinished edits?',
+                    'Delete this saved record and discard the unfinished values in its editor?',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
         try:
             delete_expect_allow_policy(row_id)
         except Exception as exc:
             QMessageBox.warning(self, "Expect Allow Policy", f"Could not delete policy:\n{exc}")
             return
+        self._settings_editor_dirty.discard('expect_policy')
         self._clear_js8_expect_policy_editor()
         self._refresh_js8_expect_policies_table()
         self._refresh_js8_expect_entries_table()
@@ -36892,6 +37351,9 @@ class SettingsTab(QWidget):
         self.js8_expect_delete_entry_btn.setEnabled(selected)
 
     def _load_selected_js8_expect_entry(self) -> None:
+        if hasattr(self, '_workspace_drafts') and self._workspace_drafts.security_guard('expect_entry'):
+            self._workspace_drafts.project_security_references()
+            return
         self._update_js8_expect_entry_actions()
         row = self._selected_js8_expect_entry_row()
         if not row:
@@ -36906,10 +37368,20 @@ class SettingsTab(QWidget):
         self.js8_expect_entry_enabled_chk.setChecked(bool(row.get("enabled", False)))
         self.js8_expect_entry_auto_reply_chk.setChecked(bool(row.get("auto_reply_enabled", False)))
 
+        if hasattr(self, '_workspace_drafts'):
+            self._workspace_drafts.editor_record_loaded('expect_entry', row)
+
     def _clear_js8_expect_entry_editor(self) -> None:
+        if hasattr(self, '_workspace_drafts'):
+            if not self._workspace_drafts.clear_security_editor('expect_entry'):
+                return
         self._js8_expect_entry_selected_id = 0
         if hasattr(self, "js8_expect_entries_table"):
+            from PySide6.QtCore import QSignalBlocker, QModelIndex
+            blockers = [QSignalBlocker(self.js8_expect_entries_table), QSignalBlocker(self.js8_expect_entries_table.selectionModel())]
             self.js8_expect_entries_table.clearSelection()
+            self.js8_expect_entries_table.setCurrentIndex(QModelIndex())
+            del blockers
         self._set_expect_entry_policy_combo_id(0)
         self.js8_expect_entry_allowed_groups_edit.clear()
         self.js8_expect_entry_allowed_callsigns_edit.clear()
@@ -36942,10 +37414,13 @@ class SettingsTab(QWidget):
                     "auto_reply_enabled": self.js8_expect_entry_auto_reply_chk.isChecked(),
                     "unattended_auto_reply_enabled": False,
                 },
+                expected_reference=getattr(self, '_settings_editor_bases', {}).get('expect_entry'),
             )
         except Exception as exc:
             QMessageBox.warning(self, "Expect Entry", f"Could not save entry:\n{exc}")
             return
+        if hasattr(self, '_workspace_drafts'):
+            self._settings_editor_dirty.discard('expect_entry')
         selected_id = int(self._js8_expect_entry_selected_id)
         self._refresh_js8_expect_entries_table()
         for row_idx, row in enumerate(self._js8_expect_entry_rows):
@@ -36959,11 +37434,17 @@ class SettingsTab(QWidget):
         row_id = int(row.get("id", 0) or 0) if row else 0
         if row_id <= 0:
             return
+        if 'expect_entry' in self._settings_editor_dirty:
+            if QMessageBox.question(self, 'Delete record and unfinished edits?',
+                    'Delete this saved record and discard the unfinished values in its editor?',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
         try:
             delete_expect_entry(row_id)
         except Exception as exc:
             QMessageBox.warning(self, "Expect Entry", f"Could not delete entry:\n{exc}")
             return
+        self._settings_editor_dirty.discard('expect_entry')
         self._clear_js8_expect_entry_editor()
         self._refresh_js8_expect_entries_table()
         self._refresh_section_titles()
@@ -37336,7 +37817,7 @@ class SettingsTab(QWidget):
     def _set_varac_guard_access_policy(self, value):
         if not hasattr(self, "varac_guard_access_editor"):
             return
-        selected = bool(str(value or "").strip())
+        selected = value is not None and (bool(value.strip()) if isinstance(value, str) else True)
         self.varac_guard_access_editor.set_policy(value)
         self.varac_guard_access_mode_combo.setCurrentIndex(1 if selected else 0)
         self._update_varac_guard_access_mode()
@@ -37344,7 +37825,7 @@ class SettingsTab(QWidget):
     def _varac_guard_access_policy_json(self):
         if not hasattr(self, "varac_guard_access_mode_combo") or self.varac_guard_access_mode_combo.currentIndex() == 0:
             return ""
-        return json.dumps(self.varac_guard_access_editor.policy(), sort_keys=True, separators=(",", ":"))
+        return self.varac_guard_access_editor.serialized_policy()
 
     def _choose_varac_guard_quarantine_dir(self):
         start = (
@@ -37352,7 +37833,7 @@ class SettingsTab(QWidget):
             if hasattr(self, "varac_guard_quarantine_dir_edit")
             else ""
         )
-        fn = QFileDialog.getExistingDirectory(self, "Select BBS Access Guard quarantine directory", start)
+        fn = QFileDialog.getExistingDirectory(self, "Select File RX Guard quarantine directory", start)
         if not fn:
             return
         self.varac_guard_quarantine_dir_edit.setText(fn)
@@ -37483,8 +37964,6 @@ class SettingsTab(QWidget):
         cb = QApplication.clipboard()
         cb.setText(txt)
         QMessageBox.information(self, "Copied", f"Copied to clipboard:\n{txt}")
-        self._settings_dirty = False
-        self._set_save_button_state("success")
 
     def _refresh_fldigi_checkin_file_labels(self) -> None:
         base = self.fldigi_checkin_dir_edit.text().strip()

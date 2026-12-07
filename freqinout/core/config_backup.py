@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import json
 import shutil
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Sequence, Tuple
 
 from freqinout.core.config_paths import get_config_dir
+
+
+def database_backup_root(db_path: Path) -> Path:
+    """Keep owner backups outside a profile's config tree and its cold copies."""
+    parent = Path(db_path).resolve().parent
+    profile = parent.parent if parent.name == "config" else parent
+    return profile / "backups"
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,40 @@ def create_config_backup(
         items=tuple(items),
         manifest_path=str(backup_dir / "manifest.json"),
     )
+    _write_manifest(result)
+    return result
+
+
+def create_snapshot_config_backup(
+    files: Iterable[tuple[Path, bytes | None, int]], *, reason: str,
+    backup_root: Optional[Path] = None,
+) -> ConfigBackupResult:
+    """Back up exactly a bounded writer snapshot, never re-read its live path.
+
+    ``None`` is an absent target. The native writer must compare that same
+    snapshot before committing, so a racing edit cannot change the rollback base.
+    """
+    base = create_config_backup((), reason=reason, backup_root=backup_root)
+    directory = Path(base.backup_dir)
+    directory.chmod(0o700)
+    used: set[str] = set()
+    items = []
+    for raw_path, data, mode in files:
+        source = Path(raw_path).expanduser()
+        target = directory / _unique_backup_name(source, used)
+        if data is None:
+            items.append(ConfigBackupItem(str(source), "", "missing", "missing", "Path did not exist in reviewed snapshot."))
+            continue
+        try:
+            with target.open("xb") as stream:
+                stream.write(data)
+                stream.flush()
+                target.chmod(mode)
+                os.fsync(stream.fileno())
+            items.append(ConfigBackupItem(str(source), str(target), "file", "backed_up"))
+        except OSError as exc:
+            items.append(ConfigBackupItem(str(source), str(target), "file", "failed", str(exc)))
+    result = replace(base, items=tuple(items))
     _write_manifest(result)
     return result
 

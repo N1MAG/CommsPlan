@@ -7,6 +7,10 @@ __pycache__/
 # Virtual environments
 venv/
 .venv/
+.venv.prior-qt-*/
+.venv.failed-qt-*/
+.qt-runtime/
+.commsplan-install.lock
 env/
 .env/
 

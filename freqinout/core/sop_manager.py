@@ -4638,88 +4638,14 @@ class SOPManager:
             "profile": profile,
         }
 
-    def import_profile_json(self, payload: Dict[str, Any]) -> int:
-        profile = payload.get("profile")
-        if not isinstance(profile, dict):
-            raise ValueError("Invalid SOP import: missing profile object")
+    def import_profile_json(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Save a separately identified inactive draft; never replace a category.
 
-        imported = dict(profile)
-        imported.pop("id", None)
-        imported["category"] = self._normalize_category(imported.get("category"))
-        actions = imported.pop("actions", [])
-        schedule_layer = imported.pop("schedule_layer", [])
-        name = (imported.get("name") or "Imported SOP").strip()
-
-        existing_names = {p.get("name", "").lower() for p in self.list_profiles()}
-        base = name
-        suffix = 1
-        while name.lower() in existing_names:
-            suffix += 1
-            name = f"{base} ({suffix})"
-        imported["name"] = name
-        try:
-            imported["priority"] = int(imported.get("priority") or 100)
-        except Exception:
-            imported["priority"] = 100
-
-        normalized_actions: List[Dict[str, Any]] = []
-        if isinstance(actions, list):
-            for idx, a in enumerate(actions):
-                if not isinstance(a, dict):
-                    continue
-                normalized_actions.append(
-                    {
-                        "group_name": (a.get("group_name") or "").strip().upper(),
-                        "condition_levels": self._normalize_condition_levels(a.get("condition_levels")),
-                        "band": (a.get("band") or "").strip().upper(),
-                        "frequency": (a.get("frequency") or "").strip(),
-                        "operating_group_frequency_key": str(a.get("operating_group_frequency_key") or "").strip(),
-                        "software": (a.get("software") or "").strip(),
-                        "mode": str(a.get("mode") or "").strip().upper(),
-                        "action_key": (a.get("action_key") or "").strip(),
-                        "action_label": (a.get("action_label") or "").strip(),
-                        "enabled": bool(a.get("enabled", True)),
-                        "daily_start_utc": self._normalize_hhmm(a.get("daily_start_utc") or "00:00"),
-                        "daily_end_utc": self._normalize_hhmm(a.get("daily_end_utc") or "23:59"),
-                        "duration_minutes": int(a.get("duration_minutes") or 60),
-                        "interval_hours": int(a.get("interval_hours") or 3),
-                        "interval_minutes": int(a.get("interval_minutes") or (int(a.get("interval_hours") or 3) * 60)),
-                        "interval_phase_minutes": int(a.get("interval_phase_minutes") or 0),
-                        "conflict_policy": self._normalize_conflict_policy(a.get("conflict_policy")),
-                        "daily_conflict_summary": str(a.get("daily_conflict_summary") or "").strip(),
-                        "net_conflict_summary": str(a.get("net_conflict_summary") or "").strip(),
-                        "schedule_applied": bool(a.get("schedule_applied", True)),
-                        "description": (a.get("description") or "").strip(),
-                        "contact_rule": (a.get("contact_rule") or "none").strip(),
-                        "contact_target": (a.get("contact_target") or "").strip().upper(),
-                        "sort_order": int(a.get("sort_order") if a.get("sort_order") is not None else idx),
-                    }
-                )
-        normalized_layers: List[Dict[str, Any]] = []
-        if isinstance(schedule_layer, list):
-            for idx, row in enumerate(schedule_layer):
-                if not isinstance(row, dict):
-                    continue
-                normalized_layers.append(
-                    {
-                        "day_utc": self._normalize_day_utc(row.get("day_utc")),
-                        "recurrence": self._normalize_recurrence(row.get("recurrence")),
-                        "biweekly_offset_weeks": int(row.get("biweekly_offset_weeks") or 0),
-                        "month_weeks": self._normalize_month_weeks(row.get("month_weeks")),
-                        "condition_levels": self._normalize_condition_levels(row.get("condition_levels")),
-                        "group_name": str(row.get("group_name") or "").strip().upper(),
-                        "band": str(row.get("band") or "").strip().upper(),
-                        "mode": str(row.get("mode") or "").strip().upper(),
-                        "vfo": str(row.get("vfo") or "").strip().upper(),
-                        "frequency": self._normalize_frequency(row.get("frequency")),
-                        "operating_group_frequency_key": str(row.get("operating_group_frequency_key") or "").strip(),
-                        "start_utc": self._normalize_hhmm(row.get("start_utc")),
-                        "end_utc": self._normalize_hhmm(row.get("end_utc")),
-                        "enabled": bool(row.get("enabled", True)),
-                        "sort_order": int(row.get("sort_order") if row.get("sort_order") is not None else idx),
-                    }
-                )
-        return self.save_profile(imported, normalized_actions, normalized_layers)
+        The return value is a staging receipt, not a live numeric profile ID.
+        Callers must explicitly reopen the draft and review local bindings.
+        """
+        from freqinout.core.sop_import_service import preview_import, commit_import
+        return commit_import(self.db_path, preview_import(payload))
 
     @staticmethod
     def dumps_json(payload: Dict[str, Any]) -> str:

@@ -10,7 +10,8 @@ from freqinout.core.software_identity_bundle import build_guided_identity_record
 from freqinout.core.operator_application_configuration import (
     application_issues, load_operator_application_context, save_operator_application, LINKS,
     validate_js8_native_profile_claims,
-    launch_configuration_token,
+    APPLICATION_LAUNCH_NAMES, launch_configuration_token, scoped_launch_token,
+    verify_application_save_context,
 )
 
 RADIO_FIELDS = frozenset(('name','radio_catalog_id','radio_manufacturer','radio_model','device_class','control_backend','flrig_host','flrig_port',
@@ -20,6 +21,60 @@ RADIO_FIELDS = frozenset(('name','radio_catalog_id','radio_manufacturer','radio_
     'sdr_verification_state','sdr_verification_json',
     'use_flrig','use_fldigi','use_flmsg','use_flamp','use_js8call','use_varac','use_js8spotter',
     'use_external_js8spotter','use_commstat'))
+
+RIGCTLD_ENDPOINT_FIELDS = ('control_backend', 'rig_host', 'rig_port')
+RIGCTLD_DEFAULT_HOST = '127.0.0.1'
+RIGCTLD_DEFAULT_PORT = 4532
+
+RADIO_APPLICATION_OWNERS = {
+    'use_js8call': 'js8call', 'use_varac': 'varac',
+    'use_flrig': 'fast_light', 'use_fldigi': 'fast_light',
+    'use_flmsg': 'fast_light', 'use_flamp': 'fast_light',
+    'use_js8spotter': 'fio_spotter', 'use_external_js8spotter': 'external_js8spotter',
+    'use_commstat': 'commstat',
+}
+RADIO_APPLICATION_LAUNCH_NAMES = {
+    **APPLICATION_LAUNCH_NAMES,
+    'fio_spotter': {'FIO Spotter'},
+    'external_js8spotter': {'JS8Spotter'},
+    'commstat': {'CommStat'},
+    'sdrpp': {'SDR++'},
+}
+
+
+def _radio_application_scopes(store, profile, launch_bundle, families):
+    records = store.list_radio_software_identity_records(int(profile['id']))
+    return {
+        family: [
+            profile.get(LINKS.get(family, '')),
+            sorted(record.fingerprint for record in records if record.family_key == family),
+            scoped_launch_token(launch_bundle, RADIO_APPLICATION_LAUNCH_NAMES[family]),
+        ]
+        for family in families
+    }
+
+
+def rigctld_endpoint_issues(values):
+    issues = {}
+    if not str(values.get('rig_host') or '').strip():
+        issues['rig_host'] = 'Enter the RigCtlD host.'
+    port = str(values.get('rig_port') or '').strip()
+    if not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
+        issues['rig_port'] = 'Enter the RigCtlD port as a whole number from 1 to 65535.'
+    return issues
+
+
+def reviewed_rigctld_endpoint(values):
+    issues = rigctld_endpoint_issues(values)
+    if issues:
+        raise ValueError(' '.join(issues.values()))
+    return {'control_backend': 'rigctld', 'rig_host': str(values['rig_host']).strip(),
+            'rig_port': int(values['rig_port'])}
+
+
+def verify_rigctld_endpoint(saved, values):
+    if any(saved.get(key) != values[key] for key in RIGCTLD_ENDPOINT_FIELDS):
+        raise ValueError('Saved RigCtlD endpoint did not match the reviewed values.')
 
 
 def receiver_launch_selection(bundle):
@@ -89,17 +144,44 @@ def load_operator_radio_context(store, radio_id=None):
         profile['_launch_snapshot'] = launch_configuration_token(launch_bundle) if radio_id else {}
         profile['_receiver_launch'] = receiver_launch_selection(launch_bundle)
         profile['_identity_generation'] = store.radio_software_identity_generation(int(radio_id)) if radio_id else 0
+        if radio_id:
+            profile['_application_scopes'] = _radio_application_scopes(
+                store, profile, launch_bundle, RADIO_APPLICATION_LAUNCH_NAMES
+            )
         scope = f'radio:{radio_id or "new"}'
         response = dict(profile=profile,application_seeds=apps,operating_profiles=store.list_operating_profiles(),
                         schedule_plans=store.list_frequency_plans(),unfinished=load_unfinished_configuration(store,scope))
     return response
 
 
+def retain_operator_radio(store, payload):
+    """Retain exact unfinished radio/child values, without save normalization."""
+    context_fields = {'id', *LINKS.values(), '_operating_profile_id', '_schedule_plan_id',
+                      '_identity_generation', '_launch_snapshot', '_receiver_launch', '_application_scopes'}
+    base = {key: deepcopy(value) for key, value in dict(payload.get('base') or {}).items()
+            if key in RADIO_FIELDS or key in context_fields}
+    radio_id = int(base.get('id') or 0)
+    session = ConfigEditSession(base, draft_revision=payload['operator_draft_revision'])
+    session.session_id = payload['operator_session_id']
+    session.recovered_from = payload.get('operator_recovered_from')
+    raw = dict(payload.get('values') or {})
+    session.values = {**deepcopy(base), **{key: deepcopy(value) for key, value in raw.items()
+                      if key in RADIO_FIELDS or key == '__edited_fields__'}}
+    session.values['_application_drafts'] = deepcopy(dict(payload.get('application_drafts') or {}))
+    session.values['_operating_profile_id'] = payload.get('operating_profile_id', base.get('_operating_profile_id'))
+    if payload.get('receiver_launch') is not None:
+        session.values['_receiver_launch'] = deepcopy(payload['receiver_launch'])
+    def verify_owner(conn):
+        if radio_id and not conn.execute('SELECT id FROM device_profiles WHERE id=?', (radio_id,)).fetchone():
+            raise ConfigurationConflict('The radio for this draft was removed. Keep this editor open.')
+    return retain_configuration_edit(store, f'radio:{radio_id or "new"}', session.snapshot(), verify_owner=verify_owner)
+
+
 def save_operator_radio(store,payload):
     # Runtime BBS/vault snapshots are not radio editor fields. Duplicating them
     # in base/proposed can exhaust the bounded unfinished-edit envelope.
     context_fields = {'id', *LINKS.values(), '_operating_profile_id', '_schedule_plan_id',
-                      '_identity_generation', '_launch_snapshot', '_receiver_launch'}
+                      '_identity_generation', '_launch_snapshot', '_receiver_launch', '_application_scopes'}
     base = {key: deepcopy(value) for key, value in dict(payload.get('base') or {}).items()
             if key in RADIO_FIELDS or key in context_fields}
     if base.get('id') and '_launch_snapshot' in base:
@@ -118,6 +200,10 @@ def save_operator_radio(store,payload):
         proposed['sdr_verification_json'] = _coerce_json_object_text(proposed['sdr_verification_json'])
     for field in ('flrig_port','rig_port','sdr_port'):
         if proposed.get(field) not in ('',None):
+            if field == 'rig_port' and proposed.get('control_backend') == 'rigctld':
+                port = str(proposed[field]).strip()
+                if not port.isascii() or not port.isdecimal():
+                    continue
             try:
                 proposed[field] = int(proposed[field])
             except (ValueError,TypeError):
@@ -128,6 +214,13 @@ def save_operator_radio(store,payload):
                 proposed[field] = base[field]
             else:
                 proposed.pop(field,None)
+    edited_fields = proposed.get('__edited_fields__', ())
+    reviews_rigctld = proposed.get('control_backend') == 'rigctld' and (
+        not radio_id or any(key in edited_fields or proposed.get(key) != base.get(key)
+                            for key in RIGCTLD_ENDPOINT_FIELDS)
+    )
+    if reviews_rigctld:
+        proposed['rig_host'] = str(proposed.get('rig_host') or '').strip()
     band_raw = str(proposed.get('antenna_supported_bands') or '')
     band_tokens = list(dict.fromkeys(normalize_supported_band(item) for item in band_raw.split(',') if item.strip()))
     invalid_bands = [band for band in band_tokens if band not in COMMON_AMATEUR_BANDS] if band_raw != str(base.get('antenna_supported_bands') or '') else []
@@ -142,11 +235,14 @@ def save_operator_radio(store,payload):
     if selection is not None:
         proposed['_receiver_launch'] = deepcopy(selection)
     drafts = deepcopy(dict(payload.get('application_drafts') or {}))
-    if (proposed.get('control_backend') == 'flrig' and proposed.get('use_flrig')
+    implicit_flrig_draft = (
+        proposed.get('control_backend') == 'flrig' and proposed.get('use_flrig')
             and not proposed.get('fast_light_config_id') and 'fast_light' not in drafts
             and (radio_id is None or proposed.get('control_backend') != base.get('control_backend')
                  or proposed.get('use_flrig') != base.get('use_flrig'))
-            and not any(proposed.get(f'use_{name}') for name in ('fldigi', 'flmsg', 'flamp'))):
+            and not any(proposed.get(f'use_{name}') for name in ('fldigi', 'flmsg', 'flamp'))
+    )
+    if implicit_flrig_draft:
         # The Radio page already reviewed this control endpoint. FLRig may be
         # operator-started without an executable/launcher or a sibling app.
         drafts['fast_light'] = {'operator_base_values': {}, 'operator_values': {
@@ -157,9 +253,26 @@ def save_operator_radio(store,payload):
             'settings_identity_mode': 'default'}}
     base['_application_drafts'] = {}
     proposed['_application_drafts'] = drafts
+    reviewed_radio_fields = {
+        key for key in RADIO_FIELDS if key in proposed and (key not in base or proposed[key] != base[key])
+    }
     scope = f'radio:{radio_id or "new"}'
     envelope = load_unfinished_configuration(store,scope)
-    session = ConfigEditSession(base,draft_revision=envelope['revision'],watch_fields=('_identity_generation','_launch_snapshot'))
+    watch_fields = ()
+    legacy_nested = any(draft.get('operator_identity_snapshot') is None
+                        for family, draft in drafts.items() if family != 'fast_light' or not implicit_flrig_draft)
+    app_scopes = {RADIO_APPLICATION_OWNERS[key] for key in reviewed_radio_fields if key in RADIO_APPLICATION_OWNERS}
+    if implicit_flrig_draft:
+        app_scopes.add('fast_light')
+    if selection is not None:
+        app_scopes.add('sdrpp')
+    if legacy_nested or (app_scopes and '_application_scopes' not in base):
+        watch_fields = ('_identity_generation', '_launch_snapshot')
+    if selection is not None:
+        watch_fields += ('device_class',)
+    if reviews_rigctld:
+        watch_fields += RIGCTLD_ENDPOINT_FIELDS
+    session = ConfigEditSession(base,draft_revision=envelope['revision'],watch_fields=watch_fields)
     session.session_id = str(payload.get('operator_session_id') or uuid4().hex)
     session.recovered_from = payload.get('operator_recovered_from')
     replacement = payload.get('replace_saved_draft')
@@ -186,6 +299,14 @@ def save_operator_radio(store,payload):
         current = store.get_device_profile(radio_id)
         if not current:
             raise ConfigurationConflict('The radio was removed; retain this draft and review the target.')
+        for family, draft in drafts.items():
+            if draft.get('operator_identity_snapshot') is not None:
+                verify_application_save_context(store, current, family, draft)
+        launch_bundle = store.get_radio_launch_bundle(radio_id)
+        if app_scopes and '_application_scopes' in base:
+            current_scopes = _radio_application_scopes(store, current, launch_bundle, app_scopes)
+            if any(current_scopes[family] != base['_application_scopes'].get(family) for family in app_scopes):
+                raise ConfigurationConflict('The selected application or launch settings changed. Review the saved changes.')
         current['antenna_supported_bands'] = ', '.join(json.loads(current.get('antenna_supported_bands_json') or '[]'))
         assignment=store.get_effective_assignment_for_device(radio_id)
         plan=store.get_effective_assigned_plan_for_device(radio_id)
@@ -193,8 +314,8 @@ def save_operator_radio(store,payload):
                 '_operating_profile_id':int((assignment or {}).get('operating_profile_id') or 0),
                 '_schedule_plan_id':int((plan or {}).get('frequency_plan_id') or 0),
                 '_identity_generation':store.radio_software_identity_generation(radio_id),
-                '_launch_snapshot':launch_configuration_token(store.get_radio_launch_bundle(radio_id)),
-                '_receiver_launch':receiver_launch_selection(store.get_radio_launch_bundle(radio_id))}
+                '_launch_snapshot':launch_configuration_token(launch_bundle),
+                '_receiver_launch':receiver_launch_selection(launch_bundle)}
 
     corrections = []
     def validate(values):
@@ -225,7 +346,12 @@ def save_operator_radio(store,payload):
             issues.append('Observer radios cannot enable VarAC or FLRig transmit control.')
         if not str(values.get('name') or '').strip():
             radio_issue('Enter a radio name.', 'name')
+        if reviews_rigctld:
+            for field, message in rigctld_endpoint_issues(values).items():
+                radio_issue(message, field)
         for field in ('flrig_port','rig_port','sdr_port'):
+            if field == 'rig_port' and (reviews_rigctld or values.get('control_backend') == 'rigctld'):
+                continue
             if values.get(field) not in ('',None):
                 try:
                     if not 1 <= int(values[field]) <= 65535:
@@ -250,7 +376,10 @@ def save_operator_radio(store,payload):
                         issues.append(message)
                         corrections.append({'family':family,'field':None,'message':message})
                 family_corrections = []
-                issues.extend(application_issues(family,draft['operator_values'], corrections=family_corrections))
+                legacy_base = (draft.get('operator_base_values') if base.get(link)
+                               and not draft.get('operator_source_instance_id') else None)
+                issues.extend(application_issues(family, draft['operator_values'],
+                                                 corrections=family_corrections, legacy_base=legacy_base))
                 corrections.extend({'family': family, **item} for item in family_corrections)
             elif selected and not values.get(link) and (radio_id is None or not any(base.get(flag) for flag in (('use_flrig','use_fldigi','use_flmsg','use_flamp') if family == 'fast_light' else ('use_js8call',) if family == 'js8call' else ('use_varac',)))):
                 issues.append(f'Choose Edit {family.replace("_"," ")} to enter its application settings.')
@@ -258,7 +387,7 @@ def save_operator_radio(store,payload):
 
     def publish(conn,values):
         nonlocal saved_profile,published,radio_id
-        changes={key:value for key,value in values.items() if key in RADIO_FIELDS and (key not in base or value != base[key])}
+        changes = {key: values[key] for key in reviewed_radio_fields}
         # Save only reviewed fields; resolved app proxies and startup/model
         # snapshots must not replay into typed radio/app columns.
         if radio_id:
@@ -271,23 +400,22 @@ def save_operator_radio(store,payload):
         radio_id=int(saved_profile['id'])
         old_model=int(base.get('_operating_profile_id') or 0)
         model=int(values['_operating_profile_id'])
-        if model != old_model:
+        model_changed = proposed['_operating_profile_id'] != old_model
+        if model_changed:
             if model:
                 store.set_device_operating_profile(radio_id,model)
             else:
                 conn.execute("UPDATE operating_profile_assignments SET assignment_state='superseded' WHERE device_profile_id=? AND assignment_state IN ('active','temporary_override')",(radio_id,))
-        old_plan=int(base.get('_schedule_plan_id') or 0)
         plan=int(values['_schedule_plan_id'])
         # Radio configuration preserves the current plan. Plan Builder owns the
         # reviewed assignment transaction, including unassignment and swaps.
         for family,draft in drafts.items():
             request={**draft,'radio_id':radio_id,'family_key':family}
-            # Other family writes in this one outer transaction increment the
-            # set generation. The outer edit's watch already fenced all of it.
+            # The outer transaction checked the original app context before
+            # writing. Earlier family writes can now advance the generation
+            # or the master launch switch, so use the current inner context.
             request['expected_identity_generation']=store.radio_software_identity_generation(radio_id)
-            # The complete outer launch snapshot was compared under this write
-            # transaction before any family wrote. Earlier siblings legitimately
-            # change it, so use that now-current inner snapshot without dropping CAS.
+            request.pop('operator_identity_snapshot', None)
             request['operator_launch_snapshot'] = launch_configuration_token(store.get_radio_launch_bundle(radio_id))
             result=save_operator_application(store,request)
             if result.state != 'saved':
@@ -352,9 +480,11 @@ def save_operator_radio(store,payload):
                                   enable_startup=bool(selection.get('startup') and not (base.get('_receiver_launch') or {}).get('startup')))
         # A radio save never opts into scheduling. Material changes revoke its
         # intent; the separate Review & enable transaction owns reenabling.
-        if (set(changes) - {'id','name','notes','radio_catalog_id','radio_manufacturer','radio_model'}) or drafts or model != old_model or plan != old_plan:
+        if (set(changes) - {'id','name','notes','radio_catalog_id','radio_manufacturer','radio_model'}) or drafts or model_changed:
             conn.execute('UPDATE device_profiles SET scheduler_enabled=0 WHERE id=?',(radio_id,))
         saved_profile=store.get_device_profile(radio_id)
+        if reviews_rigctld:
+            verify_rigctld_endpoint(saved_profile, values)
         saved_profile['antenna_supported_bands'] = ', '.join(json.loads(saved_profile.get('antenna_supported_bands_json') or '[]'))
         actual_model=store.get_effective_assignment_for_device(radio_id)
         actual_plan=store.get_effective_assigned_plan_for_device(radio_id)

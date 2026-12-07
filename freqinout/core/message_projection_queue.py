@@ -18,6 +18,11 @@ from freqinout.core.sqlite_utils import connect_sqlite_readonly, connect_sqlite_
 
 
 _SOURCE_TRIGGER_SPECS = {
+    "local_operator_reports": {
+        "family": "local_report", "kind": "local_ncs_report", "source_id": "'local_ncs:reports'",
+        "key": "CAST({row}.id AS TEXT)", "version": "COALESCE({row}.updated_utc,{row}.created_utc)",
+        "required": ("id", "created_utc", "updated_utc", "source_app", "source_kind"),
+    },
     "js8_messages": {
         "family": "js8",
         "kind": "js8_message",
@@ -188,11 +193,19 @@ def ensure_source_dirty_triggers(conn: sqlite3.Connection) -> tuple[str, ...]:
             source_expr = str(spec["source_id"]).format(row=row_name)
             version_expr = str(spec["version"]).format(row=row_name)
             trigger_name = f"trg_mip_dirty_{table}_{operation}"
+            guard = ""
+            if table == 'local_operator_reports':
+                names = ('OLD', 'NEW') if operation == 'update' else (row_name,)
+                guard = 'WHEN ' + ' OR '.join(
+                    f"({name}.source_app='Local NCS' AND LOWER(TRIM(COALESCE({name}.source_kind,'')))!='intelligence_entry')"
+                    for name in names)
+
             # Ingest workers also call this assurance. Recreating unchanged
             # triggers changes schema_version and can starve concurrent schedule
             # loads even though no schedule input changed.
             definition = f"""CREATE TRIGGER {trigger_name}
                 AFTER {operation.upper()} ON {table}
+                {guard}
                 BEGIN
                     INSERT INTO message_projection_dirty (
                         dirty_key, source_id, source_family, external_kind,

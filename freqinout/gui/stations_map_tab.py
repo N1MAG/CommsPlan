@@ -57,6 +57,8 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QTextBrowser,
     QTabWidget,
+    QProgressBar,
+    QStyleFactory,
 )
 from freqinout.core.config_paths import get_config_dir
 from freqinout.core.sqlite_utils import connect_sqlite_readonly
@@ -99,7 +101,7 @@ from freqinout.core.js8_log_link_indexer import JS8LogLinkIndexer
 from freqinout.core.js8_runtime_ingest import ingest_js8_links_for_runtime_sources
 from freqinout.core.js8_source_context import resolve_js8_source_context
 from freqinout.core.plan_context_service import PlanContextService
-from freqinout.core.propagation_service import PropagationService
+from freqinout.core.propagation_service import PropagationService, propagation_service_for_profile
 from freqinout.core.sitrep_metadata import source_family_key, source_family_label, source_short_label, transport_label
 from freqinout.core.message_inbox_filters import looks_like_callsign_text
 from freqinout.core.message_search_values import searchable_text_values
@@ -1016,12 +1018,19 @@ class StationsMapTab(QWidget):
             "context": {},
         }
         self._background_ingest_controller = None
+        self._map_link_refresh_lane = None
+        self._map_link_refresh_context = None
         self._js8_net_started = False
         self._map_initialized = False
         self._pending_map_payload: Optional[Dict[str, object]] = None
         self._last_map_payload_sig: Optional[str] = None
         self._map_read_lane = None
         self._map_read_inflight = False
+        self._map_background_refresh_pending = False
+        self._map_transient_failures = 0
+        self._map_recovery_timer = QTimer(self)
+        self._map_recovery_timer.setSingleShot(True)
+        self._map_recovery_timer.timeout.connect(self._retry_transient_map_read)
         self._map_inspector_lane = None
         self._map_inspector_generation = 0
         self._map_read_cache_revision = 0
@@ -1048,6 +1057,11 @@ class StationsMapTab(QWidget):
         self._render_requested_during_load: bool = False
         self._render_requested_during_load_level: int = 0
         self._map_runtime_state: str = "cold"
+        self._map_awaiting_presentation = None
+        self._map_pending_presentation = None
+        self._map_presented_signature = None
+        self._map_presented_renderer = None
+        self._map_presented_at = ""
         self._map_runtime_detail: str = "Map has not been opened yet."
         self._map_last_error: str = ""
         self._map_last_event_ts: float = 0.0
@@ -1107,14 +1121,8 @@ class StationsMapTab(QWidget):
         self._map_support_layout: Optional[QHBoxLayout] = None
         self._controls_top_spacer: Optional[QWidget] = None
         self._map_filter_bar: Optional[QWidget] = None
-        base = Path(__file__).resolve().parents[2]
-        self._prop_service = PropagationService(
-            default_profiles=PROP_DEFAULT_PROFILES,
-            profiles_path=base / "config" / "propagation" / "prop_profiles.json",
-            climatology_db_path=base / "config" / "propagation" / "prop_climatology.db",
-            outcome_db_path=get_config_dir() / "config" / "freqinout_nets.db",
-            db_index_mode="floor5",
-        )
+        self._prop_service = propagation_service_for_profile(
+            default_profiles=PROP_DEFAULT_PROFILES, config_dir=get_config_dir() / 'config')
         self._presence_weights_cache: Optional[Dict[str, Dict]] = None
         self._presence_weights_ts: float = 0.0
         self._query_cache: Dict[tuple, tuple[float, Any]] = {}
@@ -1422,6 +1430,17 @@ class StationsMapTab(QWidget):
         ttl_sec: float,
         force: bool = False,
     ):
+        # A retained cache may share raw data, but not a prior time-window result.
+        as_of = getattr(self, "_map_as_of_ts", None)
+        if as_of is not None:
+            if cache_name in {"prop_region_scores", "prop_state_scores", "prop_rollup_summary"}:
+                issue = datetime.datetime.fromtimestamp(as_of, datetime.timezone.utc)
+                cache_key = (cache_key, issue.year, issue.month)
+            else:
+                cache_key = (cache_key, as_of)
+        # Filters and exact asOf windows cannot accumulate retained snapshots.
+        while len(self._map_query_cache) >= 200:
+            self._map_query_cache.pop(next(iter(self._map_query_cache)))
         if force or ttl_sec <= 0:
             value = loader()
             try:
@@ -1495,6 +1514,10 @@ class StationsMapTab(QWidget):
 
     def _set_map_runtime_state(self, state: str, detail: str = "", *, error: str = "") -> None:
         normalized = str(state or "cold").strip().lower() or "cold"
+        if normalized == "degraded":
+            self._map_awaiting_presentation = None
+        elif normalized == "ready" and getattr(self, "_map_awaiting_presentation", None):
+            normalized, detail = "loading", "Presenting the updated map…"
         self._map_runtime_state = normalized
         self._map_runtime_detail = str(detail or "").strip()
         self._map_last_error = str(error or "").strip()
@@ -1549,9 +1572,26 @@ class StationsMapTab(QWidget):
     def _request_map_refresh(self, *, level: str = "medium", reason: str = "", preserve_view: object = True) -> None:
         if getattr(self, "_is_shutting_down", False):
             return
+        if reason == "schedule" and (getattr(self, "_map_read_inflight", False)
+                                     or getattr(self, "_map_transient_failures", 0)):
+            # Background ingest can change evidence while a coherent read is
+            # running. Let that read publish, then capture one newest snapshot.
+            # Never treat an unchanged scheduler frequency as unchanged data.
+            self._map_background_refresh_pending = True
+            return
+        if reason not in {"schedule", "transient_retry"}:
+            self._map_link_input_revision = getattr(self, "_map_link_input_revision", 0) + 1
+            self._reset_map_read_recovery()
+            self._map_background_refresh_pending = False
         # Invalidate at input change, before the coalescing timer can fire.
         self._map_payload_generation = getattr(self, "_map_payload_generation", 0) + 1
+        self._map_awaiting_presentation = None
         self._map_inspector_generation = getattr(self, "_map_inspector_generation", 0) + 1
+        if getattr(self, "_map_link_rebuild_pending", False):
+            # A forced rebuild replaces derived rows. Keep the coherent scene;
+            # newer inputs above still invalidate reads and apply on completion.
+            self._map_dirty = True
+            return
         requested_rank = self._refresh_level_rank(level)
         if not getattr(self, "_app_active", True):
             self._map_dirty = True
@@ -1660,7 +1700,10 @@ class StationsMapTab(QWidget):
                 exc=exc,
             )
             return
-        if not getattr(self, "_map_read_inflight", False) and not self._map_page_loading and self._map_runtime_state != "degraded":
+        if (not getattr(self, "_map_read_inflight", False) and not self._map_page_loading
+                and not getattr(self, "_map_awaiting_presentation", None)
+                and not getattr(self, "_map_link_rebuild_pending", False)
+                and self._map_runtime_state != "degraded"):
             link_detail = str(getattr(self, "_map_link_status_detail", "") or "").strip()
             detail = self._map_ready_detail_text()
             if link_detail:
@@ -1692,6 +1735,56 @@ class StationsMapTab(QWidget):
         self._set_map_runtime_state("degraded", detail, error=error_text)
         self._emit_map_event("degraded", reason=reason, error=error_text or detail)
 
+    def _reset_map_read_recovery(self) -> None:
+        self._map_transient_failures = 0
+        timer = getattr(self, "_map_recovery_timer", None)
+        if timer is not None:
+            timer.stop()
+
+    def _pause_map_read_recovery(self) -> None:
+        if getattr(self, "_map_transient_failures", 0):
+            self._map_dirty = True
+        timer = getattr(self, "_map_recovery_timer", None)
+        if timer is not None:
+            timer.stop()
+
+    def _retry_transient_map_read(self) -> None:
+        if (self._is_shutting_down or not self._map_visible or not self._app_active):
+            self._map_dirty = True
+            return
+        if not 0 < getattr(self, "_map_transient_failures", 0) < 3:
+            return
+        self._map_background_refresh_pending = False
+        self._request_map_refresh(level="medium", reason="transient_retry", preserve_view=True)
+
+    def _handle_transient_map_read_failure(self, result) -> bool:
+        if getattr(result, "error_kind", "") not in {"timeout", "busy"}:
+            return False
+        failures = self._map_transient_failures = getattr(self, "_map_transient_failures", 0) + 1
+        if failures >= 3:
+            return False
+        if not self._map_visible or not self._app_active:
+            self._map_dirty = True
+            return True
+        detail = "Map update delayed; retrying automatically."
+        if self._map_initialized:
+            detail += " The last valid map remains available."
+        self._set_map_runtime_state("warming", detail)
+        delay = (2000, 5000)[failures - 1]
+        self._map_recovery_timer.start(delay)
+        self._emit_map_event("data_snapshot_retry", attempt=failures, delay_ms=delay,
+                             error_kind=result.error_kind)
+        return True
+
+    def _flush_background_map_refresh(self) -> None:
+        if not getattr(self, "_map_background_refresh_pending", False):
+            return
+        self._map_background_refresh_pending = False
+        if self._is_shutting_down or not self._map_visible or not self._app_active:
+            self._map_dirty = True
+            return
+        self._request_map_refresh(level="medium", reason="schedule", preserve_view=True)
+
     def _retry_map_render(self) -> None:
         self._emit_map_event("retry_requested")
         self._request_map_refresh(level="full", reason="retry", preserve_view=True)
@@ -1709,6 +1802,8 @@ class StationsMapTab(QWidget):
             f"Links: {int(self._map_link_count)}",
             f"Renderer Loading: {'Yes' if self._map_page_loading else 'No'}",
             f"Native Renderer Ready: {'Yes' if self._map_initialized else 'No'}",
+            f"View presented: {getattr(self, '_map_presented_at', '') or 'Not yet'}",
+            f"Traffic as of: {(getattr(self, '_map_presented_context', {}) or {}).get('as_of_utc', '')}",
         ]
         sections = [
             (
@@ -1739,14 +1834,12 @@ class StationsMapTab(QWidget):
         if card is None:
             return
         ready = self._map_runtime_state == "ready"
-        # Once a usable map is on screen, background refresh feedback stays in
-        # the compact strip so the native viewport never shifts during updates.
-        routine_busy = bool(
-            self._map_runtime_state in {"loading", "warming"}
-            and getattr(self, "_map_initialized", False)
-            and getattr(self, "_map_load_ok", False)
-        )
-        compact = ready or routine_busy
+        # Initial and subsequent updates share one compact, stable status row.
+        busy = self._map_runtime_state in {"loading", "warming"}
+        compact = ready or busy
+        progress = getattr(self, "_map_refresh_progress", None)
+        if progress is not None:
+            progress.setVisible(busy and getattr(self, "_map_visible", False) and getattr(self, "_app_active", True))
         label = getattr(self, "_map_support_label", None)
         if label is not None:
             text = self._map_runtime_detail or "Map is standing by."
@@ -1758,7 +1851,11 @@ class StationsMapTab(QWidget):
                     f"{int(getattr(self, '_map_link_count', 0) or 0)} links.{suffix}"
                 )
             else:
-                label.setText(f"Map Status: {self._map_runtime_state.title()}. {text}")
+                if busy:
+                    label.setText("Updating map… " + (
+                        "showing previous view." if getattr(self, "_map_presented_signature", None) is not None else "building the first view."))
+                else:
+                    label.setText(f"Map Status: {self._map_runtime_state.title()}. {text}")
             if ready and getattr(self, "_current_map_mode_key", lambda: "all")() == "mesh_nodes":
                 summary = getattr(self, "_mesh_map_summary", {})
                 label.setText(
@@ -1766,6 +1863,8 @@ class StationsMapTab(QWidget):
                     f"{int(getattr(self, '_map_link_count', 0) or 0)} paths · "
                     f"{summary.get('unlocated_nodes', 0)} unlocated · {summary.get('excluded_nodes', 0)} excluded"
                 )
+            if ready and getattr(self, "_map_presented_at", ""):
+                label.setText(f"Updated {self._map_presented_at} · " + label.text())
             label.setToolTip(self._map_support_summary())
         support_layout = getattr(self, "_map_support_layout", None)
         if support_layout is not None:
@@ -1773,6 +1872,12 @@ class StationsMapTab(QWidget):
                 support_layout.setContentsMargins(8, 3, 8, 3)
             else:
                 support_layout.setContentsMargins(10, 8, 10, 8)
+        displayed = getattr(self, "_map_displayed_context", {}) or {}
+        if label is not None and displayed and not busy and not getattr(self, "_map_presented_at", ""):
+            mode = str(displayed.get("mode") or "all").replace("_", " ")
+            mode = {"hf": "Traffic", "reports": "Traffic", "regional": "Regional Intel", "all": "Stations"}.get(mode, mode)
+            as_of = str(displayed.get("as_of_utc") or "").replace("T", " ")[:16]
+            label.setText(f"Showing {mode} · as of {as_of} UTC · " + label.text())
         compact_height = 34
         try:
             compact_height = max(compact_height, int(self.fontMetrics().height()) + 14)
@@ -1871,6 +1976,12 @@ class StationsMapTab(QWidget):
         if self._map_visible == is_visible:
             return
         self._map_visible = is_visible
+        if not is_visible:
+            if getattr(self, "_map_awaiting_presentation", None):
+                self._map_dirty = True
+            self._map_awaiting_presentation = None
+        StationsMapTab._update_map_support_card(self)
+        self._map_link_input_revision = getattr(self, "_map_link_input_revision", 0) + 1
         references = getattr(self,"_license_reference_presenter",None)
         if references is not None:
             references.set_active(self._map_visible and self._app_active)
@@ -1878,6 +1989,7 @@ class StationsMapTab(QWidget):
         if not is_visible and geography_lane is not None:
             geography_lane.invalidate()
         if not self._map_visible:
+            StationsMapTab._pause_map_read_recovery(self)
             if self._js8_timer is not None:
                 self._js8_timer.stop()
             return
@@ -1906,6 +2018,11 @@ class StationsMapTab(QWidget):
 
     def set_app_active(self, active: bool) -> None:
         self._app_active = bool(active)
+        if not active:
+            if getattr(self, "_map_awaiting_presentation", None):
+                self._map_dirty = True
+            self._map_awaiting_presentation = None
+        StationsMapTab._update_map_support_card(self)
         references = getattr(self,"_license_reference_presenter",None)
         if references is not None:
             references.set_active(self._map_visible and self._app_active)
@@ -1913,6 +2030,7 @@ class StationsMapTab(QWidget):
         if renderer is not None:
             renderer.set_map_visible(self._map_visible)
         if not self._app_active:
+            StationsMapTab._pause_map_read_recovery(self)
             if self._js8_timer is not None:
                 self._js8_timer.stop()
             self._emit_map_event("ui_paused_inactive")
@@ -2107,6 +2225,8 @@ class StationsMapTab(QWidget):
         """
         if getattr(self, "_is_shutting_down", False):
             return
+        if getattr(self, "_map_link_rebuild_pending", False) and not operator_refresh:
+            return
         if not self._app_active:
             self._map_dirty = True
             self._emit_map_event("ingest_deferred_inactive")
@@ -2116,20 +2236,91 @@ class StationsMapTab(QWidget):
             since = max(self._last_js8_load_ts, self._last_exit_ts)
         elif self._js8_rx_hub and self._js8_rx_hub.is_active():
             since = self._last_js8_load_ts
-        use_background = not bool(operator_refresh)
-        if use_background and self._request_background_ingest("js8_links", "varac"):
-            pass
-        else:
-            inserted = self._ingest_js8_logs(
-                since_ts=None if operator_refresh else since,
-                force_rebuild=bool(operator_refresh),
-            )
-            if operator_refresh and inserted > 0:
-                self._widen_recency_for_manual_link_refresh()
+        if operator_refresh or not self._request_background_ingest("js8_links", "varac"):
+            self._start_map_link_refresh(operator_refresh=operator_refresh, since_ts=since)
+        self._schedule_render()
+
+    def _start_map_link_refresh(self, *, operator_refresh: bool, since_ts=None) -> None:
+        from freqinout.core.map_link_refresh import MapLinkRefreshRequest
+        from freqinout.gui.map_link_refresh_lane import MapLinkRefreshLane
+        lane = getattr(self, "_map_link_refresh_lane", None)
+        if lane is None:
+            lane = self._map_link_refresh_lane = MapLinkRefreshLane(self)
+            lane.ready.connect(self._on_map_link_refresh_ready)
+        if lane.busy:
+            return
+        controller = getattr(self._application_window(), "background_ingest", None)
+        settings_path = Path(getattr(self.settings, "db_path", get_config_dir() / "config" / "freqinout.db"))
+        try:
+            stat = settings_path.stat()
+            identity = (stat.st_dev, stat.st_ino)
+        except OSError:
+            button = getattr(self, "_refresh_links_button", None)
+            if button is not None:
+                button.setText("Retry link refresh")
+                button.setToolTip("The active profile is unavailable. Restore it before refreshing links.")
+            return
+        request = MapLinkRefreshRequest(str(settings_path), operator_refresh, since_ts, identity)
+        self._map_link_refresh_owner = (str(settings_path.resolve()), identity)
+        self._map_link_refresh_context = (operator_refresh, self.recency_seconds,
+                                         getattr(self, "_map_link_input_revision", 0))
+        if not lane.request(request, controller):
+            button = getattr(self, "_refresh_links_button", None)
+            if button is not None and operator_refresh:
+                button.setText("Retry link refresh")
+                button.setToolTip("The ingestion service is busy or stopping. Try again shortly.")
+            return
+        if operator_refresh:
+            self._map_link_rebuild_pending = True
+            self._reset_map_read_recovery()
+            self._map_read_inflight = False
+            self._map_background_refresh_pending = False
+            self._map_payload_generation = getattr(self, "_map_payload_generation", 0) + 1
+            self._map_inspector_generation = getattr(self, "_map_inspector_generation", 0) + 1
+        self._set_map_runtime_state("loading", "Loading link history before rebuilding the map…")
+        button = getattr(self, "_refresh_links_button", None)
+        if button is not None:
+            button.setEnabled(False)
+            button.setText("Refreshing links…")
+            button.setToolTip("Loading link history in the background. The current map remains available.")
+
+    def _on_map_link_refresh_ready(self, result) -> None:
+        if getattr(self, "_is_shutting_down", False):
+            return
+        button = getattr(self, "_refresh_links_button", None)
+        if button is not None:
+            button.setEnabled(True)
+            button.setText("Retry link refresh" if result.error else "Refresh Links")
+            button.setToolTip(result.error or (
+                "JS8 links refreshed; some VarAC sources were unavailable." if result.varac_incomplete
+                else "Reload link history from configured sources."))
+        context, self._map_link_refresh_context = self._map_link_refresh_context, None
+        owner = getattr(self, "_map_link_refresh_owner", None)
+        if owner is not None:
             try:
-                ingest_varac_for_runtime_sources(self.settings)
-            except Exception:
-                pass
+                path = Path(getattr(self.settings, "db_path", owner[0])).resolve()
+                stat = path.stat()
+                if str(path) != owner[0] or (owner[1] is not None and (stat.st_dev, stat.st_ino) != owner[1]):
+                    if button is not None:
+                        button.setText("Retry link refresh")
+                        button.setToolTip("Active profile changed; refresh links again.")
+                    return
+            except OSError:
+                return
+        if context and context[0] and result.error:
+            self._map_dirty = True
+            self._set_map_runtime_state("degraded", "Link refresh failed; showing the retained map. Retry Refresh Links.")
+            return
+        if context and context[0]:
+            self._map_link_rebuild_pending = False
+        self._last_js8_load_ts = max(self._last_js8_load_ts, result.latest_ts)
+        if not getattr(self, "_map_visible", False) or not self._app_active:
+            self._map_dirty = True
+            return
+        if (not result.error and result.inserted > 0 and context
+                and context == (True, self.recency_seconds, getattr(self, "_map_link_input_revision", 0))):
+            self._widen_recency_for_manual_link_refresh()
+        self._clear_report_query_caches()
         self._schedule_render()
 
     def _widen_recency_for_manual_link_refresh(self) -> None:
@@ -2378,6 +2569,10 @@ class StationsMapTab(QWidget):
 
     def shutdown(self) -> None:
         self._is_shutting_down = True
+        link_lane = getattr(self, "_map_link_refresh_lane", None)
+        if link_lane is not None:
+            link_lane.shutdown()
+        StationsMapTab._pause_map_read_recovery(self)
         references = getattr(self,"_license_reference_presenter",None)
         if references is not None:
             references.dispose()
@@ -2611,6 +2806,23 @@ class StationsMapTab(QWidget):
         self._map_support_layout = support_layout
         support_layout.setContentsMargins(10, 8, 10, 8)
         support_layout.setSpacing(8)
+        self._map_refresh_progress = QProgressBar(self._map_support_card)
+        if sys.platform == "darwin":
+            # QMacStyle can leave indeterminate bars blank. Qt's standard
+            # Fusion bar keeps the inherited application palette and fonts.
+            progress_style = QStyleFactory.create("Fusion")
+            if progress_style is not None:
+                progress_style.setParent(self._map_refresh_progress)
+                self._map_refresh_progress.setStyle(progress_style)
+        self._map_refresh_progress.setRange(0, 0)
+        self._map_refresh_progress.setTextVisible(False)
+        self._map_refresh_progress.setFixedWidth(56)
+        policy = self._map_refresh_progress.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self._map_refresh_progress.setSizePolicy(policy)
+        self._map_refresh_progress.setAccessibleName("Map update in progress")
+        self._map_refresh_progress.hide()
+        support_layout.addWidget(self._map_refresh_progress)
         self._map_support_label = QLabel("Map Status: Cold. Map has not been opened yet.")
         self._map_support_label.setWordWrap(True)
         support_layout.addWidget(self._map_support_label, 1)
@@ -3183,6 +3395,15 @@ class StationsMapTab(QWidget):
         advanced_grid.addWidget(QLabel("Trust"), 4, 0)
         advanced_grid.addWidget(self._map_trust_filter_combo, 4, 1)
         advanced_layout.addLayout(advanced_grid)
+        from freqinout.gui.map_activity_filters import MapActivityFilters
+        activity_layout = self._add_collapsible_group(category_layouts["Filters"], "Station activity", expanded=True)
+        self._map_activity_filters = MapActivityFilters()
+        self._map_activity_filters.selectionChanged.connect(self._on_advanced_map_filter_changed)
+        activity_layout.addWidget(self._map_activity_filters)
+        self._map_activity_feedback = QLabel("Apply activity filters to find matching stations.")
+        self._map_activity_feedback.setWordWrap(True)
+        activity_layout.addWidget(self._map_activity_feedback)
+
 
         pins_tools_layout = self._add_collapsible_group(category_layouts["Planning"], "Planning pins", expanded=True)
         pins_tools_layout.addWidget(self._map_add_rf_pin_button)
@@ -3243,6 +3464,11 @@ class StationsMapTab(QWidget):
         # Common selections span the workspace and keep their width when a
         # tool pane opens; disclosure must not squeeze the operational toolbar.
         layout.insertWidget(layout.indexOf(splitter), filter_bar)
+
+        self._map_activity_notice = QLabel()
+        self._map_activity_notice.setWordWrap(True)
+        self._map_activity_notice.hide()
+        layout.insertWidget(layout.indexOf(filter_bar) + 1, self._map_activity_notice)
 
         self._map_canvas_splitter = QSplitter(Qt.Horizontal, map_container)
         style_splitter_handles(self._map_canvas_splitter, self._theme_snapshot(), width=12)
@@ -3476,6 +3702,8 @@ class StationsMapTab(QWidget):
         StationsMapTab._coordinate_map_panels(self)
 
     def _show_map_selected_detail(self, payload: Dict[str, object]) -> None:
+        from freqinout.gui.map_marker_presentation import normalize_selection_payload
+        payload = normalize_selection_payload(payload)
         panel = getattr(self, "_map_selected_panel", None)
         if panel is None:
             return
@@ -3500,6 +3728,7 @@ class StationsMapTab(QWidget):
             if not brief:
                 lines = plain_tooltip_text(payload.get("title") or "").splitlines()
                 brief = " · ".join(lines[1:4])
+            self._map_inspector_base_subtitle = route or brief
             self._map_selected_subtitle.setText(route or brief)
             self._map_selected_subtitle.setVisible(bool(route or brief))
         if not same_selection:
@@ -4372,7 +4601,12 @@ class StationsMapTab(QWidget):
         return "".join(parts)
 
     def _map_selected_source_label(self, payload: Dict[str, object], rows: Optional[Dict[str, str]] = None) -> str:
+        from freqinout.gui.map_marker_presentation import normalize_selection_payload
+        payload = normalize_selection_payload(payload)
         rows = rows if rows is not None else self._map_payload_rows(payload)
+        if payload.get("type") == "station" and not payload.get("is_mesh_node") and not self._map_payload_is_mesh_node(payload):
+            source = str((payload.get("status_source") or "") if "spotter_status_source" in payload else rows.get("source") or "").strip()
+            return "Multiple Sources" if source.lower() in {"fused", "mixed", "multiple_sources", "multiple sources"} else source or "Not reported"
         source_family = self._map_payload_source_family(payload)
         raw_source_label = str(rows.get("source") or "").strip()
         if raw_source_label.lower() in {"fused", "mixed", "multiple_sources", "multiple sources"}:
@@ -4405,6 +4639,8 @@ class StationsMapTab(QWidget):
         return lowered.startswith(prompt_stems) and any(word in lowered for word in prompt_words)
 
     def _map_selected_status_html(self, payload: Dict[str, object], *, summary: str = "") -> str:
+        from freqinout.gui.map_marker_presentation import normalize_selection_payload
+        payload = normalize_selection_payload(payload)
         rows = self._map_payload_rows(payload)
         kind = str(payload.get("type") or "").strip().lower()
         if self._map_payload_is_mesh_node(payload):
@@ -4441,10 +4677,14 @@ class StationsMapTab(QWidget):
             payload.get("severity"),
             "Unknown",
         )
+        if kind == "station" and "spotter_status_key" in payload:
+            status = payload.get("status_label") or "Unknown"
         source = self._map_selected_source_label(payload, rows)
         group = str(payload.get("group") or rows.get("group") or "").strip().lstrip("@")
         area = self._map_detail_first_value(rows.get("area"), rows.get("location"), payload.get("area"))
         updated = self._map_detail_first_value(rows.get("updated"), rows.get("age"), payload.get("age"))
+        if kind == "station":
+            updated = self._map_detail_first_value(payload.get("status_ts"), payload.get("status_age"), updated)
         form = self._map_detail_first_value(rows.get("mcf"), rows.get("form"), rows.get("reports"), payload.get("title"))
         evidence = self._map_detail_first_value(summary, rows.get("activity"), rows.get("schedule"))
         location_confidence = self._map_detail_location_confidence_text(payload)
@@ -4453,7 +4693,7 @@ class StationsMapTab(QWidget):
             evidence = ""
         if kind == "station":
             heading = "Station Status"
-            note = evidence or "No latest status report detail is available for this station yet."
+            note = payload.get("status_summary") or evidence or "No latest status report detail is available for this station yet."
         else:
             heading = "Report Status"
             note = evidence
@@ -4465,6 +4705,7 @@ class StationsMapTab(QWidget):
                 ("Area", area),
                 ("Form", form),
                 ("Updated", updated),
+                ("Age", payload.get("status_age") if kind == "station" else ""),
                 ("Source", source),
                 ("Location", location_confidence),
             ],
@@ -4671,6 +4912,8 @@ class StationsMapTab(QWidget):
         return f"Age: {value}s"
 
     def _map_selected_detail_html(self, payload: Dict[str, object], *, summary: str = "") -> str:
+        from freqinout.gui.map_marker_presentation import normalize_selection_payload
+        payload = normalize_selection_payload(payload)
         rows = self._map_payload_rows(payload)
         kind = str(payload.get("type") or "").strip().lower()
         source_family = self._map_payload_source_family(payload)
@@ -4758,7 +5001,25 @@ class StationsMapTab(QWidget):
             parts.append("</div>")
         elif kind == "station":
             action_callsign = self._map_selected_action_callsign(payload)
-            station_snapshot = self._map_station_activity_snapshot(action_callsign) if action_callsign else {}
+            matched_snapshot = payload.get("activity_snapshot")
+            if isinstance(matched_snapshot, Mapping):
+                # Retain the displayed station context; do not query broad live
+                # history when inspecting a frozen activity-filtered marker.
+                station_snapshot = payload.get("station_context_snapshot") or {}
+                rows = dict(rows)
+                for label, value in (("name", payload.get("name")), ("area", payload.get("state")),
+                                     ("fema region", payload.get("fema_region")),
+                                     ("groups", ", ".join(payload.get("groups") or [])),
+                                     ("schedule", payload.get("qsy_text")),
+                                     ("js8 heard", payload.get("js8_last_seen")),
+                                     ("js8 contact", payload.get("last_contact")),
+                                     ("js8 snr", payload.get("direct_snr")),
+                                     ("varac heard", payload.get("varac_last_seen")),
+                                     ("trust", "Trusted" if payload.get("trusted") else "Not marked trusted")):
+                    if not rows.get(label):
+                        rows[label] = value
+            else:
+                station_snapshot = self._map_station_activity_snapshot(action_callsign) if action_callsign else {}
             snapshot_modes = self._map_tool_list_text(station_snapshot.get("modes", [])) if station_snapshot else ""
             snapshot_tools = self._map_tool_list_text(station_snapshot.get("tools", [])) if station_snapshot else ""
             payload_modes = self._map_tool_list_text(payload.get("modes", []))
@@ -4777,9 +5038,10 @@ class StationsMapTab(QWidget):
             parts.append(self._map_detail_row_html("Activity", rows.get("activity")))
             parts.append(self._map_detail_row_html("Last Seen", last_seen))
             parts.append(self._map_detail_row_html("Last Seen Via", last_seen_source))
-            parts.append(self._map_detail_row_html("Status", self._map_detail_first_value(rows.get("sitrep"), rows.get("status"), rows.get("severity"))))
+            parts.append(self._map_detail_row_html("Status", (payload.get("status_label") if "spotter_status_key" in payload else None) or self._map_detail_first_value(rows.get("sitrep"), rows.get("status"), rows.get("severity"))))
             parts.append(self._map_detail_row_html("Marker", rows.get("marker")))
-            parts.append(self._map_detail_row_html("Updated", self._map_detail_first_value(rows.get("updated"), rows.get("age"))))
+            parts.append(self._map_detail_row_html("Updated", self._map_detail_first_value(payload.get("status_ts"), payload.get("status_age"), rows.get("updated"), rows.get("age"))))
+            parts.append(self._map_detail_row_html("Age", payload.get("status_age")))
             parts.append(self._map_detail_row_html("Source", source_label))
             parts.append(self._map_detail_row_html("Schedule", rows.get("schedule")))
             parts.append(self._map_detail_row_html("JS8 Heard", rows.get("js8 heard")))
@@ -4788,6 +5050,9 @@ class StationsMapTab(QWidget):
             parts.append(self._map_detail_row_html("VarAC Heard", rows.get("varac heard")))
             parts.append(self._map_detail_row_html("Trust", rows.get("trust")))
             parts.append("</div>")
+            if isinstance(matched_snapshot, Mapping):
+                from freqinout.gui.map_activity_presentation import activity_detail_html
+                parts.append(activity_detail_html(matched_snapshot))
         else:
             if source_family == "spotter":
                 parts.append("<div class='fio-detail-section'><div class='fio-detail-heading'>Spotter Report</div>")
@@ -4945,6 +5210,10 @@ class StationsMapTab(QWidget):
     def _map_selected_action_callsign(self, payload: Optional[Dict[str, object]] = None) -> str:
         payload = dict(payload if payload is not None else getattr(self, "_map_selected_payload", {}) or {})
         rows = self._map_payload_rows(payload)
+        if str(payload.get("type") or "").strip().lower() == "station" and isinstance(payload.get("activity_snapshot"), Mapping):
+            from freqinout.core.map_station_activity import normalize_call
+            call = normalize_call(payload.get("callsign"))
+            return call if re.fullmatch(r"[A-Z0-9/]{3,20}", call) and re.search(r"[A-Z]", call) else ""
         if str(payload.get("type") or "").strip().lower() == "station":
             callsign = self._map_selected_station_callsign()
             if callsign:
@@ -5767,10 +6036,14 @@ class StationsMapTab(QWidget):
         return " ".join(terms)
 
     def _map_selected_message_context(self, payload: Dict[str, object]) -> Dict[str, object]:
+        from freqinout.gui.map_marker_presentation import normalize_selection_payload
+        payload = normalize_selection_payload(payload)
         rows = self._map_payload_rows(payload)
         kind = str(payload.get("type") or "").strip().lower()
         source_family = self._map_payload_source_family(payload)
-        active_topic = self._selected_map_topic_filter()
+        snapshot = payload.get("_snapshot_context")
+        snapshot = snapshot if isinstance(snapshot, Mapping) else {}
+        active_topic = snapshot.get("topic", self._selected_map_topic_filter())
         topic = active_topic or str(payload.get("topic") or "").strip()
         if kind == "station":
             topic = active_topic
@@ -5780,7 +6053,7 @@ class StationsMapTab(QWidget):
         raw_groups = payload.get("groups")
         if isinstance(raw_groups, (list, tuple, set)):
             group_candidates.extend(raw_groups)
-        group = next((candidate for value in group_candidates if (candidate := self._map_context_group(value))), "")
+        group = self._map_context_group(snapshot.get("group")) or next((candidate for value in group_candidates if (candidate := self._map_context_group(value))), "")
         callsign_candidates: List[object] = [
             payload.get("callsign"),
             payload.get("call"),
@@ -5852,8 +6125,8 @@ class StationsMapTab(QWidget):
                 "group_filter": group,
                 "topic_filter": topic,
                 "query_filter": query_filter,
-                "source_family": "",
-                "age_filter_seconds": int(getattr(self, "recency_seconds", 0) or 0),
+                "source_family": self._canonical_map_source_family(snapshot.get("source")) if kind == "station" else "",
+                "age_filter_seconds": int(snapshot.get("age_seconds", getattr(self, "recency_seconds", 0)) or 0),
                 "concern_only": True,
                 "state_filter": state_filter,
                 "fema_region_filter": fema_region_filter,
@@ -5887,8 +6160,8 @@ class StationsMapTab(QWidget):
                 "group_filter": group,
                 "topic_filter": topic,
                 "query_filter": query_filter or callsign,
-                "source_family": "",
-                "age_filter_seconds": int(getattr(self, "recency_seconds", 0) or 0),
+                "source_family": self._canonical_map_source_family(snapshot.get("source")) if kind == "station" else "",
+                "age_filter_seconds": int(snapshot.get("age_seconds", getattr(self, "recency_seconds", 0)) or 0),
             }
         inbox_source = source_family
         source_key = inbox_source.strip().lower().replace(" ", "_")
@@ -5913,7 +6186,7 @@ class StationsMapTab(QWidget):
             "topic_filter": topic,
             "query_filter": final_query,
             "source_family": inbox_source,
-            "age_filter_seconds": int(getattr(self, "recency_seconds", 0) or 0),
+            "age_filter_seconds": int(snapshot.get("age_seconds", getattr(self, "recency_seconds", 0)) or 0),
         }
         if grid_filter:
             context["grid_filter"] = grid_filter
@@ -5922,6 +6195,7 @@ class StationsMapTab(QWidget):
         return context
 
     def _map_selected_sop_context(self, payload: Dict[str, object]) -> Dict[str, str]:
+        context = payload.get("_snapshot_context") or {}
         rows = self._map_payload_rows(payload)
         group = str(payload.get("group") or rows.get("group") or "").strip().lstrip("@")
         if not group:
@@ -5934,8 +6208,8 @@ class StationsMapTab(QWidget):
             if isinstance(raw_topics, (list, tuple, set)) and raw_topics:
                 topic = str(next(iter(raw_topics)) or "").strip()
         return {
-            "group": group,
-            "topic": topic,
+            "group": context.get("group") or group,
+            "topic": context.get("topic") or topic,
             "source_family": self._map_payload_source_family(payload),
         }
 
@@ -6406,6 +6680,15 @@ class StationsMapTab(QWidget):
                 self._query_cache.pop(oldest_key, None)
             except Exception:
                 pass
+
+    def on_operator_roster_changed(self) -> None:
+        """Invalidate cached metadata; the map worker owns the next roster read."""
+        self._initial_data_loaded = False
+        self._clear_report_query_caches()
+        self._map_dirty = True
+        # This also fences older in-flight snapshots while hidden/inactive;
+        # the existing refresh owner defers actual work until visible again.
+        self._request_map_refresh(level="full", reason="operator_roster")
 
     def _clear_report_query_caches(self) -> None:
         """Clear map/report caches after user-visible report inputs change."""
@@ -7214,7 +7497,9 @@ class StationsMapTab(QWidget):
         return "all"
 
     def _implicit_map_observation_focus_enabled(self) -> bool:
-        """Traffic filters should work from All Stations without a separate mode click."""
+        """Traffic refinements keep their legacy route; active station facets anchor search."""
+        if self._map_activity_criteria() != (None, None) and not getattr(self, "_observation_focus_enabled", False):
+            return bool(self._selected_map_topic_filter())
         return bool(self._selected_map_topic_filter() or self._selected_map_search_text())
 
     def _effective_map_observation_focus_enabled(self) -> bool:
@@ -7348,6 +7633,12 @@ class StationsMapTab(QWidget):
         self._request_map_refresh(level="medium", reason="visible_layers")
 
     def _update_map_mode_buttons(self, theme: Optional[Dict[str, str]] = None) -> None:
+        activity = getattr(self, "_map_activity_filters", None)
+        if activity is not None:
+            enabled = self._current_map_mode_key() == "all"
+            activity.setEnabled(enabled)
+            activity.hint.setText("Station activity only; traffic reports use the filters above." if enabled
+                                  else "These choices apply in the Stations view and are retained here.")
         if theme is None:
             theme = self._theme_snapshot()
         mode_key = self._current_map_mode_key()
@@ -8283,7 +8574,8 @@ class StationsMapTab(QWidget):
 
         native = map_hearing_links(positions, local_call=my_call, target=relay_target or "",
                                    mode=mode, station=station, band_filter=band_filter,
-                                   age=max_age_sec or 1800, pair_allowed=pair_allowed)
+                                   age=max_age_sec or 1800, pair_allowed=pair_allowed,
+                                   now=getattr(self, "_map_as_of_ts", None))
         # Without a shared native/log event ID there is no proof of common
         # origin. Preserve separately labeled evidence, never boost confidence.
         links.extend(native)
@@ -8327,6 +8619,7 @@ class StationsMapTab(QWidget):
             band_sig = str(band_filter or {"type": "all"})
         cache_key = (
             "js8_links",
+            getattr(self, "_map_as_of_ts", None),
             band_sig,
             (my_call or "").strip().upper(),
             mode,
@@ -8377,7 +8670,7 @@ class StationsMapTab(QWidget):
 
         ts_cut = None
         if max_age_sec and max_age_sec > 0:
-            ts_cut = time.time() - max_age_sec
+            ts_cut = (getattr(self, "_map_as_of_ts", None) or time.time()) - max_age_sec
 
         try:
             conn = connect_sqlite_readonly(db_path)
@@ -8388,8 +8681,8 @@ class StationsMapTab(QWidget):
                 cols = set()
             relay_select = ", is_relay, relay_via" if {"is_relay", "relay_via"}.issubset(cols) else ", 0, ''"
             direction_select = ", direction_known" if "direction_known" in cols else ", 0"
-            where_parts: List[str] = []
-            params: List[object] = []
+            where_parts: List[str] = ["ts <= ?"]
+            params: List[object] = [getattr(self, "_map_as_of_ts", None) or time.time()]
             if ts_cut:
                 where_parts.append("ts >= ?")
                 params.append(ts_cut)
@@ -8779,6 +9072,7 @@ class StationsMapTab(QWidget):
             band_sig = str(band_filter or {"type": "all"})
         cache_key = (
             "varac_links",
+            getattr(self, "_map_as_of_ts", None),
             band_sig,
             (my_call or "").strip().upper(),
             str(link_selection or ""),
@@ -8826,12 +9120,12 @@ class StationsMapTab(QWidget):
 
         ts_cut = None
         if max_age_sec and max_age_sec > 0:
-            ts_cut = time.time() - max_age_sec
+            ts_cut = (getattr(self, "_map_as_of_ts", None) or time.time()) - max_age_sec
         try:
             conn = connect_sqlite_readonly(db_path)
             cur = conn.cursor()
-            where_parts: List[str] = []
-            params: List[object] = []
+            where_parts: List[str] = ["ts <= ?"]
+            params: List[object] = [getattr(self, "_map_as_of_ts", None) or time.time()]
             if ts_cut:
                 where_parts.append("ts >= ?")
                 params.append(ts_cut)
@@ -9260,7 +9554,7 @@ class StationsMapTab(QWidget):
         return out
 
     def _load_commstat_reporter_activity(self, max_age_sec: Optional[int] = None) -> Dict[str, Dict[str, object]]:
-        cache_key = ("commstat_reporter_activity", int(max_age_sec or 0), self._nets_db_fingerprint())
+        cache_key = ("commstat_reporter_activity", getattr(self, "_map_as_of_ts", None), int(max_age_sec or 0), self._nets_db_fingerprint())
         cached = self._query_cache_get(cache_key)
         if isinstance(cached, dict):
             return {str(k): dict(v) if isinstance(v, dict) else {} for k, v in cached.items()}
@@ -9271,7 +9565,8 @@ class StationsMapTab(QWidget):
             return out
         if not db_path.exists():
             return out
-        cutoff = time.time() - int(max_age_sec or 0) if int(max_age_sec or 0) > 0 else 0.0
+        now_ts = getattr(self, "_map_as_of_ts", None) or time.time()
+        cutoff = now_ts - int(max_age_sec or 0) if int(max_age_sec or 0) > 0 else 0.0
         try:
             with connect_sqlite_readonly(db_path) as conn:
                 exists = conn.execute(
@@ -9301,8 +9596,11 @@ class StationsMapTab(QWidget):
             call = str(from_call or "").strip().upper()
             if not call:
                 continue
-            parsed_ts = parse_utc_timestamp(event_ts)
-            ts_val = float(parsed_ts or self._safe_float(event_ts, 0.0))
+            from freqinout.core.observation_time import parse_observation_utc
+            parsed = parse_observation_utc(event_ts)
+            ts_val = parsed.timestamp() if parsed else self._safe_float(event_ts, 0.0)
+            if not math.isfinite(ts_val) or ts_val <= 0 or ts_val > now_ts:
+                continue
             if cutoff and (ts_val <= 0.0 or ts_val < cutoff):
                 continue
             current = out.get(call, {})
@@ -9417,6 +9715,8 @@ class StationsMapTab(QWidget):
         if ts <= 0:
             return ""
         now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        if ts > now:
+            return "Future timestamp"
         age = max(0, int(now - ts))
         if age < 60:
             return f"{age}s"
@@ -9435,6 +9735,13 @@ class StationsMapTab(QWidget):
         if key not in {"red", "yellow", "green", "unknown", "not_reported"}:
             return "unknown"
         if key == "not_reported":
+            return "unknown"
+        current = time.time() if now_ts is None else float(now_ts)
+        try:
+            stamp = float(updated_ts or 0.0)
+        except (ValueError, TypeError):
+            return "unknown"
+        if not math.isfinite(stamp) or stamp > current:
             return "unknown"
         if key in {"red", "yellow"}:
             try:
@@ -9818,7 +10125,7 @@ class StationsMapTab(QWidget):
         weather_codes = self._spotter_weather_form_codes_for_map()
         if weather_codes is not None and not weather_codes:
             return []
-        cache_key = ("spotter_weather_reports", tuple(sorted(weather_codes)) if weather_codes is not None else "__none__")
+        cache_key = (getattr(self, "_map_as_of_ts", None), "spotter_weather_reports", tuple(sorted(weather_codes)) if weather_codes is not None else "__none__")
         cached = self._query_cache_get(cache_key)
         if isinstance(cached, list):
             return [dict(row) for row in cached if isinstance(row, dict)]
@@ -9829,7 +10136,8 @@ class StationsMapTab(QWidget):
             return out
         if not db_path.exists():
             return out
-        cutoff = time.time() - WEATHER_REPORT_MAX_AGE_SEC
+        now_ts = getattr(self, "_map_as_of_ts", None) or time.time()
+        cutoff = now_ts - WEATHER_REPORT_MAX_AGE_SEC
         try:
             conn = connect_sqlite_readonly(db_path)
             cur = conn.cursor()
@@ -9843,11 +10151,11 @@ class StationsMapTab(QWidget):
                 SELECT from_call, form_id, utc_ts, utc_str, decoded_text, raw_text
                 FROM spotter_traffic
                 WHERE form_id IN ({placeholders})
-                  AND COALESCE(utc_ts, 0) >= ?
+                  AND utc_ts >= ? AND utc_ts <= ?
                 ORDER BY COALESCE(utc_ts, 0) DESC, id DESC
                 LIMIT 1500
                 """,
-                tuple(form_ids) + (cutoff,),
+                tuple(form_ids) + (cutoff, now_ts),
             )
             rows = cur.fetchall()
             conn.close()
@@ -9944,7 +10252,7 @@ class StationsMapTab(QWidget):
     ) -> List[Dict[str, object]]:
         if not form_codes:
             return []
-        cache_key = (f"spotter_{layer_name}_reports", tuple(sorted(form_codes)), int(max_age_sec or 0))
+        cache_key = (getattr(self, "_map_as_of_ts", None), f"spotter_{layer_name}_reports", tuple(sorted(form_codes)), int(max_age_sec or 0))
         cached = self._query_cache_get(cache_key)
         if isinstance(cached, list):
             return [dict(row) for row in cached if isinstance(row, dict)]
@@ -9955,7 +10263,8 @@ class StationsMapTab(QWidget):
             return out
         if not db_path.exists():
             return out
-        cutoff = time.time() - max_age_sec if max_age_sec and max_age_sec > 0 else 0.0
+        now_ts = getattr(self, "_map_as_of_ts", None) or time.time()
+        cutoff = now_ts - max_age_sec if max_age_sec and max_age_sec > 0 else 0.0
         try:
             conn = connect_sqlite_readonly(db_path)
             cur = conn.cursor()
@@ -9969,11 +10278,11 @@ class StationsMapTab(QWidget):
                 SELECT from_call, form_id, utc_ts, utc_str, decoded_text, raw_text
                 FROM spotter_traffic
                 WHERE form_id IN ({placeholders})
-                  AND COALESCE(utc_ts, 0) >= ?
+                  AND utc_ts >= ? AND utc_ts <= ?
                 ORDER BY COALESCE(utc_ts, 0) DESC, id DESC
                 LIMIT 1500
                 """,
-                tuple(form_ids) + (cutoff,),
+                tuple(form_ids) + (cutoff, now_ts),
             )
             rows = cur.fetchall()
             conn.close()
@@ -10042,6 +10351,7 @@ class StationsMapTab(QWidget):
         advanced_sig = self._map_advanced_filters_signature()
         cache_key = (
             f"observation_{layer_name}_reports",
+            getattr(self, "_map_as_of_ts", None),
             int(max_age_sec or 0),
             focus_mode,
             topic_filter,
@@ -10061,10 +10371,11 @@ class StationsMapTab(QWidget):
             return out
         if not db_path.exists():
             return out
+        as_of = getattr(self, "_map_as_of_utc", None) or datetime.datetime.now(datetime.timezone.utc)
         since_utc = ""
         if max_age_sec and max_age_sec > 0:
-            cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=max_age_sec)
-            since_utc = cutoff.replace(microsecond=0).isoformat()
+            cutoff = as_of - datetime.timedelta(seconds=max_age_sec)
+            since_utc = cutoff.isoformat()
         wanted_sources = self._observation_focus_sources(focus_mode)
         try:
             view_rows = map_observation_rows(
@@ -10072,6 +10383,7 @@ class StationsMapTab(QWidget):
                 ObservationQuery(
                     source_families=tuple(sorted(wanted_sources)),
                     since_utc=since_utc,
+                    until_utc=as_of.isoformat(),
                     limit=1500,
                 ),
                 layer_enabled=True,
@@ -10273,7 +10585,7 @@ class StationsMapTab(QWidget):
                     "callsign": str(metadata.get("from_call") or obs.from_call or "").strip().upper(),
                     "from_call": str(metadata.get("from_call") or obs.from_call or "").strip().upper(),
                     "form_id": form,
-                    "utc_ts": report_ts or self._observation_ts(obs.event_utc or obs.received_utc),
+                    "utc_ts": self._observation_ts(obs.event_utc or obs.received_utc),
                     "utc_str": str(obs.event_utc or obs.received_utc or "").strip(),
                     "summary": str(meta_title or obs.subject or obs.summary or "Observation received").strip(),
                     "title": str(meta_title or obs.subject or "").strip(),
@@ -10649,6 +10961,7 @@ class StationsMapTab(QWidget):
         advanced_sig = self._map_advanced_filters_signature()
         cache_key = (
             f"message_metadata_{layer_name}_reports",
+            getattr(self, "_map_as_of_ts", None),
             int(max_age_sec or 0),
             focus_mode,
             topic_filter,
@@ -10668,7 +10981,7 @@ class StationsMapTab(QWidget):
         if not db_path.exists():
             return []
         metadata_lookup = self._message_file_metadata_lookup(db_path)
-        now_ts = time.time()
+        now_ts = getattr(self, "_map_as_of_ts", None) or time.time()
         out: List[Dict[str, object]] = []
         for path, meta in metadata_lookup.items():
             if not isinstance(meta, dict):
@@ -10677,6 +10990,8 @@ class StationsMapTab(QWidget):
             if not self._message_metadata_source_allowed(source_family, focus_mode):
                 continue
             report_ts = self._safe_float(meta.get("report_ts"), 0.0)
+            if not math.isfinite(report_ts) or report_ts <= 0.0 or report_ts > now_ts:
+                continue
             if max_age_sec and max_age_sec > 0:
                 if report_ts <= 0.0 or (now_ts - report_ts) > max_age_sec:
                     continue
@@ -10803,6 +11118,7 @@ class StationsMapTab(QWidget):
         region_filter = self._selected_map_region_filter()
         cache_key = (
             "observation_station_scope_calls",
+            getattr(self, "_map_as_of_ts", None),
             int(max_age_sec or 0),
             focus_mode,
             topic_filter,
@@ -10820,10 +11136,11 @@ class StationsMapTab(QWidget):
             return set()
         if not db_path.exists():
             return set()
+        as_of = getattr(self, "_map_as_of_utc", None) or datetime.datetime.now(datetime.timezone.utc)
         since_utc = ""
         if max_age_sec and max_age_sec > 0:
-            cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=max_age_sec)
-            since_utc = cutoff.replace(microsecond=0).isoformat()
+            cutoff = as_of - datetime.timedelta(seconds=max_age_sec)
+            since_utc = cutoff.isoformat()
         try:
             calls: Set[str] = set()
             view_rows = map_observation_rows(
@@ -10831,6 +11148,7 @@ class StationsMapTab(QWidget):
                 ObservationQuery(
                     source_families=tuple(sorted(self._observation_focus_sources(focus_mode))),
                     since_utc=since_utc,
+                    until_utc=as_of.isoformat(),
                     limit=2500,
                 ),
                 layer_enabled=True,
@@ -10959,6 +11277,7 @@ class StationsMapTab(QWidget):
                 max_age_sec=max_age_sec,
                 limit=5000,
                 readonly=True,
+                now=getattr(self, "_map_as_of_utc", None),
                 station_index=getattr(self, "operator_index", {}) or {},
             )
         except Exception as exc:
@@ -11320,7 +11639,7 @@ class StationsMapTab(QWidget):
         selected_paths = tuple(sorted({str(path) for path in paths if path})) if paths is not None else None
         if selected_paths == ():
             return {}
-        cache_key = ("message_file_metadata_lookup", str(db_path), self._nets_db_fingerprint(), selected_paths)
+        cache_key = ("message_file_metadata_lookup", str(db_path), self._nets_db_fingerprint(), selected_paths, getattr(self, "_map_as_of_ts", None))
         cached = self._query_cache_get(cache_key, ttl_sec=8.0)
         if isinstance(cached, dict):
             return {
@@ -11345,8 +11664,8 @@ class StationsMapTab(QWidget):
                 rows = []
                 batches = (selected_paths[index:index + 500] for index in range(0, len(selected_paths), 500)) if selected_paths is not None else (None,)
                 for batch in batches:
-                    condition = " WHERE path IN (" + ",".join("?" for _ in batch) + ")" if batch is not None else " ORDER BY report_ts DESC, path LIMIT 1500"
-                    rows.extend(conn.execute(query + condition, batch or ()).fetchall())
+                    condition = " WHERE path IN (" + ",".join("?" for _ in batch) + ")" if batch is not None else " WHERE report_ts>0 AND report_ts<=? ORDER BY report_ts DESC, path LIMIT 1500"
+                    rows.extend(conn.execute(query + condition, batch if batch is not None else (getattr(self, "_map_as_of_ts", None) or time.time(),)).fetchall())
         except Exception as exc:
             log.debug("StationsMap: failed to load message file metadata: %s", exc)
             self._query_cache_set(cache_key, lookup)
@@ -11718,6 +12037,7 @@ class StationsMapTab(QWidget):
             or str(topic or "").strip()
             or self._selected_map_search_text()
             or advanced != ("all", "", "", "", "")
+            or (self._current_map_mode_key() == "all" and self._map_activity_criteria() != (None, None))
         )
 
     def _map_active_filter_summary(self) -> str:
@@ -11747,6 +12067,13 @@ class StationsMapTab(QWidget):
         if search:
             labels.append(f"Search {search}")
         scope, state, source, status, trust = self._map_advanced_filters_signature()
+        if self._current_map_mode_key() == "all":
+            from freqinout.core.map_station_activity import APP_LABELS, EVENT_LABELS
+            apps, events = self._map_activity_criteria()
+            if apps is not None:
+                labels.append("Activity via " + (", ".join(APP_LABELS.get(x,x) for x in apps) or "None"))
+            if events is not None:
+                labels.append("Events " + (", ".join(EVENT_LABELS.get(x,x) for x in events) or "None"))
         if scope != "all":
             labels.append(f"Show {scope}")
         if state:
@@ -11854,6 +12181,9 @@ class StationsMapTab(QWidget):
 
     def clear_map_filters(self) -> None:
         """Clear map filtering inputs without changing the active map layer/view."""
+        activity = getattr(self, "_map_activity_filters", None)
+        if activity is not None:
+            activity.set_selections()
         recent = getattr(self, "_mesh_recent_chk", None)
         if recent is not None:
             recent.blockSignals(True)
@@ -11980,6 +12310,69 @@ class StationsMapTab(QWidget):
             return str(combo.currentText() or "").strip()
         except Exception:
             return default
+
+    def _map_activity_criteria(self):
+        control = getattr(self, "_map_activity_filters", None)
+        if control is None:
+            return (None, None)
+        selection = control.selections()
+        return (selection["apps"], selection["events"])
+
+    def _map_activity_station_points(self):
+        from freqinout.core.map_station_activity import normalize_call
+        points = self._station_points_for_map()
+        if self._current_map_mode_key() != "all":
+            return points
+        group = self._selected_map_group_filter()
+        region = self._selected_map_region_filter()
+        my_call = str(self.settings.get("operator_callsign", "") or "").upper()
+        unique = {}
+        for point in points:
+            base = normalize_call(point.callsign)
+            def priority(value):
+                return (value.callsign.upper() == my_call,
+                        self._marker_station_matches_filters(value.callsign, group_filter=group, region_filter=region),
+                        self._station_matches_advanced_filters(value), value.callsign.upper() == base)
+            if base not in unique or priority(point) > priority(unique[base]):
+                unique[base] = point
+        return list(unique.values())
+
+    def _load_map_station_activity(self):
+        from freqinout.core.map_station_activity import load_station_activity, normalize_call
+        group = self._selected_map_group_filter()
+        region = self._selected_map_region_filter()
+        state = self._map_advanced_state_filter()
+        allowed = None
+        if group or region or state:
+            allowed = {normalize_call(call) for call, meta in self.operator_index.items()
+                       if self._marker_station_matches_filters(call, group_filter=group, region_filter=region)
+                       and (not state or str(meta.get("state") or "").upper() == state)}
+        radio_labels = {}
+        root = get_config_dir() / "config"
+        config_db = root / "freqinout.db"
+        if config_db.is_file():
+            with connect_sqlite_readonly(config_db) as config:
+                if config.execute("SELECT 1 FROM sqlite_master WHERE name='device_profiles'").fetchone():
+                    radio_labels = {str(row[0]): str(row[1] or "") for row in
+                                    config.execute("SELECT id,name FROM device_profiles LIMIT 1000").fetchall()}
+        apps, events = self._map_activity_criteria()
+        search = self._selected_map_search_text()
+        points = {normalize_call(point.callsign): point for point in self._map_activity_station_points()}
+        def matches_search(call, grid):
+            point = points.get(call)
+            if point is None:
+                meta = self.operator_index.get(call, {})
+                groups = sorted(meta.get("groups") or ())
+                point = StationPoint(callsign=call, grid=grid, state=str(meta.get("state") or ""),
+                                     group=groups[0] if groups else "", role=str(meta.get("role") or ""),
+                                     tier=str(meta.get("tier") or ""), location_kind="Reported grid estimate")
+            return self._station_matches_map_search(point, search)
+        with connect_sqlite_readonly(root / "freqinout_nets.db") as conn:
+            conn.execute("BEGIN")
+            return load_station_activity(conn, as_of=getattr(self, "_map_as_of_ts", None) or time.time(),
+                                         age_seconds=int(self.recency_seconds or 0), apps=apps, events=events,
+                                         band_filter=self.band_combo.currentData(), radio_labels=radio_labels,
+                                         callsigns=allowed, match_station=matches_search if search else None)
 
     def _map_advanced_scope_filter(self) -> str:
         return self._map_combo_data_text("_map_scope_filter_combo", "all").lower() or "all"
@@ -13055,7 +13448,7 @@ class StationsMapTab(QWidget):
             band_sig = json.dumps(band_filter or {"type": "all"}, sort_keys=True, default=str)
         except Exception:
             band_sig = str(band_filter or {"type": "all"})
-        cache_key = ("recent_calls", int(max_age_sec), band_sig)
+        cache_key = ("recent_calls", getattr(self, "_map_as_of_ts", None), int(max_age_sec), band_sig)
         cached = self._query_cache_get(cache_key, ttl_sec=15.0)
         if isinstance(cached, (set, list, tuple)):
             return {str(c) for c in cached}
@@ -13068,19 +13461,20 @@ class StationsMapTab(QWidget):
             return set()
         if not db_path.exists():
             return set()
-        ts_cut = time.time() - max_age_sec
+        now_ts = getattr(self, "_map_as_of_ts", None) or time.time()
+        ts_cut = now_ts - max_age_sec
         calls: Set[str] = set()
         try:
             conn = connect_sqlite_readonly(db_path)
             cur = conn.cursor()
             cur.execute(
-                "SELECT ts, origin, destination, band, freq_hz FROM js8_links WHERE ts >= ?",
-                (ts_cut,),
+                "SELECT ts, origin, destination, band, freq_hz FROM js8_links WHERE ts >= ? AND ts <= ?",
+                (ts_cut, now_ts),
             )
             rows = cur.fetchall()
             cur.execute(
-                "SELECT callsign, last_seen_ts, last_band, last_freq_hz FROM varac_callsign_stats WHERE last_seen_ts >= ?",
-                (ts_cut,),
+                "SELECT callsign, last_seen_ts, last_band, last_freq_hz FROM varac_callsign_stats WHERE last_seen_ts >= ? AND last_seen_ts <= ?",
+                (ts_cut, now_ts),
             )
             varac_rows = cur.fetchall()
             conn.close()
@@ -13727,7 +14121,7 @@ class StationsMapTab(QWidget):
         if not bands:
             return ("", 0.0)
         best_band = max(bands.items(), key=lambda kv: kv[1])
-        return best_band[0], float(best_band[1])
+        return (best_band[0], float(best_band[1])) if math.isfinite(float(best_band[1])) and float(best_band[1]) > 0 else ('', 0.0)
 
     def _best_band_overall_states(self, state_scores: Dict[str, Dict], states: Optional[List[str]] = None) -> tuple[str, float]:
         if not state_scores:
@@ -13782,7 +14176,7 @@ class StationsMapTab(QWidget):
             if not points:
                 points = [STATE_CENTERS[s] for s in LOWER48_STATES if s in STATE_CENTERS]
                 target_id = "NATIONAL"
-            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            now_utc = (getattr(self, '_map_as_of_utc', None) or datetime.datetime.now(datetime.timezone.utc))
             top = self._prop_service.top_bands_modeled(
                 bands=PROP_BANDS,
                 mid_utc=now_utc,
@@ -13794,8 +14188,7 @@ class StationsMapTab(QWidget):
                 blend_settings=blend_settings,
                 limit=1,
             )
-            if top:
-                return top[0][0], float(top[0][1])
+            return (top[0][0], float(top[0][1])) if top else ('', 0.0)
 
         if target_type == "REGION" and region_id:
             return self._best_band_for_region(region_scores, region_id)
@@ -13843,7 +14236,7 @@ class StationsMapTab(QWidget):
         if self._presence_weights_cache and (now_ts - self._presence_weights_ts) < 10:
             return self._presence_weights_cache
 
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        now_utc = (getattr(self, '_map_as_of_utc', None) or datetime.datetime.now(datetime.timezone.utc))
         schedule_presence = self._load_peer_schedule_presence(now_utc)
         observed_by_band = self._load_observed_band_presence(self._prop_window_seconds())
 
@@ -14024,7 +14417,7 @@ class StationsMapTab(QWidget):
         presence_stats = self._presence_band_weights()
         presence_ratio = presence_stats.get("region_ratio", {})
         presence_has_data = presence_stats.get("region_has_data", set())
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        now_utc = (getattr(self, '_map_as_of_utc', None) or datetime.datetime.now(datetime.timezone.utc))
         month = now_utc.month
         hour_utc = now_utc.hour
         hour_local = hour_utc
@@ -14072,7 +14465,7 @@ class StationsMapTab(QWidget):
         presence_weights = presence_stats.get("state", {})
         presence_ratio = presence_stats.get("state_ratio", {})
         presence_has_data = presence_stats.get("state_has_data", set())
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        now_utc = (getattr(self, '_map_as_of_utc', None) or datetime.datetime.now(datetime.timezone.utc))
         month = now_utc.month
         hour_utc = now_utc.hour
         hour_local = hour_utc
@@ -14124,7 +14517,7 @@ class StationsMapTab(QWidget):
         if not bands:
             return ("", 0.0)
         best_band = max(bands.items(), key=lambda kv: kv[1])
-        return best_band[0], float(best_band[1])
+        return (best_band[0], float(best_band[1])) if math.isfinite(float(best_band[1])) and float(best_band[1]) > 0 else ('', 0.0)
 
     def _best_band_overall(self, region_scores: Dict[str, Dict]) -> tuple[str, float]:
         if not region_scores:
@@ -14207,6 +14600,7 @@ class StationsMapTab(QWidget):
         self._last_prop_badge_values = (target_label, best_band, best_score)
         scheduled = self._freq_to_band(current_scheduler_freq(self._application_window()))
         level = self._score_level(best_score)
+        self.prop_badge.setToolTip('Relative band suitability estimate; not delivery probability. Historical activity is not a confirmed two-way contact.')
         display_label = (target_label or "National").strip()
         if not best_band:
             self.prop_badge.setText("Best Band: --")
@@ -14214,7 +14608,7 @@ class StationsMapTab(QWidget):
             return
         text_lines = [
             f"Target: {display_label}",
-            f"Best Now: {best_band} ({level.upper()})",
+            f"Band estimate: {best_band} ({level.upper()})",
         ]
         if scheduled and scheduled != best_band:
             text_lines.append(f"Schedule: {scheduled}")
@@ -14242,6 +14636,9 @@ class StationsMapTab(QWidget):
             ready_signal = getattr(renderer, "ready", None)
             if ready_signal is not None:
                 ready_signal.connect(self._on_native_map_ready)
+            presented = getattr(renderer, "projection_presented", None)
+            if presented is not None:
+                presented.connect(lambda token, source=renderer: self._on_native_map_presented(source, token))
             unavailable_signal = getattr(renderer, "unavailable", None)
             if unavailable_signal is not None:
                 unavailable_signal.connect(self._on_native_map_unavailable)
@@ -14290,6 +14687,22 @@ class StationsMapTab(QWidget):
             maybe_start = getattr(self, "_maybe_start_map_ingest", None)
             if callable(maybe_start):
                 maybe_start()
+
+    def _on_native_map_presented(self, renderer, generation) -> None:
+        pending = getattr(self, "_map_awaiting_presentation", None)
+        if (getattr(self, "_is_shutting_down", False) or not self._map_visible or not self._app_active
+                or renderer is not getattr(self, "_native_map_renderer", None)
+                or not renderer.is_available() or getattr(renderer, "renderer_state", "ready") != "ready"
+                or not pending or pending[0] != generation or generation != self._map_payload_generation
+                or self._map_runtime_state == "degraded"):
+            return
+        self._map_awaiting_presentation = None
+        self._map_presented_signature = pending[1]
+        self._map_presented_renderer = renderer
+        self._map_presented_context = dict(getattr(self, "_map_displayed_context", {}) or {})
+        self._map_presented_at = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S UTC")
+        self._set_map_runtime_state("ready", self._map_ready_detail_text())
+        self._emit_map_event("view_presented", generation=generation)
 
     def _on_native_map_unavailable(self, detail: str = "") -> None:
         if getattr(self, "_is_shutting_down", False):
@@ -14428,6 +14841,16 @@ class StationsMapTab(QWidget):
             show_detail = getattr(self, "_show_map_selected_detail", None)
             if callable(show_detail):
                 payload = dict(payload)
+                displayed = dict(getattr(self, "_map_displayed_context", {}) or {})
+                context = payload.get("_snapshot_context") or {}
+                if context and displayed and (context.get("as_of_utc"), context.get("generation")) != (displayed.get("as_of_utc"), displayed.get("generation")):
+                    return
+                if displayed:
+                    payload.setdefault("_snapshot_context", displayed)
+                item_id = str(action_payload.get("id") or "")
+                if item_id:
+                    payload["_map_item_id"] = item_id
+                    payload["_map_item_type"] = str(action_payload.get("item_type") or action.replace("select_", ""))
                 rendered = action_payload.get("marker") if action == "select_marker" else None
                 if isinstance(rendered, Mapping) and rendered.get("kind"):
                     payload["_map_item_kind"] = str(rendered["kind"])
@@ -14453,7 +14876,37 @@ class StationsMapTab(QWidget):
             if callable(current_view):
                 projection["view"] = current_view()
         StationsMapTab._publish_map_country_catalog(self, projection.get("_country_catalog", ()))
+        if getattr(renderer, "projection_presented", None) is not None:
+            generation, signature = getattr(self, "_map_pending_presentation", None) or (self._map_payload_generation, "")
+            if generation != self._map_payload_generation:
+                return False
+            projection["_presentation_generation"] = generation
+            self._map_awaiting_presentation = (generation, signature)
         renderer.apply_projection(projection)
+        from freqinout.gui.map_activity_presentation import activity_summary_text
+        activity_summary = dict(projection.get("activity_summary") or {})
+        self._map_activity_summary = activity_summary
+        feedback = getattr(self, "_map_activity_feedback", None)
+        if feedback is not None:
+            feedback.setText(activity_summary_text(activity_summary))
+        notice = getattr(self, "_map_activity_notice", None)
+        if notice is not None:
+            warnings = []
+            if activity_summary.get("pending"):
+                warnings.append("Beacon history is still filling in; activity coverage is incomplete.")
+            if activity_summary.get("capped"):
+                warnings.append("Activity limit reached; refine the time window or filters.")
+            notice.setText(" ".join(warnings))
+            notice.setVisible(bool(warnings) and bool(activity_summary.get("enabled")))
+        self._map_displayed_context = dict(projection.get("_snapshot_context") or {})
+        selected = getattr(self, "_map_selected_payload", {}) or {}
+        if selected and selected.get("_snapshot_context"):
+            resolve = getattr(renderer, "cached_selection", None)
+            rebound = resolve(str(selected.get("_map_item_id") or ""), str(selected.get("_map_item_type") or "marker")) if callable(resolve) else None
+            if rebound:
+                self._on_native_map_action(rebound)
+            elif callable(resolve):
+                self._clear_map_selected_detail()
         references = getattr(self,"_license_reference_presenter",None)
         if references is not None:
             references.publish()
@@ -14552,13 +15005,28 @@ class StationsMapTab(QWidget):
         combos = {name: deepcopy(self._map_filter_combo_signature(name)) for name in COMBO_FIELDS}
         band = self.band_combo.currentData() if hasattr(self, "band_combo") else {"type": "all"}
         recent = getattr(self, "_mesh_recent_chk", None)
+        as_of = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if kind == "inspector":
+            context = state.get("_map_selected_payload", {}).get("_snapshot_context", {})
+            if isinstance(context, Mapping) and context:
+                displayed = getattr(self, "_map_displayed_context", {}) or {}
+                if (context.get("generation"), context.get("as_of_utc")) == (displayed.get("generation"), displayed.get("as_of_utc")):
+                    context = displayed
+                state["recency_seconds"] = int(context.get("age_seconds", state.get("recency_seconds", 0)) or 0)
+                selectors.update(deepcopy(context.get("selectors") or {}))
+                combos.update(deepcopy(context.get("combo_signatures") or {}))
+                band = deepcopy(context.get("band", band))
+                as_of = str(context.get("as_of_utc") or as_of)
         return MapReadRequest(generation, kind, state, deepcopy(settings), selectors, combos,
                               dict(self._theme_snapshot()), deepcopy(band), bool(recent and recent.isChecked()),
-                              deepcopy(preserve_view))
+                              deepcopy(preserve_view), as_of)
 
     def _render_map(self, preserve_view: bool = True):
         """Queue the entire read/build pipeline; presentation performs no input I/O."""
         if self._is_shutting_down:
+            return
+        if getattr(self, "_map_link_rebuild_pending", False):
+            self._map_dirty = True
             return
         if not self._map_visible or not self._app_active or self._map_page_loading:
             self._map_dirty = True
@@ -14571,6 +15039,7 @@ class StationsMapTab(QWidget):
             self._map_read_lane = MapReadLane(self)
             self._map_read_lane.ready.connect(self._on_map_read_ready)
         self._map_read_inflight = True
+        self._map_read_station_revision = self._stations_revision
         self._map_read_lane.request(self._capture_map_read_request(
             kind="map", generation=generation, preserve_view=preserve_view))
 
@@ -14579,12 +15048,30 @@ class StationsMapTab(QWidget):
         if self._is_shutting_down or result.generation != self._map_payload_generation:
             self._emit_map_event("data_snapshot_stale", generation=result.generation)
             return
+        captured_roster = getattr(self, "_map_read_station_revision", None)
+        if captured_roster is not None and captured_roster != self._stations_revision:
+            # Roster publication is authoritative input, not a background DB
+            # notification. Never overwrite its newer rows with captured state.
+            self._map_background_refresh_pending = True
+            self._emit_map_event("data_snapshot_roster_stale", generation=result.generation)
+            self._flush_background_map_refresh()
+            return
         emit_span("map.data_snapshot", result.elapsed_ms, settings=self.settings,
-                  meta={"status": "failed" if result.error else "ready"}, min_ms=5.0)
+                  meta={"status": "failed" if result.error else "ready",
+                        "error_kind": getattr(result, "error_kind", ""),
+                        "failed_stage": getattr(result, "failed_stage", "")}, min_ms=5.0)
+        for stage, elapsed in getattr(result, "stage_timings", ()):
+            emit_span("map.read_stage", elapsed, settings=self.settings,
+                      meta={"stage": stage}, min_ms=5.0)
         if result.error:
+            if self._handle_transient_map_read_failure(result):
+                return
+            self._map_transient_failures = 3
+            self._map_recovery_timer.stop()
             self._enter_map_degraded("Map data unavailable; showing the last valid map. Retry to update.",
                                      reason="data_snapshot_failed", exc=RuntimeError(result.error))
             return
+        self._reset_map_read_recovery()
         initial = not self._initial_data_loaded
         for name, value in result.state.items():
             setattr(self, name, value)
@@ -14603,9 +15090,13 @@ class StationsMapTab(QWidget):
         self._emit_map_event("render_completed", generation=result.generation)
         if self._map_selected_payload:
             self._queue_map_inspector_snapshot()
+        self._flush_background_map_refresh()
 
     def _queue_map_inspector_snapshot(self):
         if self._is_shutting_down or not self._map_visible or not self._app_active:
+            return
+        if getattr(self, "_map_link_rebuild_pending", False):
+            # Successful map publication refreshes the current selection once.
             return
         from freqinout.gui.map_read_snapshot import MapReadLane
         self._map_inspector_generation += 1
@@ -14622,6 +15113,10 @@ class StationsMapTab(QWidget):
         bodies = (self._map_selected_body, self._map_selected_status_body,
                   self._map_selected_paths_body, self._map_selected_messages_body)
         if result.error:
+            subtitle = getattr(self, "_map_selected_subtitle", None)
+            if subtitle is not None:
+                subtitle.setText("Details unavailable · retained information may be stale")
+                subtitle.setVisible(True)
             # Keep coherent prior detail for this selection and mark it stale.
             for body in bodies:
                 if body is not None:
@@ -14630,6 +15125,11 @@ class StationsMapTab(QWidget):
                         body.setHtml("<p>Selection details unavailable. Retry the map refresh to update.</p>")
             return
         self._map_inspector_has_content = True
+        subtitle = getattr(self, "_map_selected_subtitle", None)
+        if subtitle is not None:
+            base = getattr(self, "_map_inspector_base_subtitle", "")
+            subtitle.setText(base)
+            subtitle.setVisible(bool(base))
         for body, text in zip(bodies, result.inspector):
             if body is not None:
                 body.setHtml(text)
@@ -14709,6 +15209,7 @@ class StationsMapTab(QWidget):
         propagation_view_without_roster = bool(self.prop_overlay_enabled)
         if (
             not self._station_points_for_map()
+            and self._current_map_mode_key() != "all"
             and not report_view_without_roster
             and not regional_view_without_roster
             and not propagation_view_without_roster
@@ -14785,6 +15286,12 @@ class StationsMapTab(QWidget):
             or planning_pins_mode
             or observation_focus_mode == "mesh_nodes"
         )
+        if regional_intelligence_mode:
+            # Regional evidence replaces these event collections below; building
+            # them first scans archives/files only to discard the entire result.
+            effective_show_weather_reports = False
+            effective_show_alert_reports = False
+            effective_show_infrastructure_reports = False
         observation_scope_applies = self._observation_focus_scopes_station_markers(
             observation_focus_enabled,
             report_focus_mode,
@@ -14877,6 +15384,7 @@ class StationsMapTab(QWidget):
             self._nets_db_fingerprint(),
             int(self._stations_revision or 0),
             self._map_advanced_filters_signature(),
+            self._map_activity_criteria() if self._current_map_mode_key() == "all" else (None, None),
         )
         if (
             regional_intelligence_mode
@@ -15078,6 +15586,35 @@ class StationsMapTab(QWidget):
         loaded_link_count = len(links)
         self._map_last_link_all_time_count = 0
 
+        from freqinout.core.map_station_activity import normalize_call as activity_call_key
+        activity_scope = (self._load_map_station_activity()
+                          if self._current_map_mode_key() == "all" and stations_allowed else {})
+        activity_by_call = activity_scope.get("by_call", {})
+        activity_filtered = self._current_map_mode_key() == "all" and self._map_activity_criteria() != (None, None)
+        station_points = self._map_activity_station_points()
+        positioned = {activity_call_key(point.callsign) for point in station_points}
+        for call, recorded in activity_by_call.items():
+            if call in positioned or not recorded.get("grid"):
+                continue
+            from freqinout.core.map_station_activity import reported_grid_center
+            location = reported_grid_center(recorded["grid"])
+            if location is None:
+                continue
+            meta = self.operator_index.get(call, {})
+            groups = sorted(meta.get("groups") or ())
+            station_points.append(StationPoint(callsign=call, grid=recorded["grid"],
+                lat=location[0], lon=location[1], state=str(meta.get("state") or ""),
+                group=groups[0] if groups else "", groups=groups,
+                role=str(meta.get("role") or ""), tier=str(meta.get("tier") or ""),
+                trusted=False, location_kind="Reported grid estimate"))
+            positioned.add(call)
+        unlocated = sorted(call for call in activity_by_call if call not in positioned
+                           and self._map_text_matches_query(search_text, call, self.operator_index.get(call, {})))
+        activity_summary = dict(enabled=self._current_map_mode_key() == "all" and stations_allowed,
+                                matching=len(activity_by_call), unlocated=len(unlocated),
+                                unlocated_calls=unlocated[:20], pending=activity_scope.get("pending",0),
+                                capped=activity_scope.get("capped",[]), unavailable=activity_scope.get("unavailable",[]),
+                                country=str(getattr(self,"_map_geographic_country","") or ""), filtered=activity_filtered)
         # Spread overlapping stations with the same base lat/lon
         markers = []
         weather_station_lookup: Dict[str, StationPoint] = {}
@@ -15085,7 +15622,7 @@ class StationsMapTab(QWidget):
         my_call = (self.settings.get("operator_callsign", "") or "").strip().upper()
         observation_scope_calls = (
             self._observation_station_scope_calls(max_age_sec=self.recency_seconds or 0)
-            if observation_focus_enabled
+            if observation_focus_enabled and not regional_intelligence_mode
             else set()
         )
         traffic_calls = {cs.upper() for cs in stats_lookup.keys()}
@@ -15112,7 +15649,7 @@ class StationsMapTab(QWidget):
             traffic_calls.update({c for c in self._now_reachable_callsigns if c})
         show_all_stations = (not self._links_active()) or sitrep_mode
         recent_calls: Set[str] = set()
-        if show_all_stations and self.recency_seconds and not sitrep_mode:
+        if show_all_stations and self.recency_seconds and not sitrep_mode and not regional_intelligence_mode:
             band_filter = self.band_combo.currentData() if hasattr(self, "band_combo") else {"type": "all"}
             recent_calls = self._cached_map_value(
                 "recent_calls",
@@ -15123,8 +15660,12 @@ class StationsMapTab(QWidget):
                 ),
                 ttl_sec=6.0,
             )
-        for pt in self._station_points_for_map():
+        recent_calls.update(activity_by_call)
+        for pt in station_points:
             cs_upper = pt.callsign.upper()
+            activity_call = activity_call_key(cs_upper)
+            if activity_filtered and activity_call not in activity_by_call and cs_upper != my_call:
+                continue
             if self._marker_station_matches_filters(
                 cs_upper,
                 group_filter="" if sitrep_mode else group_filter,
@@ -15136,6 +15677,10 @@ class StationsMapTab(QWidget):
                 base_cs = JS8LogLinkIndexer._base_callsign(cs_upper)
                 if base_cs:
                     weather_station_lookup.setdefault(base_cs, pt)
+            if regional_intelligence_mode:
+                # Keep the position lookup above for density evidence; this
+                # view never publishes individual station markers.
+                continue
             if not self._marker_station_matches_filters(
                 cs_upper,
                 group_filter="" if sitrep_mode else group_filter,
@@ -15160,8 +15705,8 @@ class StationsMapTab(QWidget):
             if not show_all_stations:
                 if cs_upper not in traffic_calls and cs_upper != my_call:
                     continue
-            elif recent_calls:
-                if cs_upper not in recent_calls and cs_upper != my_call:
+            elif self.recency_seconds and self._current_map_mode_key() == "all":
+                if cs_upper not in recent_calls and activity_call not in recent_calls and cs_upper != my_call:
                     continue
             if observation_scope_applies:
                 base_cs = JS8LogLinkIndexer._base_callsign(cs_upper)
@@ -15182,7 +15727,8 @@ class StationsMapTab(QWidget):
 
         observation_report_max_age_sec = int(self.recency_seconds or 0)
         report_focus_active = bool(
-            observation_focus_enabled and report_focus_mode in {"hf_reports", "local_reports", "all_reports", "mesh_nodes"}
+            not regional_intelligence_mode
+            and observation_focus_enabled and report_focus_mode in {"hf_reports", "local_reports", "all_reports", "mesh_nodes"}
         )
         report_focus_events = (
             self._build_map_report_focus_events(
@@ -15413,6 +15959,15 @@ class StationsMapTab(QWidget):
                         "fema_region": STATE_TO_FEMA_REGION.get(str(pt.state or "").strip().upper(), ""),
                         "modes": modes,
                         "app_uses": uses,
+                        **({"activity_snapshot": dict(activity_by_call.get(activity_call_key(cs_upper),
+                              {"events":[], "as_of":getattr(self,"_map_as_of_ts",0)}),
+                              position_basis=("Reported grid estimate" if pt.location_kind == "Reported grid estimate"
+                                              else "Saved operator location"))} if self._current_map_mode_key() == "all" else {}),
+                        "station_context_snapshot": {
+                            "tools": uses, "modes": modes,
+                            "last_seen_ts": activity.get("overall_last_seen_ts", 0),
+                            "last_seen_source": activity.get("overall_last_seen_source", ""),
+                        },
                         "detected": detected_capabilities,
                         "spotter_map_form": spotter_map_form,
                         "spotter_map_summary": spotter_map_summary,
@@ -15429,6 +15984,7 @@ class StationsMapTab(QWidget):
                         ],
                         "label": pt.callsign if self.show_callsigns else "",
                         "last_seen": _fmt_ts(activity.get("overall_last_seen_ts", 0)),
+                        "js8_last_seen": _fmt_ts(activity.get("js8_last_seen_ts", 0)),
                         "last_spotter": _fmt_ts(stats.get("last_spotter", 0)),
                         "direct_snr": stats.get("direct_snr"),
                         "avg_snr_excl_my": stats.get("avg_snr_excl_my"),
@@ -15489,7 +16045,7 @@ class StationsMapTab(QWidget):
             display_markers = markers if self.show_station_markers and stations_allowed else []
             display_links = links if self.show_link_paths else []
             if (self.show_station_markers and stations_allowed) or display_links:
-                own = next((point for point in self._station_points_for_map() if point.callsign.upper() == my_call), None)
+                own = next((point for point in station_points if point.callsign.upper() == my_call), None)
                 if own is not None and not any(marker.get("callsign") == my_call for marker in display_markers):
                     status = spotter_status_lookup.get(my_call, {})
                     display_markers.append({
@@ -15545,6 +16101,7 @@ class StationsMapTab(QWidget):
 
         native_payload: Dict[str, object] = {
             "map_mode": self._current_map_mode_key(),
+            "activity_summary": activity_summary,
             "markers": display_markers,
             "links": display_links,
             "weather_events": weather_events,
@@ -15771,6 +16328,20 @@ class StationsMapTab(QWidget):
             # health should update labels/chips and not rebuild this payload.
             from freqinout.gui.mesh_map_snapshot import enrich_mesh_map_snapshot
             enriched_payload = build_native_overlay_projection(enrich_mesh_map_snapshot(pending_payload))
+            context = pending_payload.get("_snapshot_context")
+            if isinstance(context, Mapping):
+                item_context = {key: value for key, value in context.items()
+                                if key not in {"selectors", "combo_signatures", "band"}}
+                for key in ("markers", "weather_events", "alert_events", "infrastructure_events", "links", "polygons", "state_labels", "region_labels", "grid_labels", "city_labels"):
+                    collection = enriched_payload.get(key)
+                    if not isinstance(collection, (list, tuple)):
+                        continue
+                    enriched_payload[key] = [dict(item) if isinstance(item, dict) else item for item in collection]
+                    for item in enriched_payload[key]:
+                        if isinstance(item, dict):
+                            item["_snapshot_context"] = dict(item_context)
+                            if isinstance(item.get("payload"), dict):
+                                item["payload"] = dict(item["payload"], _snapshot_context=dict(item_context))
             payload = json.dumps(enriched_payload)
             return _MapProjectionSnapshotResult(
                 generation=generation,
@@ -15835,11 +16406,17 @@ class StationsMapTab(QWidget):
             return
         payload = result.payload
         sig = result.signature or str(hash(payload))
-        if sig == getattr(self, "_last_map_payload_sig", None):
+        renderer = getattr(self, "_native_map_renderer", None)
+        if (sig == getattr(self, "_last_map_payload_sig", None) and sig == getattr(self, "_map_presented_signature", None)
+                and renderer is getattr(self, "_map_presented_renderer", None)
+                and renderer is not None and renderer.is_available()
+                and getattr(renderer, "renderer_state", "ready") == "ready"):
             if self._map_visible and self._app_active:
+                self._map_presented_at = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S UTC")
                 self._set_map_runtime_state("ready", self._map_ready_detail_text())
             return
         pending_payload = dict(result.pending_payload)
+        self._map_pending_presentation = (payload_generation, sig)
         if pending_payload.get("map_mode") == "mesh_nodes":
             self._map_marker_count = len(pending_payload.get("markers") or [])
             self._map_link_count = len(pending_payload.get("links") or [])

@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from freqinout.core.config_backup import ConfigBackupResult, create_config_backup
+from freqinout.core.config_backup import ConfigBackupResult, create_config_backup, database_backup_root
 from freqinout.core.operating_group_identity import (
     ensure_operating_group_keys,
     operating_group_key_for_name,
@@ -484,7 +484,15 @@ def _link_hf_subscription_snapshots(conn: sqlite3.Connection) -> None:
             WHERE mapping.legacy_table_name='net_resources'
               AND mapping.legacy_resource_id=CAST(net_schedule_tab.resource_id AS TEXT)
         )
-        WHERE resource_id IS NOT NULL"""
+        WHERE resource_id IS NOT NULL
+          AND COALESCE(net_session_key,'')=''
+          AND COALESCE(accepted_session_version_hash,'')=''
+          AND COALESCE(accepted_resource_version_hash,'')=''
+          AND COALESCE(accepted_snapshot_json,'') IN ('','{}')
+          AND EXISTS (SELECT 1 FROM legacy_net_resource_map AS mapping
+                      WHERE mapping.legacy_table_name='net_resources'
+                        AND mapping.legacy_resource_id=CAST(net_schedule_tab.resource_id AS TEXT)
+                        AND mapping.net_session_key IS NOT NULL)"""
     )
     rows = conn.execute(
         """SELECT schedule.id,schedule.net_session_key,session.version_hash AS session_hash,
@@ -495,7 +503,11 @@ def _link_hf_subscription_snapshots(conn: sqlite3.Connection) -> None:
            LEFT JOIN net_directory_sessions AS session ON session.net_session_key=schedule.net_session_key
            LEFT JOIN frequency_resources AS frequency
              ON frequency.frequency_resource_key=session.frequency_resource_key
-           WHERE schedule.net_session_key IS NOT NULL"""
+           WHERE schedule.net_session_key IS NOT NULL
+             AND session.version_hash IS NOT NULL
+             AND COALESCE(schedule.accepted_session_version_hash,'')=''
+             AND COALESCE(schedule.accepted_resource_version_hash,'')=''
+             AND COALESCE(schedule.accepted_snapshot_json,'') IN ('','{}')"""
     ).fetchall()
     for row in rows:
         snapshot = {
@@ -571,7 +583,8 @@ def apply_resource_catalog_migration(
     ]
     backup_dir: str | None = None
     if backup_paths:
-        result = backup_factory(backup_paths, reason="pre-resource-catalog-ln1")
+        backup_options = {"backup_root": database_backup_root(nets_path)} if backup_factory is create_config_backup else {}
+        result = backup_factory(backup_paths, reason="pre-resource-catalog-ln1", **backup_options)
         _validate_backup(result, backup_paths)
         backup_dir = result.backup_dir
 
@@ -747,6 +760,7 @@ def synchronize_legacy_rows_in_connection(
     conn: sqlite3.Connection,
     *,
     authority_state: str = "canonical",
+    changed_resource_ids: tuple[int, ...] | None = None,
 ) -> ResourceCatalogMigrationReport:
     """Refresh legacy projections inside a caller-owned write transaction.
 
@@ -764,6 +778,9 @@ def synchronize_legacy_rows_in_connection(
         for row in conn.execute("SELECT * FROM net_resources ORDER BY id").fetchall()
     ] if table_exists(conn, "net_resources") else []
     expected = {(item.legacy_table_name, item.legacy_resource_id) for item in rows}
+    scoped = None if changed_resource_ids is None else {str(value) for value in changed_resource_ids}
+    if scoped is not None:
+        rows = [item for item in rows if item.legacy_resource_id in scoped]
     # Compatibility writes own only net_resources; Settings profile mappings
     # remain intact until their own migration/cutover path changes them.
     stale = conn.execute(
@@ -772,6 +789,8 @@ def synchronize_legacy_rows_in_connection(
     stale_identities = {
         ("net_resources", str(row["legacy_resource_id"])) for row in stale
     } - expected
+    if scoped is not None:
+        stale_identities = {identity for identity in stale_identities if identity[1] in scoped}
     if stale_identities:
         retained = {
             (str(row["legacy_table_name"]), str(row["legacy_resource_id"]))
@@ -779,7 +798,8 @@ def synchronize_legacy_rows_in_connection(
         } - stale_identities
         _remove_stale_shadow_rows(conn, retained)
     now = _now()
-    _upsert_bundled_reference(conn, now)
+    if scoped is None:
+        _upsert_bundled_reference(conn, now)
     unchanged = 0
     for item in rows:
         previous = conn.execute(
@@ -807,6 +827,8 @@ def synchronize_legacy_rows_in_connection(
              "review_required" if item.classification.startswith("review_required") else "ready",
              _canonical({"diagnostics": list(item.diagnostics), "legacy_row": dict(item.legacy_row)}), now),
         )
+    if scoped is not None:
+        return _report(rows, group_updates=0, authority_state=authority_state, unchanged=unchanged)
     _link_hf_subscription_snapshots(conn)
     conn.execute(
         """INSERT OR REPLACE INTO resource_catalog_migration_state

@@ -11,7 +11,7 @@ cache-only.
 from dataclasses import dataclass
 import re
 
-from freqinout.core.message_summary import message_source_label, normalize_message_source_family
+from freqinout.core.message_summary import is_local_ncs_report, message_source_label, normalize_message_source_family
 
 
 _RRSR_RE = re.compile(
@@ -46,6 +46,8 @@ def message_row_source_label(row: object) -> str:
     """Return a concise operator-facing source aligned with Inbox Focus."""
 
     payload = getattr(row, "payload", None)
+    if _is_local_ncs_row(row, payload):
+        return "Local NCS"
     display_type = str(
         getattr(payload, "display_type", "") or getattr(row, "display_type", "") or ""
     ).strip().lower()
@@ -67,6 +69,8 @@ def message_row_kind_label(row: object) -> str:
     """Return semantic content kind without conflating it with source."""
 
     payload = getattr(row, "payload", None)
+    if _is_local_ncs_row(row, payload):
+        return "Local NCS report"
     receipt = commstat_status_receipt(
         getattr(payload, "body_preview", ""),
         getattr(payload, "summary", ""),
@@ -114,9 +118,10 @@ def message_row_narrative_label(row: object) -> str:
     """Combine semantic kind and summary once for the default scan surface."""
 
     kind = message_row_kind_label(row)
-    summary = str(getattr(row, "title", "") or "").strip()
+    payload = getattr(row, "payload", None)
+    local_subject = getattr(payload, "subject", "") if _is_local_ncs_row(row, payload) else ""
+    summary = str(local_subject or getattr(row, "title", "") or "").strip()
     if not summary:
-        payload = getattr(row, "payload", None)
         summary = str(
             getattr(payload, "summary", "")
             or getattr(payload, "subject", "")
@@ -128,6 +133,10 @@ def message_row_narrative_label(row: object) -> str:
     if summary.casefold().startswith(kind.casefold()):
         return summary
     return f"{kind} · {summary}"
+
+
+def _is_local_ncs_row(row: object, payload: object) -> bool:
+    return is_local_ncs_report(payload, source_family=getattr(row, "origin", ""), message_type=getattr(row, "msg_type", ""))
 
 
 def status_receipt_summary(*, sender: object, receipt: CommStatStatusReceipt) -> str:

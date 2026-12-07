@@ -79,16 +79,24 @@ def extract_hdr_call_text(text: str, marker: str) -> str:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     for idx, line in enumerate(lines):
         if line.lower().startswith(str(marker or "").lower()):
-            for nxt in lines[idx + 1 :]:
-                match = re.search(r"\b@?[A-Z]{1,2}\d[A-Z0-9]{1,5}\b|\b@[A-Z0-9_-]{2,}\b", nxt.upper())
-                if match:
-                    return match.group(0).strip().upper()
+            inline = line[len(marker):].strip()
+            inline = re.sub(r"^\d+(?:\s+|$)", "", inline)
+            value = inline or (lines[idx + 1] if idx + 1 < len(lines) else "")
+            match = re.match(r"(?:@[A-Z0-9_-]{2,}|[A-Z]{1,2}\d[A-Z0-9]{1,5}(?:/[A-Z0-9]{1,4})?)(?=\s|$)", value.upper())
+            if match:
+                return match.group(0)
             break
     return ""
 
 
+def _explicit_address(text: str, label: str) -> str:
+    match = re.search(rf"(?im)^(?::mg:\d+)?[ \t]*{label}:[ \t]*([^\r\n]+)", text)
+    value = match.group(1).strip().upper() if match else ""
+    return value if looks_like_group_or_call_text(value) else ""
+
+
 def extract_sender_from_form_text(text: str, path: Path) -> str:
-    sender = extract_hdr_call_text(text, ":hdr_fm:")
+    sender = extract_hdr_call_text(text, ":hdr_fm:") or _explicit_address(text, "FROM")
     if sender:
         return sender
     for tok in re.split(r"[-_\\s]+", path.stem):
@@ -112,9 +120,12 @@ def apply_common_l_field_metadata_fallback(meta: dict[str, str], fields: Mapping
 
     l01 = values.get("L01", "")
     l02 = values.get("L02", "")
-    if l01 and looks_like_group_or_call_text(l01):
+    # A date-first form shifts addresses to L02/L03. Do not populate the
+    # generic L02 sender first: set_if_empty would retain the destination.
+    date_first = bool(l01 and looks_like_form_date_text(l01))
+    if not date_first and l01 and looks_like_group_or_call_text(l01):
         set_if_empty("to", l01.upper())
-    if l02 and looks_like_group_or_call_text(l02):
+    if not date_first and l02 and looks_like_group_or_call_text(l02):
         set_if_empty("from", l02.upper())
 
     l03 = values.get("L03", "")
@@ -142,7 +153,7 @@ def apply_common_l_field_metadata_fallback(meta: dict[str, str], fields: Mapping
             candidates.append(str(value or "").strip())
         return max(candidates, key=len) if candidates else ""
 
-    if l01 and looks_like_form_date_text(l01):
+    if date_first:
         set_if_empty("date_summary", form_date_summary(l01))
         if l02 and looks_like_group_or_call_text(l02):
             set_if_empty("to", l02.upper())
@@ -197,10 +208,10 @@ def extract_form_metadata_from_text(
     if not text:
         return {}
     meta: dict[str, str] = {"_raw_head": text}
-    from_call = extract_sender_from_form_text(text, path)
+    from_call = extract_hdr_call_text(text, ":hdr_fm:") or _explicit_address(text, "FROM")
     if from_call:
         meta["from"] = from_call
-    to_call = extract_hdr_call_text(text, ":hdr_to:")
+    to_call = extract_hdr_call_text(text, ":hdr_to:") or _explicit_address(text, "TO")
     if to_call:
         meta["to"] = to_call
     subject = match_field_text(text, r":sub:\s*(.*?)\s*(?=:)")
@@ -234,6 +245,10 @@ def extract_form_metadata_from_text(
             elif label_key in {"message", "body", "comments", "remarks", "narrative"}:
                 meta.setdefault("body", value)
         apply_common_l_field_metadata_fallback(meta, fields)
+    if not meta.get("from"):
+        sender = extract_hdr_call_text(text, ":hdr_ed:") or extract_sender_from_form_text(text, path)
+        if sender:
+            meta["from"] = sender
     if "date_summary" not in meta:
         for pattern in (
             r"\b(\d{6}[-_\sT]?\d{4,6}z?)\b",

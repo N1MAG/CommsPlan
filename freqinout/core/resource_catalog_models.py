@@ -230,3 +230,62 @@ class VersionComparison:
     current_version_hash: str | None
     update_available: bool
     diffs: Tuple[FieldDiff, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True, slots=True)
+class FrequencyReferenceDetails:
+    publisher: str = ""
+    url: str = ""
+    checked: str | None = None
+    revision: str | None = None
+    country: str = ""
+    states: tuple[str, ...] = ()
+    collection: str = ""
+    application: str = ""
+    purpose: str = ""
+    meaning: str = ""
+    notes: str = ""
+    reference_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PublisherReference:
+    key: str
+    label: str
+    url: str
+    country: str = "US"
+    states: tuple[str, ...] = ()
+    coverage: str = ""
+    kind: str = "discovery"
+    checked: str | None = None
+    revision: str | None = None
+    notes: str = ""
+
+
+@dataclass(frozen=True)
+class ResourceCatalogSnapshot:
+    """Qt-free coherent publication shared by desktop and future API readers."""
+    sources: Mapping[str, CatalogSource]
+    frequencies: tuple[FrequencyResource, ...]
+    entries: tuple[NetDirectoryEntry, ...]
+    sessions_by_entry: Mapping[str, tuple[NetDirectorySession, ...]]
+    frequency_usage: Mapping[str, ResourceUsage]
+    entry_usage: Mapping[str, ResourceUsage]
+    session_usage: Mapping[str, ResourceUsage]
+    discovery_details: Mapping[str, FrequencyReferenceDetails] = field(default_factory=dict)
+    publisher_references: tuple[PublisherReference, ...] = ()
+    discovery_states: tuple[tuple[str, str], ...] = ()
+    frequency_total: int | None = None
+    directory_total: int | None = None
+    entry_metadata: Mapping[str, FrequencyReferenceDetails] = field(default_factory=dict)
+    directory_detail_key: str | None = None
+    session_counts: Mapping[str, int] = field(default_factory=dict)
+    profile_identity: tuple[str, int, int] | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("frequencies", "entries", "publisher_references", "discovery_states"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+        object.__setattr__(self, "sessions_by_entry", {key: tuple(values) for key, values in self.sessions_by_entry.items()})
+        for name in ("sources", "sessions_by_entry", "frequency_usage", "entry_usage",
+                     "session_usage", "discovery_details", "entry_metadata", "session_counts"):
+            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))

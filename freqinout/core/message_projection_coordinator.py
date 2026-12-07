@@ -55,6 +55,12 @@ from freqinout.core.sqlite_utils import (
 
 
 _SOURCE_SPECS: Mapping[str, Mapping[str, str]] = {
+    "local_report": {
+        "family": "local_report", "table": "local_operator_reports", "kind": "local_ncs_report",
+        "source_id": "'local_ncs:reports'", "watermark": "id", "key": "CAST(id AS TEXT)",
+        "version": "printf('%s:%s',id,COALESCE(updated_utc,created_utc))",
+        "where": "source_app='Local NCS' AND LOWER(TRIM(COALESCE(source_kind,'')))!='intelligence_entry'",
+    },
     "js8": {
         "family": "js8",
         "table": "js8_messages",
@@ -251,7 +257,7 @@ def reconcile_native_source_changes(
                        {spec['key']} AS external_key,
                        {spec['version']} AS source_version
                   FROM {table}
-                 WHERE {watermark_expr}>?
+                 WHERE {watermark_expr}>? AND ({spec.get("where", "1")})
                  ORDER BY {watermark_expr}
                  LIMIT ?
                 """,
@@ -397,6 +403,15 @@ class MessageProjectionCoordinator:
                 lease_seconds=30.0,
             )
         if not items:
+            from freqinout.core.intelligence_index_repair import prepare_index_repairs
+            repairs=prepare_index_repairs(self.db_path,limit=MAX_CYCLE_ITEMS,cancelled=event.is_set)
+            if repairs:
+                result=self._writer.commit_index_repairs(repairs,cancel_event=event)
+                return ProjectionCycleResult(discovered=discovered,prepared=len(repairs),committed=result['repaired'],
+                    deferred=0,state='cancelled' if event.is_set() else 'sliced')
+            context_result = self._writer.reconcile_intelligence_contexts(cancel_event=event)
+            if context_result.get('remaining'):
+                return ProjectionCycleResult(discovered=discovered,state='cancelled' if event.is_set() else 'sliced')
             return ProjectionCycleResult(
                 discovered=discovered,
                 deferred=1 if queued_before and not event.is_set() else 0,

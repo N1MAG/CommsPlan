@@ -130,6 +130,12 @@ HELP_CONTEXTS: Dict[str, HelpContext] = {
         title="Tools & Resources Help",
         summary="Reusable frequency and net-directory reference data, safe updates, retirement, and preview-first import/export.",
     ),
+    "tab.reference-tools": HelpContext(
+        key="tab.reference-tools",
+        anchor="reference-tools",
+        title="Reference Tools Help",
+        summary="Convert UTC and local dates accurately, or look up and spell the radio phonetic alphabet offline.",
+    ),
     "tab.shortwave": HelpContext(
         key="tab.shortwave",
         anchor="shortwave",
@@ -218,7 +224,7 @@ HELP_CONTEXTS: Dict[str, HelpContext] = {
         key="settings.varac",
         anchor="settings-varac-details",
         title="VarAC Settings Help",
-        summary="Radio-scoped VarAC application, runtime, inbox/outbox, inbound guard, cluster, launch, and health tasks. Station BBS administration is a separate top-level service.",
+        summary="Radio-scoped VarAC application, runtime, inbox/outbox, File RX Guard, cluster, launch, and health tasks. Station BBS administration is a separate top-level service.",
     ),
     "settings.message-auth": HelpContext(
         key="settings.message-auth",

@@ -48,7 +48,7 @@ from freqinout.core.logger import log
 from freqinout.core.product_identity import DISPLAY_NAME
 from freqinout.core.radio_operator_controls import SETTINGS_KEY as OPERATOR_CONTROLS_KEY, radio_choices, validated_timer_policy, POLICY_MODES, POLICY_INTERVALS
 from freqinout.core.logger import set_log_level
-from freqinout.core.config_paths import get_config_dir
+from freqinout.core.config_paths import get_config_dir, get_station_state_dir
 from freqinout.core.resource_catalog_migration import resource_catalog_authority_state
 from freqinout.core.shortwave_store import ShortwaveStore
 from freqinout.core.multi_radio_store import (
@@ -58,8 +58,15 @@ from freqinout.core.multi_radio_store import (
 )
 from freqinout.core.multi_rig_runtime_status import should_present_first_run_onboarding
 from freqinout.core.navigation_intent import NavigationIntent
-from freqinout.core.perf_metrics import emit_span, span as perf_span
+from freqinout.core.perf_metrics import PhaseTimings, emit_span, span as perf_span
 from freqinout.core.plan_context_service import PlanContextService
+from freqinout.core.tx_station_controller import TxStationController, resolve_station_endpoint
+from freqinout.core.tx_varac_setup import PREFERENCE_KEY as VARAC_HOLD_PREFERENCE, VaracPortMember
+from freqinout.gui.varac_tx_setup_controller import VaracTxSetupController
+from freqinout.core.tx_coordination_preference import PREFERENCE_KEY, TxCoordinationPreference
+from freqinout.core.tx_station_runtime import LocalTxAuthority
+from freqinout.core.swr_protection import SwrBinding, SwrProtectionController
+from freqinout.core.js8_send_service import js8_endpoint_from_radio_profile, js8_profile_allows_transmit
 from freqinout.core.settings_manager import SettingsManager
 from freqinout.core.operating_group_frequency import (
     ensure_operating_group_frequency_keys,
@@ -108,7 +115,7 @@ from freqinout.core.js8spotter_archive import load_js8spotter_archive_records
 from freqinout.core.js8_expect_runtime import build_expect_rf_guard_preflight
 from freqinout.core.ingest_runtime_status import active_runtime_source_view_rows, runtime_source_view_rows_from_skip_reasons
 from freqinout.core.station_health_summary import runtime_observability_items, summarize_station_health
-from freqinout.core.launch_orchestrator import LAUNCH_APP_ORDER
+from freqinout.core.launch_orchestrator import LAUNCH_APP_ORDER, LaunchOrchestrator
 from freqinout.core.mesh import (
     MeshConnectionWorker,
     MeshSendRequest,
@@ -122,9 +129,11 @@ from freqinout.core.mesh import (
 from freqinout.core.mesh.settings import MeshConnectionConfig
 from freqinout.core.ncs_session_contract import (
     active_ncs_session_flags,
-    active_ncs_session_summaries_by_kind,
     clear_persisted_active_ncs_sessions,
+    read_ncs_session_snapshots,
+    ncs_session_kind,
 )
+from freqinout.core.navigation_sessions import NavigationSessions
 from freqinout.core.source_control_rail import (
     SourceControlItem,
     source_control_mesh_items_from_configs,
@@ -138,7 +147,7 @@ from freqinout.core.view_contracts import (
     station_command_radio_from_mapping,
 )
 from freqinout.utils.timezones import get_timezone
-from freqinout.radio_interface.rigctl_client import rig_control_client_from_settings
+from freqinout.radio_interface.rigctl_client import rig_control_client_from_settings, legacy_radio_control_is_configured
 from freqinout.core.sdrpp_rigctl_receiver import receiver_control_client_from_profile
 from freqinout.radio_interface.js8_status import JS8ControlClient, VarACStatusClient
 from freqinout.radio_interface.fldigi_status import FldigiLogStatusClient
@@ -148,9 +157,8 @@ from freqinout.version import __version__
 from freqinout.gui.settings_tab import SettingsTab
 from freqinout.gui.current_page_stack import CurrentPageStack
 from freqinout.gui.daily_schedule_tab import DailyScheduleTab  # HF Frequency Schedule tab
-from freqinout.gui.net_schedule_tab import NetScheduleTab
+from freqinout.gui.hf_net_workspace import NetScheduleSummaryTab as NetScheduleTab
 from freqinout.gui.fldigi_net_control_tab import FldigiNetControlTab
-from freqinout.gui.net_tuning_actions import show_net_tuning_dialog
 from freqinout.gui.js8call_net_control_tab import JS8CallNetControlTab
 from freqinout.gui.freq_planner_tab import FreqPlannerTab
 from freqinout.gui.sop_tab import SOPTab
@@ -229,8 +237,10 @@ from freqinout.gui.qsy_helper import (
 from freqinout.gui.theme import (
     apply_app_theme,
     button_style,
+    navigation_button_style,
     control_height_for_font,
     fit_child_combo_boxes,
+    fit_text_action_button,
     label_style,
     led_style,
     resolve_theme,
@@ -298,8 +308,11 @@ class MainWindow(QMainWindow):
     _mesh_retry_requested = Signal(str)
     _mesh_send_requested = Signal(object)
 
-    def __init__(self, startup_status: Callable[[str], None] | None = None):
+    def __init__(self, startup_status: Callable[[str], None] | None = None, *, varac_independent_proxy=None,
+                 varac_stock_test: bool = False, varac_stock_ptt: bool = False,
+                 no_startup_launch: bool = False):
         super().__init__()
+        self._no_startup_launch = bool(no_startup_launch)
         # A packaged Windows process can expose the native QMainWindow surface
         # while its long constructor is still establishing child geometry,
         # even though CommsPlan has not called show() yet.  Keep that surface out of
@@ -377,6 +390,9 @@ class MainWindow(QMainWindow):
                 return factory()
 
         self.settings = _construct_startup_component("settings_manager", SettingsManager)
+        self._window_preferences = QSettings(str(self.settings.config_dir / "window-state.ini"), QSettings.IniFormat)
+        self._main_nav_user_preference = self._read_navigation_mode_preference()
+        self._nav_group_preferences_dirty = False
         with perf_span("startup.construct.action_feedback", min_ms=0.0):
             self.action_feedback_service = ActionFeedbackService()
         with perf_span("startup.construct.plan_context", min_ms=0.0):
@@ -402,7 +418,8 @@ class MainWindow(QMainWindow):
                 receiver_client_factory=receiver_control_client_from_profile,
             ),
         )
-        self.station_runtime_manager.sync_with_store(include_varac_sync_status=False)
+        with perf_span("startup.construct.station_runtime_sync", settings=self.settings):
+            self.station_runtime_manager.sync_with_store(include_varac_sync_status=False)
         self.hardware_lifecycle_service = shared_hardware_lifecycle_service(self.multi_radio_store)
         self.hardware_lifecycle_service.add_listener(
             self.station_runtime_manager.set_hardware_lifecycle_snapshot
@@ -430,7 +447,12 @@ class MainWindow(QMainWindow):
         self._mesh_runtime_restart_pending = False
         self._mesh_runtime_stopping = False
         self._mesh_manager_dialog: QDialog | None = None
-        self.setWindowTitle(f"{DISPLAY_NAME} de N1MAG (v{__version__})")
+        title = f"{DISPLAY_NAME} de N1MAG (v{__version__})"
+        if varac_stock_ptt:
+            title += " · VarAC stock FLRig PTT"
+        elif varac_stock_test:
+            title += " · VarAC RF-disabled test"
+        self.setWindowTitle(title)
         self._set_window_icon()
 
         # Central widget with sidebar navigation + stacked pages
@@ -462,7 +484,8 @@ class MainWindow(QMainWindow):
         # selection projection once at this lifecycle boundary so station-bar
         # health repaint never reconstructs a bundle.
         self._station_command_launch_monitor_cache: dict[int, tuple[tuple[str, bool], ...]] = {}
-        self._refresh_station_command_launch_monitor_cache()
+        with perf_span("startup.construct.launch_monitor_snapshot", settings=self.settings):
+            self._refresh_station_command_launch_monitor_cache()
         self._launch_progress_dialog: QProgressDialog | None = None
         self._launch_progress_total = 0
         self._launch_progress_done = 0
@@ -501,6 +524,7 @@ class MainWindow(QMainWindow):
             ),
         )
         workspace_started = time.perf_counter()
+        workspace_phases = PhaseTimings("startup.construct.workspace", settings=self.settings)
         if hasattr(self.controlfreq_tab, "set_local_nets_outlook_provider"):
             self.controlfreq_tab.set_local_nets_outlook_provider(self._build_local_nets_outlook)
         if hasattr(self.controlfreq_tab, "set_shortwave_listening_outlook_provider"):
@@ -523,6 +547,7 @@ class MainWindow(QMainWindow):
         self.station_bbs_tab: StationBbsTab | None = None
         self.fio_spotter_tab: FioSpotterTab | None = None
         self.resources_tab: QWidget | None = None
+        self.reference_tools_tab: QWidget | None = None
         self._refresh_station_health_scope_map()
         self._sop_data_refresh_pending = False
         self._sop_data_refresh_timer = QTimer(self)
@@ -552,6 +577,7 @@ class MainWindow(QMainWindow):
             "Managed BBS": self._create_station_bbs_tab,
             "CommsPlan Spotter": self._create_fio_spotter_tab,
             "Resources": self._create_resources_tab,
+            "Reference tools": self._create_reference_tools_tab,
             "Shortwave": self._create_shortwave_tab,
             "HF Operators": self._create_operator_history_tab,
             "Local Operators": self._create_local_operator_tab,
@@ -568,6 +594,7 @@ class MainWindow(QMainWindow):
             ("Managed BBS", self._placeholder_widget("Managed BBS")),
             ("CommsPlan Spotter", self._placeholder_widget("CommsPlan Spotter")),
             ("Resources", self._placeholder_widget("Resources")),
+            ("Reference tools", self._placeholder_widget("Reference tools")),
             ("Shortwave", self._placeholder_widget("Shortwave")),
             ("FreqPlanner", self._placeholder_widget("FreqPlanner")),
             ("SOP", self.sop_tab),
@@ -620,6 +647,7 @@ class MainWindow(QMainWindow):
             ("Map", "Map"),
             ("Inbox", "Messages"),
             ("Compose", "Messages"),
+            ("Intelligence", "Messages"),
             ("BBS", "Managed BBS"),
             ("CommsPlan Spotter", "CommsPlan Spotter"),
             ("FLDigi / SSB", "NCS-FLDigi/SSB"),
@@ -630,6 +658,7 @@ class MainWindow(QMainWindow):
             ("Call Finder", "Call Finder"),
             ("Local Reports", "Local Reports"),
             ("Frequencies", "Resources"),
+            ("Reference tools", "Reference tools"),
             ("Plan Builder", "FreqPlanner"),
             ("SOP Builder", "SOP"),
             ("HF Daily", "HF Schedule"),
@@ -652,6 +681,8 @@ class MainWindow(QMainWindow):
         self._nav_screen_index_map: dict[int, int] = {}
         self._nav_base_labels: list[str] = []
 
+        workspace_phases.mark("page_registry")
+
         # Build sidebar with scrollable nav zone + persistent status dock.
         self.nav_widget = QWidget()
         self.nav_widget.setMinimumWidth(150)
@@ -668,7 +699,6 @@ class MainWindow(QMainWindow):
         self.nav_collapse_btn.setAccessibleName("Collapse navigation")
         self.nav_collapse_btn.setToolTip("Collapse navigation to a compact workflow rail.")
         self.nav_collapse_btn.clicked.connect(lambda _checked=False: self._toggle_main_navigation())
-        nav_main_layout.addWidget(self.nav_collapse_btn, 0, Qt.AlignRight)
 
         # Logo above nav area (optional if file exists)
         self.logo_label = QLabel()
@@ -696,6 +726,8 @@ class MainWindow(QMainWindow):
         ledge_clock_layout.addWidget(self.ledge_local_time_label)
         ledge_clock_layout.addWidget(self.ledge_utc_time_label)
         nav_main_layout.addWidget(self.ledge_clock_widget)
+        # This changes the labels in the navigation below, not the dashboard.
+        nav_main_layout.addWidget(self.nav_collapse_btn, 0, Qt.AlignHCenter)
 
         # Scrollable navigation zone (buttons + map filters + group toggles).
         self.nav_scroll = QScrollArea(self.nav_widget)
@@ -719,7 +751,9 @@ class MainWindow(QMainWindow):
         self._station_health_alert_signature: tuple[object, ...] | None = None
         self._station_health_alert_inputs_signature: tuple[object, ...] | None = None
         self._ncs_nav_indices: dict[str, int] = {}
-        self._ncs_net_active: dict[str, bool] = self._active_ncs_session_flags_from_settings()
+        self._ncs_net_active: dict[str, bool] = {'FLDIGI': False, 'JS8': False, 'LOCAL': False}
+        self._ncs_navigation_sessions = NavigationSessions()
+        self._ncs_navigation_labels = {}
         self._nav_group_headers: dict[str, QPushButton] = {}
         self._nav_group_bodies: dict[str, QWidget] = {}
         self._nav_group_layouts: dict[str, QVBoxLayout] = {}
@@ -764,6 +798,8 @@ class MainWindow(QMainWindow):
                 btn.clicked.connect(lambda _=False: self.open_messages_section("inbox"))
             elif screen_label == "Messages" and button_label == "Compose":
                 btn.clicked.connect(lambda _=False: self.open_messages_section("compose"))
+            elif screen_label == "Messages" and button_label == "Intelligence":
+                btn.clicked.connect(lambda _=False: self.open_messages_section("intelligence"))
             elif screen_label == "Resources":
                 # Frequencies represents the Resources browser; its contextual
                 # Catalog/Directory/Import routes remain internal browser tabs.
@@ -789,6 +825,8 @@ class MainWindow(QMainWindow):
                 self._nav_screen_index_map.setdefault(screen_idx, btn_idx)
             elif screen_label == "Messages" and button_label == "Compose":
                 self._messages_nav_button_indices["compose"] = btn_idx
+            elif screen_label == "Messages" and button_label == "Intelligence":
+                self._messages_nav_button_indices["intelligence"] = btn_idx
             elif screen_label == "Resources":
                 section = "frequency_catalog"
                 # One main-navigation button represents every browser tab so a
@@ -834,6 +872,8 @@ class MainWindow(QMainWindow):
         nav_layout.addWidget(self.map_filters_container)
         self._init_map_filters()
         nav_layout.addStretch(1)
+
+        workspace_phases.mark("navigation")
 
         # Persistent status dock (outside nav scroll area; always visible).
         self.status_dock_widget = QWidget()
@@ -937,7 +977,7 @@ class MainWindow(QMainWindow):
 
         self._update_scheduler_action_button_widths()
         self._update_nav_layout_metrics()
-        QTimer.singleShot(0, self._sync_status_box_width)
+        QTimer.singleShot(0, self, self._sync_status_box_width)
 
         # Stacked content
         # Hidden primary pages must not inflate the active page or the native
@@ -946,6 +986,8 @@ class MainWindow(QMainWindow):
         self.stack = CurrentPageStack()
         for _label, widget in self._screens:
             self.stack.addWidget(widget)
+
+        workspace_phases.mark("status_dock_and_page_stack")
 
         # Right-side layout (notice bar + stacked content)
         right_container = QWidget()
@@ -1118,6 +1160,7 @@ class MainWindow(QMainWindow):
         # to the existing guarded command handlers; card publication itself is
         # cache-only and does not touch a runtime endpoint.
         self.radio_control_panel = RadioControlPanel(
+            dashboard_mode=True,
             callbacks=RadioCardCallbacks(
                 select=self._on_station_command_summary_radio_clicked,
                 qsy=self._on_radio_card_qsy,
@@ -1138,6 +1181,13 @@ class MainWindow(QMainWindow):
             theme=resolve_theme(self.settings),
             parent=self.station_command_radio_summary_widget,
         )
+        # Keep branding and clocks above the existing navigation, not in the
+        # station control surface. Dock receives its own cached clock labels.
+        self.radio_control_panel.setProperty("clockInNavigation", True)
+        self.logo_label.show()
+        self.ledge_clock_widget.show()
+        self.ledge_local_time_label.setWordWrap(True)
+        self.ledge_utc_time_label.setWordWrap(True)
         self.radio_control_panel.setVisible(False)
         self.radio_control_panel.full_requested.connect(self._restore_radio_control_panel_from_dock)
         self.radio_control_panel.minimized_changed.connect(self._on_radio_control_panel_minimized_changed)
@@ -1204,9 +1254,15 @@ class MainWindow(QMainWindow):
         # platform work area from remaining reachable.
         self.setMinimumSize(0, 0)
 
-        self._apply_app_theme()
+        workspace_phases.mark("station_control_bar")
+        theme_phases = PhaseTimings("startup.construct.theme", settings=self.settings)
+        self._apply_app_theme(startup_timings=theme_phases)
+        self._set_main_navigation_collapsed(
+            True if self._main_nav_user_preference is None else self._main_nav_user_preference
+        )
+        workspace_phases.mark("theme")
         self._ui_watchdog = UiEventLoopWatchdog(self)
-        self._ui_watchdog.start()
+        self._ui_watchdog.start(phase="startup")
         self._cpu_watchdog = ProcessCpuWatchdog()
         self._cpu_watchdog.start()
         self._sop_next_due_cache_ts = 0.0
@@ -1228,6 +1284,7 @@ class MainWindow(QMainWindow):
         self._runtime_client_signature: tuple[object, ...] | None = None
         self._station_command_last_refresh_monotonic = 0.0
 
+        workspace_phases.mark("watchdogs_and_timers")
         startup_policy = self._primary_runtime_policy()
         startup_suppressed = self._suppressed_screens_for_runtime(self._active_runtime_profile, startup_policy)
         self._lazy_prewarm_labels = self._runtime_lazy_prewarm_labels(startup_suppressed)
@@ -1241,18 +1298,16 @@ class MainWindow(QMainWindow):
             # Opt-in only: automatic construction can still monopolize the GUI
             # event loop on a production-sized station database.  The shell
             # remains responsive until the operator explicitly opens a screen.
-            QTimer.singleShot(3000, self._start_lazy_prewarm)
+            QTimer.singleShot(3000, self, self._start_lazy_prewarm)
 
         # Optional: apply callsign to tab captions if already configured
         self._apply_callsign_to_tab_titles()
 
+        workspace_phases.mark("initial_page_and_titles")
+
         # Start scheduler engine
         primary_runtime = self.station_runtime_manager.get_primary_runtime()
-        self.rig_client = (
-            primary_runtime.rig_client
-            if primary_runtime is not None and primary_runtime.rig_client is not None
-            else rig_control_client_from_settings(self.settings)
-        )
+        self.rig_client = MainWindow._resolve_station_rig_client(self, primary_runtime)
         self.js8_control = (
             primary_runtime.js8_control_client
             if primary_runtime is not None and primary_runtime.js8_control_client is not None
@@ -1264,8 +1319,11 @@ class MainWindow(QMainWindow):
             else self._new_varac_status_client()
         )
         self.fldigi_log_status = FldigiLogStatusClient()
-        emit_span("startup.construct.workspace_shell", (time.perf_counter() - workspace_started) * 1000.0,
-                  settings=self.settings, min_ms=0.0)
+        workspace_phases.mark("runtime_clients")
+        workspace_ms = (time.perf_counter() - workspace_started) * 1000.0
+        workspace_phases.publish()
+        theme_phases.publish()
+        emit_span("startup.construct.workspace_shell", workspace_ms, settings=self.settings, min_ms=0.0)
         self.scheduler = _construct_startup_component(
             "scheduler",
             lambda: SchedulerEngine(
@@ -1278,13 +1336,83 @@ class MainWindow(QMainWindow):
             ),
         )
         self._runtime_client_signature = self._runtime_client_signature_for_settings()
+        self.scheduler.fldigi_rx_clear_status.connect(self.settings_tab.set_fldigi_rx_clear_status)
+        self.settings_tab.rx_clear_policy_saving.connect(self.scheduler.set_rx_clear_policy_saving)
+        self.settings_tab.rx_clear_policy_applied.connect(self._on_rx_clear_policy_applied)
         try:
             if hasattr(self.scheduler, "set_runtime_timer_policy"):
                 self.scheduler.set_runtime_timer_policy(self._runtime_timer_policy_for(self._active_runtime_profile))
         except Exception as e:
             log.debug("MainWindow: failed to apply startup runtime timer policy: %s", e)
         self._notify_startup_status("Preparing schedule services…")
+        stock_ptt_setup = (sys.platform.startswith("linux") and not varac_stock_test
+                           and varac_independent_proxy is None)
+        self.scheduler._varac_independent_proxy = (self._stock_varac_proxy
+                                                    if varac_stock_test or varac_stock_ptt or stock_ptt_setup
+                                                    else varac_independent_proxy)
+        if varac_stock_ptt:
+            log.info("Stock FLRig VarAC PTT enabled for this Linux launch")
+        elif varac_stock_test:
+            log.warning("Stock FLRig VarAC RF-disabled test mode enabled for this launch")
+        self.swr_protection = SwrProtectionController(
+            self, get_station_state_dir() / "swr-protection.sqlite",
+            self._render_swr_protection, self.scheduler._command_safety_gate().invalidate,
+            profile_directory=get_config_dir(),
+        )
+        self.scheduler._swr_radio_blocked = self.swr_protection.radio_blocked
+        self._prime_tx_coordination_intent()
+        self.settings_tab.swr_protection_requested.connect(self.swr_protection.configure)
+        self.settings_tab.swr_clear_requested.connect(self.swr_protection.clear)
+        self._sync_swr_bindings()
+        self._sync_tx_coordination_wire_guards()
+        self._shutdown_registry.register(
+            "swr_protection", request_stop=self.swr_protection.stop,
+            is_stopped=self.swr_protection.is_stopped,
+        )
         self.scheduler.start()
+        self._tx_radio_authority = LocalTxAuthority(get_station_state_dir())
+        self._tx_radio_controllers: dict[int, TxStationController] = {}
+        self._tx_radio_names: dict[int, str] = {}
+        self._tx_radio_status: dict[int, tuple[bool, str]] = {}
+        self._tx_legacy_checked = False
+        self.tx_coordination_preference = TxCoordinationPreference(
+            self, self._apply_tx_coordination_intent, self._render_tx_coordination_status,
+            (self.settings_tab.settings, self.settings),
+            self._set_tx_coordination_radios,
+        )
+        self.settings_tab.tx_coordination_requested.connect(self._set_tx_coordination_enabled)
+        self.varac_tx_setup = VaracTxSetupController(
+            self, (self.settings_tab.settings, self.settings), authority_until=self._varac_tx_authority_until,
+            launch_orchestrator=self.launch_orchestrator,
+            stock_test_mode=varac_stock_test, stock_ptt_mode=varac_stock_ptt,
+            persistent_stock_ptt=stock_ptt_setup,
+            net_active=self.scheduler.varac_net_active,
+            net_deadline=self.scheduler.varac_net_deadline_reached,
+            authority_detail=self._varac_ptt_authority_detail,
+            renewal_until=lambda member: self._varac_tx_authority_until(member, owned=True),
+        )
+        self.varac_tx_setup.saved.connect(self._varac_tx_setup_saved)
+        self.varac_tx_setup.independent_routes_changed.connect(self._varac_independent_routes_changed)
+        self.varac_tx_setup.restore_status.connect(self._varac_tx_restore_status)
+        self.varac_tx_setup.recovery_status.connect(self._varac_ptt_recovery_status)
+        self.varac_tx_setup.recovery_issue.connect(self._varac_ptt_recovery_scan_issue)
+        self.varac_tx_setup.recovery_acknowledged.connect(self._varac_ptt_recovery_acknowledged)
+        self.settings_tab.varac_tx_setup_requested.connect(self._open_varac_tx_setup)
+        self.settings_tab.set_varac_tx_saved_scopes(self.settings.get(VARAC_HOLD_PREFERENCE, {}))
+        self.varac_tx_setup.restore_listeners()
+        self._shutdown_registry.register(
+            "varac_tx_setup", request_stop=self.varac_tx_setup.stop, is_stopped=self.varac_tx_setup.is_stopped,
+        )
+        self._shutdown_registry.register(
+            "tx_coordination_preference", request_stop=self.tx_coordination_preference.stop,
+            is_stopped=self.tx_coordination_preference.is_stopped,
+        )
+        self._shutdown_registry.register(
+            "tx_coordination",
+            request_stop=self._stop_tx_coordination,
+            is_stopped=self._tx_coordination_stopped,
+        )
+        self.tx_coordination_preference.refresh_radios(self.multi_radio_store.list_device_profiles)
         self.receiver_qualification = ReceiverQualificationCoordinator(
             self.scheduler.shared_endpoint_lane_registry(),
             receiver_control_client_from_profile,
@@ -1373,6 +1501,7 @@ class MainWindow(QMainWindow):
             pass
         try:
             self.scheduler.off_schedule_cleared.connect(self._on_off_schedule_cleared)
+            self.scheduler.radio_off_schedule_cleared.connect(self._on_radio_off_schedule_cleared)
         except Exception:
             pass
         try:
@@ -1422,10 +1551,16 @@ class MainWindow(QMainWindow):
                 app.applicationStateChanged.connect(self._on_application_state_changed)
             except Exception as e:
                 log.debug("MainWindow: UI lifecycle state wiring failed: %s", e)
+            if callable(getattr(app, "set_shutdown_owner", None)):
+                app.set_shutdown_owner(self)
+            else:
+                # Embedders with their own QApplication retain compatibility.
+                app.installEventFilter(self)
             app.aboutToQuit.connect(self._on_app_about_to_quit)
 
         self.on_hold_state_changed(force_reload=True)
 
+        self.settings_tab.settings_section_saved.connect(self._on_settings_section_saved)
         # Wire settings_saved signal
         def _connect_or_log(label, signal, slot) -> None:
             try:
@@ -1513,7 +1648,6 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self.launch_orchestrator.set_schedule_handoff_provider(self.scheduler.launch_schedule_apply_status)
-        self._window_preferences = QSettings(str(self.settings.config_dir / "window-state.ini"), QSettings.IniFormat)
         restore_full_window_geometry(self, self._window_preferences)
         self._screen_fit_controller = WindowScreenFitController(self, self._reflow_screen_geometry)
         self._notify_startup_status("Opening station workspace…")
@@ -1534,6 +1668,12 @@ class MainWindow(QMainWindow):
             self._station_command_summary_geometry_timer = timer
         if not timer.isActive():
             timer.start(0)
+
+    def begin_event_loop_monitoring(self) -> None:
+        """Reset startup age before the first show/event pump, not after it."""
+        watchdog = getattr(self, "_ui_watchdog", None)
+        if watchdog is not None:
+            watchdog.begin_event_loop()
 
     def release_startup_surface_shield(self) -> None:
         """Allow the completed Windows shell to be mapped exactly once."""
@@ -1617,7 +1757,7 @@ class MainWindow(QMainWindow):
         if bool(getattr(self, "_action_feedback_geometry_pending", False)):
             return
         self._action_feedback_geometry_pending = True
-        QTimer.singleShot(0, self._flush_action_feedback_geometry_sync)
+        QTimer.singleShot(0, self, self._flush_action_feedback_geometry_sync)
 
     def _flush_action_feedback_geometry_sync(self) -> None:
         """Release stale sibling geometry without refreshing station data."""
@@ -1862,7 +2002,7 @@ class MainWindow(QMainWindow):
             self._mark_ui_refresh_dirty("heavy_content_refresh")
             return
         if getattr(self, "_ui_refresh_dirty", False):
-            QTimer.singleShot(250, lambda: self._flush_visible_ui_refresh("heavy_content_refresh_complete"))
+            QTimer.singleShot(250, self, lambda: self._flush_visible_ui_refresh("heavy_content_refresh_complete"))
 
     def _mark_ui_refresh_dirty(self, reason: str = "") -> None:
         self._ui_refresh_dirty = True
@@ -1902,10 +2042,12 @@ class MainWindow(QMainWindow):
         )
 
     def _schedule_status_refresh(self) -> None:
+        if getattr(self, "_shutting_down", False):
+            return
         if getattr(self, "_status_refresh_pending", False) or getattr(self, "_status_refresh_running", False):
             return
         self._status_refresh_pending = True
-        QTimer.singleShot(0, self._flush_status_refresh)
+        QTimer.singleShot(0, self, self._flush_status_refresh)
 
     def _flush_status_refresh(self) -> None:
         self._status_refresh_pending = False
@@ -1917,12 +2059,12 @@ class MainWindow(QMainWindow):
         for offset_ms, (label, callback) in enumerate(callbacks):
             QTimer.singleShot(
                 offset_ms * 60,
-                lambda refresh_label=label, refresh_callback=callback: self._run_timed_ui_refresh(
+                self, lambda refresh_label=label, refresh_callback=callback: self._run_timed_ui_refresh(
                     refresh_label,
                     refresh_callback,
                 ),
             )
-        QTimer.singleShot(len(callbacks) * 60 + 10, lambda: setattr(self, "_status_refresh_running", False))
+        QTimer.singleShot(len(callbacks) * 60 + 10, self, lambda: setattr(self, "_status_refresh_running", False))
 
     def _schedule_station_command_bar_refresh(self, reason: str = "", *, force: bool = False) -> None:
         if not self._ui_refresh_allowed():
@@ -1932,7 +2074,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_station_command_refresh_pending", False):
             return
         self._station_command_refresh_pending = True
-        QTimer.singleShot(90, self._flush_station_command_bar_refresh)
+        QTimer.singleShot(90, self, self._flush_station_command_bar_refresh)
 
     def _on_scheduler_active_entry_changed(self, *_args) -> None:
         """Coalesce endpoint events into a calm, bounded UI presentation."""
@@ -1967,7 +2109,7 @@ class MainWindow(QMainWindow):
         delay_ms = 350
         if last_rendered > 0.0 and now - last_rendered < min_interval_sec:
             delay_ms = max(delay_ms, int((min_interval_sec - (now - last_rendered)) * 1000.0))
-        QTimer.singleShot(delay_ms, self._flush_scheduler_status_signal_refresh)
+        QTimer.singleShot(delay_ms, self, self._flush_scheduler_status_signal_refresh)
 
     def _flush_scheduler_status_signal_refresh(self) -> None:
         self._scheduler_status_signal_refresh_pending = False
@@ -1987,7 +2129,7 @@ class MainWindow(QMainWindow):
         if not force and last_refresh > 0.0 and now - last_refresh < min_interval_sec:
             self._station_command_refresh_pending = True
             delay_ms = max(40, int((min_interval_sec - (now - last_refresh)) * 1000.0))
-            QTimer.singleShot(delay_ms, self._flush_station_command_bar_refresh)
+            QTimer.singleShot(delay_ms, self, self._flush_station_command_bar_refresh)
             return
         self._station_command_last_refresh_monotonic = now
         self._run_timed_ui_refresh(
@@ -2002,7 +2144,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_station_command_layout_pending", False):
             return
         self._station_command_layout_pending = True
-        QTimer.singleShot(80, self._flush_station_command_layout)
+        QTimer.singleShot(80, self, self._flush_station_command_layout)
 
     def _flush_station_command_layout(self) -> None:
         self._station_command_layout_pending = False
@@ -2059,9 +2201,9 @@ class MainWindow(QMainWindow):
         try:
             widget = self.stack.currentWidget() if hasattr(self, "stack") else None
             if reason == "heavy_content_refresh_complete" and hasattr(widget, "on_background_refresh_complete"):
-                QTimer.singleShot(0, widget.on_background_refresh_complete)
+                QTimer.singleShot(0, self, widget.on_background_refresh_complete)
             elif widget is not None and hasattr(widget, "on_tab_activated"):
-                QTimer.singleShot(0, widget.on_tab_activated)
+                QTimer.singleShot(0, self, widget.on_tab_activated)
         except Exception:
             pass
 
@@ -2222,6 +2364,22 @@ class MainWindow(QMainWindow):
                 tab.on_operator_roster_changed()
         except Exception as exc:
             log.debug("MainWindow: Ops roster invalidation failed: %s", exc)
+
+    def _on_operator_bulk_metadata_update(self, _result=None) -> None:
+        """Metadata-only fanout; no native tag sync or GUI database reload."""
+        messages = getattr(self, "message_viewer_tab", None)
+        targets = (getattr(self, "stations_map_tab", None),
+                   getattr(self, "controlfreq_tab", None),
+                   getattr(messages, "intelligence_page", None))
+        for target in targets:
+            invalidate = getattr(target, "on_operator_roster_changed", None)
+            if callable(invalidate):
+                try:
+                    invalidate()
+                except Exception as exc:
+                    log.error("Operator metadata invalidation failed: %s", exc)
+        # Bulk edits do not change callsign/name/state, the only fields in the
+        # FLDigi known-operator completer. No reload or native-file write needed.
 
     def on_peer_schedule_data_changed(self) -> None:
         try:
@@ -2844,7 +3002,7 @@ class MainWindow(QMainWindow):
         # Follow-up pulses help UI converge quickly while scheduler/radio apply completes.
         for delay_ms in (300, 1100):
             try:
-                QTimer.singleShot(delay_ms, self._refresh_scheduler_status_panel)
+                QTimer.singleShot(delay_ms, self, self._refresh_scheduler_status_panel)
             except Exception:
                 pass
 
@@ -3644,7 +3802,7 @@ class MainWindow(QMainWindow):
             self._mesh_runtime_stopping = False
         self._mesh_runtime_restart_pending = False
         if configs:
-            QTimer.singleShot(0, self._start_mesh_runtime_if_enabled)
+            QTimer.singleShot(0, self, self._start_mesh_runtime_if_enabled)
 
     def _cancel_mesh_runtime_operation(self, adapter_id: str, request_class: str) -> None:
         worker = getattr(self, "_mesh_worker", None)
@@ -3667,7 +3825,7 @@ class MainWindow(QMainWindow):
             self._mesh_worker = None
             self._mesh_runtime_stopping = False
         if configs:
-            QTimer.singleShot(0, self._start_mesh_runtime_if_enabled)
+            QTimer.singleShot(0, self, self._start_mesh_runtime_if_enabled)
 
     def _manual_reconnect_mesh_runtime_now(self) -> None:
         """Retry configured adapters without replacing a healthy live worker."""
@@ -3759,7 +3917,7 @@ class MainWindow(QMainWindow):
         self._mesh_runtime_stopping = False
         if self._mesh_runtime_restart_pending and not self._shutdown_close_pending:
             self._mesh_runtime_restart_pending = False
-            QTimer.singleShot(0, self._start_mesh_runtime_if_enabled)
+            QTimer.singleShot(0, self, self._start_mesh_runtime_if_enabled)
 
     def _on_mesh_runtime_error(self, message: str) -> None:
         text = str(message or "").strip()
@@ -3826,7 +3984,7 @@ class MainWindow(QMainWindow):
             if isinstance(timer, QTimer):
                 timer.start()
             else:
-                QTimer.singleShot(350, lambda: self._refresh_station_command_bar(force=False))
+                QTimer.singleShot(350, self, lambda: self._refresh_station_command_bar(force=False))
         except Exception:
             pass
 
@@ -3851,6 +4009,12 @@ class MainWindow(QMainWindow):
         candidates.extend(entry[0] for entry in tuple(_MESH_RUNTIME_SHUTDOWN_GUARD))
         from freqinout.gui.operator_configuration_job import live_configuration_jobs
         candidates.extend(live_configuration_jobs())
+        from freqinout.gui.bbs_access_preparation import live_bbs_access_jobs
+        candidates.extend(live_bbs_access_jobs())
+        from freqinout.gui.qt_worker_retirement import live_retiring_threads
+        candidates.extend(live_retiring_threads())
+        from freqinout.gui.local_ncs_reader import live_local_ncs_jobs
+        candidates.extend(live_local_ncs_jobs())
         seen: set[int] = set()
         for thread in candidates:
             marker = id(thread)
@@ -3877,10 +4041,49 @@ class MainWindow(QMainWindow):
     def _on_app_about_to_quit(self):
         preferences = getattr(self, "_window_preferences", None)
         if preferences is not None and not self._shutting_down:
+            self._save_navigation_preferences()
             save_full_window_geometry(self, preferences)
         if self._shutting_down:
             return
         self._shutting_down = True
+        # Quiesce managed grants first, but retain scheduler/VarAC/RX evidence
+        # until owned effects have drained (or the existing bounded recovery
+        # deadline expires). Stopping every participant together can destroy
+        # the very idle evidence required to restore JS8 Autoreply.
+        self._shutdown_tx_drain_pending = True
+        self._shutdown_tx_drain_deadline = time.monotonic() + 3.0
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is not None:
+            try:
+                scheduler.begin_shutdown_drain()
+            except Exception as exc:
+                log.warning("Scheduler shutdown quiesce failed: %s", exc)
+        self._drain_tx_before_shutdown()
+
+    def _drain_tx_before_shutdown(self) -> None:
+        if not self._shutdown_tx_drain_pending:
+            return
+        try:
+            self._stop_tx_coordination()
+            stopped = self._tx_coordination_stopped()
+        except Exception as exc:
+            log.warning("TX Coordination shutdown drain failed: %s", exc)
+            stopped = False
+        if not stopped and time.monotonic() < self._shutdown_tx_drain_deadline:
+            QTimer.singleShot(25, self, self._drain_tx_before_shutdown)
+            return
+        if not stopped:
+            log.warning("TX Coordination drain deadline reached; continuing shutdown with recovery required")
+            for controller in getattr(self, "_tx_radio_controllers", {}).values():
+                try:
+                    if not controller.is_stopped():
+                        controller.abandon_shutdown()
+                except Exception as exc:
+                    log.warning("TX Coordination recovery shutdown failed: %s", exc)
+        self._shutdown_tx_drain_pending = False
+        self._finish_app_shutdown()
+
+    def _finish_app_shutdown(self) -> None:
         dock = getattr(self, "_radio_control_panel_dock_window", None)
         if dock is not None:
             dock.setEnabled(False)
@@ -4037,9 +4240,38 @@ class MainWindow(QMainWindow):
         except Exception as e:
             log.debug("MainWindow shutdown: transient widget close failed: %s", e)
 
+    def eventFilter(self, watched, event):
+        from PySide6.QtCore import QEvent
+        if (event.type() == QEvent.Quit and not getattr(self, '_allow_final_close', False)):
+            self.close()
+            return True
+        # QObject's default filter does not consume events. Do not round-trip
+        # constructor-time watched objects through the Shiboken base wrapper:
+        # QApplication also filters events while a QWidget is only partly built.
+        return False
+
+    def _settings_close_ready(self, retained):
+        self._settings_close_preparing = False
+        if retained:
+            self._settings_close_retained = True
+            self.setEnabled(False)
+            QTimer.singleShot(0, self, self.close)
+
     def closeEvent(self, event):
+        if not getattr(self, '_settings_close_retained', False):
+            event.ignore()
+            if not getattr(self, '_settings_close_preparing', False):
+                self._settings_close_preparing = True
+                settings = getattr(self, 'settings_tab', None)
+                prepare = getattr(settings, 'prepare_close', None)
+                if callable(prepare):
+                    prepare(self._settings_close_ready)
+                else:
+                    self._settings_close_ready(True)
+            return
         preferences = getattr(self, "_window_preferences", None)
         if preferences is not None and not getattr(self, "_shutdown_close_pending", False):
+            self._save_navigation_preferences()
             save_full_window_geometry(self, preferences)
         if not self._allow_final_close:
             event.ignore()
@@ -4053,7 +4285,7 @@ class MainWindow(QMainWindow):
                 # parents destroy a still-running QThread during process exit.
                 self.hide()
                 self._on_app_about_to_quit()
-                QTimer.singleShot(0, self._poll_graceful_close)
+                QTimer.singleShot(0, self, self._poll_graceful_close)
             return
         unsubscribe = getattr(self, "_action_feedback_unsubscribe", None)
         if callable(unsubscribe):
@@ -4066,11 +4298,20 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def _poll_graceful_close(self) -> None:
+        if getattr(self, "_shutdown_tx_drain_pending", False):
+            # Do not let the general three-second shutdown watchdog tear down
+            # dependencies while the coordinator is completing its own drain.
+            QTimer.singleShot(25, self, self._poll_graceful_close)
+            return
         live_threads: list[QThread] = []
         candidates = list(self.findChildren(QThread))
         candidates.extend(entry[0] for entry in tuple(_MESH_RUNTIME_SHUTDOWN_GUARD))
         from freqinout.gui.operator_configuration_job import live_configuration_jobs
         candidates.extend(live_configuration_jobs())
+        from freqinout.gui.bbs_access_preparation import live_bbs_access_jobs
+        candidates.extend(live_bbs_access_jobs())
+        from freqinout.gui.qt_worker_retirement import live_retiring_threads
+        candidates.extend(live_retiring_threads())
         seen: set[int] = set()
         for thread in candidates:
             marker = id(thread)
@@ -4118,7 +4359,7 @@ class MainWindow(QMainWindow):
                     ", ".join(registered_pending) or "none",
                 )
                 self._shutdown_wait_last_log = now
-            QTimer.singleShot(50, self._poll_graceful_close)
+            QTimer.singleShot(50, self, self._poll_graceful_close)
             return
         self._allow_final_close = True
         elapsed_ms = max(0.0, (time.monotonic() - self._shutdown_wait_started) * 1000.0)
@@ -4137,7 +4378,7 @@ class MainWindow(QMainWindow):
         # after the final close event has been accepted.
         app = QApplication.instance()
         if app is not None:
-            QTimer.singleShot(0, app.quit)
+            QTimer.singleShot(0, app, app.quit)
 
     def resizeEvent(self, event):
         try:
@@ -4152,7 +4393,7 @@ class MainWindow(QMainWindow):
                 self._station_command_last_layout_width = width
                 self._station_command_radio_summary_signature = None
                 if bool(getattr(self, "_adaptive_station_shell_enabled", False)):
-                    QTimer.singleShot(0, self._reflow_adaptive_station_shell)
+                    QTimer.singleShot(0, self, self._reflow_adaptive_station_shell)
                 self._schedule_station_command_bar_refresh("resize", force=False)
             self._schedule_station_command_layout(force=False)
             self._schedule_station_command_summary_geometry()
@@ -4164,6 +4405,8 @@ class MainWindow(QMainWindow):
             pass
         try:
             window_width = int(self.width() or 0)
+            if getattr(self, '_main_nav_user_preference', None) is not None:
+                return
             if window_width < 1080 and not bool(getattr(self, "_main_nav_collapsed", False)):
                 self._main_nav_auto_collapsed = True
                 self._set_main_navigation_collapsed(True)
@@ -4234,8 +4477,8 @@ class MainWindow(QMainWindow):
             local_text = now_local.strftime(f"Local {local_day} %H:%M:%S {abbr}")
         except Exception:
             local_text = "Local --"
-        self.ledge_local_time_label.setText(local_text)
-        self.ledge_utc_time_label.setText(utc_text)
+        self.ledge_local_time_label.setText(now_local.strftime("%H:%M %Z") if local_text != "Local --" else "Local --")
+        self.ledge_utc_time_label.setText(now_utc.strftime("%H:%M Z"))
         self.ledge_local_time_label.setToolTip(local_text)
         self.ledge_utc_time_label.setToolTip(utc_text)
         for label, value in (
@@ -4432,6 +4675,11 @@ class MainWindow(QMainWindow):
         return True
 
     def _show_compact_navigation_menu(self, anchor: QToolButton, group_key: str) -> None:
+        self._nav_focus_target = group_key
+        update = getattr(self, '_update_ncs_nav_button_styles', None)
+        if callable(update):
+            update()
+        self._sync_compact_navigation_selection(self._current_screen_label())
         menu = QMenu(anchor)
         menu.setObjectName("mainCompactNavFlyout")
         for button_label, screen_label in getattr(self, "_nav_specs", ()):
@@ -4445,7 +4693,7 @@ class MainWindow(QMainWindow):
                     getattr(self, "_messages_nav_context", "inbox")
                 )
             elif screen_label == "Settings":
-                expected_context = "main" if button_label == "Main" else "radios"
+                expected_context = {"Main": "main", "Software": "software"}.get(button_label, "radios")
                 is_current = is_current and expected_context == str(
                     getattr(self, "_settings_nav_context", "main")
                 )
@@ -4454,6 +4702,10 @@ class MainWindow(QMainWindow):
                 # its last-open catalog tab is intentionally remembered.
                 is_current = is_current and button_label == "Frequencies"
             action.setChecked(is_current)
+            kind = {'NCS-FLDigi/SSB': 'FLDIGI', 'NCS-JS8': 'JS8', 'NCS-Local': 'LOCAL'}.get(screen_label)
+            if kind and getattr(self, '_ncs_net_active', {}).get(kind):
+                action.setText(button_label + ' · Net running')
+                action.setToolTip(self._active_ncs_session_tooltip(kind))
             action.triggered.connect(
                 lambda _checked=False, label=button_label, screen=screen_label: self._activate_navigation_item(label, screen)
             )
@@ -4498,6 +4750,9 @@ class MainWindow(QMainWindow):
                 f"Open {accessible_label} choices." if target in grouped_keys else f"Open {accessible_label}."
             )
             button.setAccessibleName(accessible_label)
+            button.setProperty('navBaseLabel', label)
+            button.setProperty('navBaseAccessible', accessible_label)
+            button.setProperty('navBaseTooltip', button.toolTip())
             button.setProperty("navTarget", target)
             button.setProperty("navGroup", target in grouped_keys)
             if target in grouped_keys:
@@ -4523,7 +4778,7 @@ class MainWindow(QMainWindow):
 
     def _sync_compact_navigation_selection(self, screen_label: str) -> None:
         screen = str(screen_label or "").strip()
-        target = self._nav_group_for_screen_label(screen) or screen
+        target = getattr(self, '_nav_focus_target', None) or self._nav_group_for_screen_label(screen) or screen
         group = getattr(self, "nav_compact_button_group", None)
         if group is not None:
             group.setExclusive(False)
@@ -4531,6 +4786,25 @@ class MainWindow(QMainWindow):
             button.setChecked(str(button.property("navTarget") or "").strip() == target)
         if group is not None:
             group.setExclusive(True)
+        MainWindow._project_compact_navigation_activity(self)
+
+    def _project_compact_navigation_activity(self):
+        running = any(getattr(self, '_ncs_net_active', {}).values())
+        for button in getattr(self, 'nav_compact_buttons', ()):
+            active = running and button.property('navTarget') == 'NCS'
+            if button.property('navRunning') != active:
+                button.setProperty('navRunning', active)
+                button.style().unpolish(button)
+                button.style().polish(button)
+            label = str(button.property('navBaseLabel') or button.text())
+            set_widget_value(button, 'text', 'Net ●' if active else label)
+            viewed = self._nav_group_for_screen_label(self._current_screen_label()) or self._current_screen_label()
+            description = ('Navigation focus. ' if button.isChecked() else '') + ('Current workspace. ' if button.property('navTarget') == viewed else '') + ('NCS net running.' if active else '')
+            set_widget_value(button, 'accessibleDescription', description)
+            tooltip = str(button.property('navBaseTooltip') or '')
+            if active:
+                tooltip += '\n' + self._active_ncs_session_tooltip()
+            set_widget_value(button, 'toolTip', tooltip)
 
     def _style_compact_navigation(self, theme: Mapping[str, object]) -> None:
         widget = getattr(self, "nav_compact_widget", None)
@@ -4540,6 +4814,9 @@ class MainWindow(QMainWindow):
             "QToolButton#mainCompactNavButton {"
             f"background:{theme.get('surface_alt', '#ECEFF1')}; color:{theme.get('text', '#222222')};"
             f"border:1px solid {theme.get('border', '#CCCCCC')}; border-radius:6px; padding:2px;"
+            "}"
+            "QToolButton#mainCompactNavButton[navRunning=true] {"
+            f"border-bottom:3px solid {theme.get('warning')};"
             "}"
             "QToolButton#mainCompactNavButton:checked {"
             f"background:{theme.get('surface', '#FFFFFF')}; color:{theme.get('text', '#222222')};"
@@ -4552,7 +4829,30 @@ class MainWindow(QMainWindow):
 
     def _toggle_main_navigation(self) -> None:
         self._main_nav_auto_collapsed = False
-        self._set_main_navigation_collapsed(not bool(getattr(self, "_main_nav_collapsed", False)))
+        self._main_nav_user_preference = not bool(getattr(self, "_main_nav_collapsed", False))
+        self._set_main_navigation_collapsed(self._main_nav_user_preference)
+
+    def _read_navigation_mode_preference(self):
+        preferences = getattr(self, '_window_preferences', None)
+        if preferences is None or not preferences.contains('navigation/collapsed'):
+            return None
+        raw = preferences.value('navigation/collapsed')
+        if type(raw) is bool:
+            return raw
+        text = str(raw).strip().lower()
+        return True if text in {'true', '1'} else False if text in {'false', '0'} else None
+
+    def _save_navigation_preferences(self):
+        """Window chrome shares the existing shutdown-only geometry flush."""
+        preferences = getattr(self, '_window_preferences', None)
+        if preferences is None:
+            return
+        choice = getattr(self, '_main_nav_user_preference', None)
+        if choice is not None:
+            preferences.setValue('navigation/collapsed', bool(choice))
+        if getattr(self, '_nav_group_preferences_dirty', False):
+            preferences.setValue('navigation/groupStates', json.dumps(self._nav_group_states))
+            self._nav_group_preferences_dirty = False
 
     def _set_main_navigation_collapsed(self, collapsed: bool) -> None:
         self._main_nav_collapsed = bool(collapsed)
@@ -4560,7 +4860,7 @@ class MainWindow(QMainWindow):
             self.nav_collapse_btn.setText("≫" if collapsed else "≪")
             self.nav_collapse_btn.setAccessibleName("Expand navigation" if collapsed else "Collapse navigation")
             self.nav_collapse_btn.setToolTip(
-                "Expand full navigation." if collapsed else "Collapse navigation to a compact workflow rail."
+                "Show navigation labels." if collapsed else "Hide navigation labels; keep the icon navigation."
             )
         for widget in (
             getattr(self, "logo_label", None),
@@ -4569,6 +4869,9 @@ class MainWindow(QMainWindow):
             getattr(self, "status_dock_widget", None),
         ):
             if widget is not None:
+                if (getattr(self, "radio_control_panel", None) is not None
+                        and widget in {getattr(self, "logo_label", None), getattr(self, "ledge_clock_widget", None)}):
+                    continue
                 widget.setVisible(False if collapsed else widget not in {
                     getattr(self, "ledge_clock_widget", None),
                     getattr(self, "condition_level_container", None),
@@ -4593,7 +4896,7 @@ class MainWindow(QMainWindow):
                 central.layout().activate()
             self.station_command_bar.updateGeometry()
             self.station_command_radio_summary_scroll.updateGeometry()
-            QTimer.singleShot(0, self._reflow_adaptive_station_shell)
+            QTimer.singleShot(0, self, self._reflow_adaptive_station_shell)
         except Exception:
             pass
 
@@ -4623,7 +4926,12 @@ class MainWindow(QMainWindow):
             payload = pending.pop(radio_id)
             self._on_off_schedule_detected(payload)
             if pending and getattr(self, "_off_schedule_prompt", None) is None:
-                QTimer.singleShot(0, self._show_next_off_schedule_prompt)
+                QTimer.singleShot(0, self, self._show_next_off_schedule_prompt)
+
+    def _on_radio_off_schedule_cleared(self, radio_id: int) -> None:
+        self._dismiss_radio_off_schedule_prompt(int(radio_id))
+        self._station_command_radio_summary_signature = None
+        self._refresh_station_command_bar(force=False)
 
     def _on_off_schedule_cleared(self) -> None:
         # This compatibility signal represents only the primary prompt loop.
@@ -4809,7 +5117,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_off_schedule_prompt", None) is msg:
             self._off_schedule_prompt = None
             self._off_schedule_prompt_key = None
-        QTimer.singleShot(0, self._show_next_off_schedule_prompt)
+        QTimer.singleShot(0, self, self._show_next_off_schedule_prompt)
 
     def _on_varac_wait_detected(self, payload: dict) -> None:
         if self._shutting_down:
@@ -4989,7 +5297,7 @@ class MainWindow(QMainWindow):
         if hasattr(self.settings_tab, "show_settings_context"):
             QTimer.singleShot(
                 0,
-                lambda key=str(health_key or "freqinout"), ident=radio_id, ctx=self._settings_nav_context, expected=idx, epoch=navigation_epoch: self._run_if_screen_current(
+                self, lambda key=str(health_key or "freqinout"), ident=radio_id, ctx=self._settings_nav_context, expected=idx, epoch=navigation_epoch: self._run_if_screen_current(
                     expected,
                     epoch,
                     lambda: self.settings_tab.show_settings_context(
@@ -5002,7 +5310,7 @@ class MainWindow(QMainWindow):
         elif hasattr(self.settings_tab, "focus_section_by_health_key"):
             QTimer.singleShot(
                 0,
-                lambda key=str(health_key or "freqinout"), ident=radio_id, expected=idx, epoch=navigation_epoch: self._run_if_screen_current(
+                self, lambda key=str(health_key or "freqinout"), ident=radio_id, expected=idx, epoch=navigation_epoch: self._run_if_screen_current(
                     expected,
                     epoch,
                     lambda: self.settings_tab.focus_section_by_health_key(key, ident),
@@ -5036,15 +5344,24 @@ class MainWindow(QMainWindow):
         if index < 0:
             return False
         self._set_screen(index)
+        self._pending_plan_assignment_navigation = (index, int(getattr(self, "_navigation_epoch", 0)))
         delivered = self._deliver_plan_assignment_request()
         if not delivered:
-            QTimer.singleShot(0, self._deliver_plan_assignment_request)
+            QTimer.singleShot(0, self, self._deliver_plan_assignment_request)
         return delivered
 
     def _deliver_plan_assignment_request(self) -> bool:
         request = getattr(self, "_pending_plan_assignment_request", None)
         if not isinstance(request, dict):
             return False
+        navigation = getattr(self, "_pending_plan_assignment_navigation", None)
+        if navigation is not None:
+            index, epoch = navigation
+            if (self.stack.currentIndex() != index
+                    or int(getattr(self, "_navigation_epoch", 0)) != epoch):
+                self._pending_plan_assignment_request = None
+                self._pending_plan_assignment_navigation = None
+                return False
         tab = getattr(self, "freq_planner_tab", None)
         opener = getattr(tab, "open_radio_assignments", None)
         if not callable(opener):
@@ -5055,6 +5372,7 @@ class MainWindow(QMainWindow):
             log.exception("Unable to open Plan Builder radio assignments.")
             return False
         self._pending_plan_assignment_request = None
+        self._pending_plan_assignment_navigation = None
         return True
 
     def open_plan_assignment_repair(self, context: Mapping[str, object]) -> bool:
@@ -5142,7 +5460,7 @@ class MainWindow(QMainWindow):
 
         self.open_settings_section("radio_profiles", settings_nav_context="radios")
         if hasattr(self.settings_tab, "start_guided_add_radio"):
-            QTimer.singleShot(0, self.settings_tab.start_guided_add_radio)
+            QTimer.singleShot(0, self, self.settings_tab.start_guided_add_radio)
 
     def open_station_bbs(self) -> None:
         """Open the top-level, station-owned CommsPlan BBS service."""
@@ -5236,7 +5554,7 @@ class MainWindow(QMainWindow):
                     scroll.verticalScrollBar().setValue(max(0, int(intent.return_scroll_y)))
                 self.controlfreq_tab.refresh_local_nets_outlook()
 
-            QTimer.singleShot(0, restore_ops_context)
+            QTimer.singleShot(0, self, restore_ops_context)
 
     @staticmethod
     def _local_net_item_value(item: object, name: str) -> object:
@@ -5285,7 +5603,7 @@ class MainWindow(QMainWindow):
         self._set_screen(index)
         tab = self._get_tab_by_label("Shortwave")
         if tab is not None and hasattr(tab, "focus_reminder"):
-            QTimer.singleShot(0, lambda target=tab, key=str(reminder_key): target.focus_reminder(key))
+            QTimer.singleShot(0, self, lambda target=tab, key=str(reminder_key): target.focus_reminder(key))
 
     def _dismiss_shortwave_listening_occurrence(self, item: object) -> None:
         """Dismiss only the surfaced occurrence; it never changes source/schedule state."""
@@ -5312,7 +5630,7 @@ class MainWindow(QMainWindow):
         if tab is not None and hasattr(tab, "focus_schedule"):
             QTimer.singleShot(
                 0,
-                lambda target=tab, schedule=schedule_id, occurrence=occurrence_id: target.focus_schedule(
+                self, lambda target=tab, schedule=schedule_id, occurrence=occurrence_id: target.focus_schedule(
                     schedule, occurrence
                 ),
             )
@@ -5359,7 +5677,7 @@ class MainWindow(QMainWindow):
             return
         self._set_screen(index)
         if hasattr(self.sop_tab, "open_local_net_context"):
-            QTimer.singleShot(0, lambda target=self.sop_tab, context=intent: target.open_local_net_context(context))
+            QTimer.singleShot(0, self, lambda target=self.sop_tab, context=intent: target.open_local_net_context(context))
 
     def open_hf_net_subscription(self, session_keys: object) -> None:
         """Hand canonical directory sessions to the existing HF Nets editor."""
@@ -5372,7 +5690,7 @@ class MainWindow(QMainWindow):
         self._set_screen(idx)
         tab = self._get_tab_by_label("Net Schedule")
         if tab is not None and hasattr(tab, "open_directory_subscription"):
-            QTimer.singleShot(0, lambda target=tab, selected=keys: target.open_directory_subscription(selected))
+            QTimer.singleShot(0, self, lambda target=tab, selected=keys: target.open_directory_subscription(selected))
 
     def open_hf_net_schedule_for_session(self, net_session_key: object) -> None:
         """Open the named HF schedule that already follows a directory session."""
@@ -5385,7 +5703,7 @@ class MainWindow(QMainWindow):
         self._set_screen(idx)
         tab = self._get_tab_by_label("Net Schedule")
         if tab is not None and hasattr(tab, "open_directory_schedule"):
-            QTimer.singleShot(0, lambda target=tab, selected=key: target.open_directory_schedule(selected))
+            QTimer.singleShot(0, self, lambda target=tab, selected=key: target.open_directory_schedule(selected))
 
     def _open_station_health_runtime_source_related_view(self, payload: object) -> None:
         if not isinstance(payload, Mapping):
@@ -5456,7 +5774,7 @@ class MainWindow(QMainWindow):
         if idx < 0:
             return
         mode_key = str(mode or "inbox").strip().lower()
-        self._messages_nav_context = "compose" if mode_key == "compose" else "inbox"
+        self._messages_nav_context = mode_key if mode_key in {"inbox", "compose", "intelligence"} else "inbox"
         map_context = map_context_from_mapping(
             {
                 "group_filter": group_filter,
@@ -5511,7 +5829,21 @@ class MainWindow(QMainWindow):
                 apply_filter()
             search.setFocus(Qt.OtherFocusReason)
 
-        QTimer.singleShot(0, apply_focus)
+        QTimer.singleShot(0, self, apply_focus)
+
+    def open_fio_spotter_watch_manager(self) -> None:
+        index = self._screen_index_by_label.get('CommsPlan Spotter', -1)
+        if index < 0:
+            return
+        self._set_screen(index)
+
+        def show_manager():
+            if self.stack.currentIndex() != index:
+                return
+            tab = getattr(self, 'fio_spotter_tab', None)
+            if tab is not None:
+                tab.show_watch_manager()
+        QTimer.singleShot(0, self, show_manager)
 
     def open_fio_spotter_watch(self, candidate: Mapping[str, object]) -> None:
         """Open CommsPlan Spotter and stage one unsaved source-neutral watch."""
@@ -5528,7 +5860,7 @@ class MainWindow(QMainWindow):
             if callable(callback):
                 callback(payload)
 
-        QTimer.singleShot(0, apply_draft)
+        QTimer.singleShot(0, self, apply_draft)
 
     @Slot()
     def present_main_window(self) -> None:
@@ -5570,7 +5902,7 @@ class MainWindow(QMainWindow):
             focus(**context)
         except Exception as exc:
             log.debug("MainWindow: deferred map focus failed: %s", exc)
-        QTimer.singleShot(0, self._sync_map_filters_from_tab)
+        QTimer.singleShot(0, self, self._sync_map_filters_from_tab)
 
     def open_spotter_map(
         self,
@@ -5652,14 +5984,14 @@ class MainWindow(QMainWindow):
         if tab is not None and hasattr(tab, "show_context"):
             QTimer.singleShot(
                 0,
-                lambda: tab.show_context(
+                self, lambda: tab.show_context(
                     callsign=str(callsign or "").strip().upper(),
                     topic=str(topic_filter or "").strip(),
                     query=str(query or "").strip(),
                 ),
             )
         elif tab is not None and hasattr(tab, "show_callsign"):
-            QTimer.singleShot(0, lambda cs=str(callsign or "").strip().upper(): tab.show_callsign(cs))
+            QTimer.singleShot(0, self, lambda cs=str(callsign or "").strip().upper(): tab.show_callsign(cs))
 
     def _apply_messages_nav_context(self) -> None:
         tab = getattr(self, "message_viewer_tab", None)
@@ -5677,7 +6009,9 @@ class MainWindow(QMainWindow):
         if callable(setter):
             setter(dict(getattr(self, '_messages_nav_filter_context', {}) or {}).get('ncs_reader_context'))
         try:
-            if mode == "compose" and hasattr(tab, "show_compose_from_navigation"):
+            if mode == "intelligence" and hasattr(tab, "show_intelligence_from_navigation"):
+                tab.show_intelligence_from_navigation()
+            elif mode == "compose" and hasattr(tab, "show_compose_from_navigation"):
                 tab.show_compose_from_navigation()
                 context = dict(getattr(self, "_messages_nav_filter_context", {}) or {})
                 intent = context.get("compose_intent")
@@ -5713,6 +6047,10 @@ class MainWindow(QMainWindow):
                 tab.show_inbox_from_navigation()
         except Exception as exc:
             log.exception("MainWindow: failed applying Messages navigation context: %s", exc)
+            intent = dict(getattr(self, '_messages_nav_filter_context', {}) or {}).get('compose_intent')
+            if mode == 'compose' and isinstance(intent, dict) and intent.get('source') == 'sop_work':
+                from freqinout.gui.sop_compose_handoff import failed_navigation
+                failed_navigation(self, intent, str(exc))
             set_status = getattr(tab, "_set_compose_status", None)
             if mode == "compose" and callable(set_status):
                 try:
@@ -5806,11 +6144,14 @@ class MainWindow(QMainWindow):
             message_mode = ""
             section_key = ""
             if screen == "Settings":
-                action = "settings"
+                action = "software" if label == "Software" else "settings"
                 section_key = "radio_profiles" if label == "Radios" else "operator_info"
+                if label == "Software":
+                    label = "Software configuration"
+                    section_key = ""
             elif screen == "Messages":
                 action = "messages"
-                message_mode = "compose" if label == "Compose" else "inbox"
+                message_mode = label.lower() if label in {"Inbox", "Compose", "Intelligence"} else "inbox"
             self._quick_search_add_record(
                 records,
                 category="Go To",
@@ -5820,7 +6161,22 @@ class MainWindow(QMainWindow):
                 action=action,
                 section_key=section_key,
                 message_mode=message_mode,
-                keywords=f"{label} {screen} tab view navigation",
+                keywords=f"{label} {screen} tab view navigation" + (
+                    " app application software setup configuration configure settings" if action == "software" else ""
+                ),
+            )
+        for title, family, aliases in (
+            ("VarAC settings", "varac", "varac"),
+            ("JS8 settings", "js8call", "js8 js8call subspace js8 subspace"),
+            ("FLDigi settings", "fast_light", "fldigi fast light"),
+            ("FLamp settings", "fast_light", "flamp fast light"),
+            ("FLmsg settings", "fast_light", "flmsg fast light"),
+        ):
+            self._quick_search_add_record(
+                records, category="Settings", title=title,
+                subtitle="Configuration → Software", screen="Settings",
+                action="software", section_key=family,
+                keywords=f"{aliases} software app application setup configuration configure settings",
             )
         for title, section, keywords in (
             ("RF Guard", "radio_profiles", "safety antenna band overlap advanced frequency guard radio settings"),
@@ -5986,6 +6342,19 @@ class MainWindow(QMainWindow):
     def _activate_quick_search_result(self, record: Mapping[str, object]) -> None:
         action = str(record.get("action", "screen") or "screen").strip()
         screen = str(record.get("screen", "") or "").strip()
+        if action == "software":
+            family = str(record.get("section_key", "") or "")
+            radio_id = int(record.get("radio_id", 0) or 0) or None
+            if family:
+                self.settings_tab.open_software_administration(
+                    family_key=family, radio_id=radio_id, task_key="overview",
+                )
+            else:
+                self.open_settings_section(
+                    "software_administration", radio_id=radio_id,
+                    settings_nav_context="software",
+                )
+            return
         if action == "settings":
             self.open_settings_section(
                 str(record.get("section_key", "") or "operator_info"),
@@ -5993,7 +6362,7 @@ class MainWindow(QMainWindow):
             )
             return
         if action == "messages":
-            self.open_messages_mode(str(record.get("message_mode", "") or "inbox"))
+            self.open_messages_section(str(record.get("message_mode", "") or "inbox"))
             return
         if action == "health":
             self._open_station_health_detail(
@@ -6321,7 +6690,9 @@ class MainWindow(QMainWindow):
                 layout.addWidget(self.station_command_radio_summary_label, 4, 0)
                 if hasattr(self, "station_command_radio_prev_btn"):
                     layout.addWidget(self.station_command_radio_prev_btn, 4, 1)
-                layout.addWidget(self.station_command_radio_summary_scroll, 4, 2, 1, 2)
+                # This footer also owns Today and Station when no radio exists.
+                # Legacy paging controls are hidden; use the complete row.
+                layout.addWidget(self.station_command_radio_summary_scroll, 4, 0, 1, 16)
                 if hasattr(self, "station_command_radio_next_btn"):
                     layout.addWidget(self.station_command_radio_next_btn, 4, 4)
             if hasattr(self, "station_command_radio_admin_btn"):
@@ -6354,7 +6725,7 @@ class MainWindow(QMainWindow):
                 layout.addWidget(self.station_command_radio_summary_label, 2, 0)
                 if hasattr(self, "station_command_radio_prev_btn"):
                     layout.addWidget(self.station_command_radio_prev_btn, 2, 1)
-                layout.addWidget(self.station_command_radio_summary_scroll, 2, 2, 1, 9)
+                layout.addWidget(self.station_command_radio_summary_scroll, 2, 0, 1, 16)
                 if hasattr(self, "station_command_radio_next_btn"):
                     layout.addWidget(self.station_command_radio_next_btn, 2, 11)
             if hasattr(self, "station_command_radio_admin_btn"):
@@ -6364,7 +6735,7 @@ class MainWindow(QMainWindow):
             layout.setColumnStretch(9, 1)
             layout.setColumnStretch(15, 2)
 
-    def _apply_app_theme(self, *, force: bool = False):
+    def _apply_app_theme(self, *, force: bool = False, startup_timings: PhaseTimings | None = None):
         app = QApplication.instance()
         try:
             self.settings.reload()
@@ -6376,12 +6747,22 @@ class MainWindow(QMainWindow):
             tuple(sorted((str(key), repr(value)) for key, value in theme.items())),
             round(float(ui_text_scale), 4),
         )
+        if startup_timings is not None:
+            startup_timings.mark("resolve_appearance")
         if not force and appearance_signature == getattr(self, "_applied_appearance_signature", None):
             log.debug("UI_THEME|unchanged application theme refresh skipped")
             return
-        apply_app_theme(app, theme, ui_text_scale=ui_text_scale)
+        if startup_timings is not None and not force:
+            apply_app_theme(app, theme, ui_text_scale=ui_text_scale, reuse_global=True)
+        else:
+            apply_app_theme(app, theme, ui_text_scale=ui_text_scale)
         self._applied_appearance_signature = appearance_signature
-        fit_child_combo_boxes(self)
+        if startup_timings is not None:
+            startup_timings.mark("application_style")
+        # apply_app_theme already fits all existing application combos, including
+        # this shell. Page activation still fits controls constructed later.
+        if startup_timings is not None:
+            startup_timings.mark("fit_combo_boxes")
         self._set_logo_pixmap()
         self._update_log_indicator()
         if self._context_help_dialog is not None:
@@ -6413,6 +6794,8 @@ class MainWindow(QMainWindow):
                 )
             except Exception:
                 pass
+        if startup_timings is not None:
+            startup_timings.mark("shell_widgets")
         for widget in (
             self.freq_planner_tab,
             self.sop_tab,
@@ -6434,6 +6817,8 @@ class MainWindow(QMainWindow):
             self.station_overview_tab,
             self.station_health_tab,
             self.help_tab,
+            self.reference_tools_tab,
+            getattr(self, "_today_agenda_host", None),
         ):
             if widget is None:
                 continue
@@ -6459,6 +6844,8 @@ class MainWindow(QMainWindow):
         self._update_ncs_nav_button_styles()
         self._update_nav_layout_metrics()
         self._refresh_condition_level_panel()
+        if startup_timings is not None:
+            startup_timings.mark("pages_and_layout")
 
     def _placeholder_widget(self, label: str) -> QWidget:
         w = QWidget()
@@ -6517,6 +6904,10 @@ class MainWindow(QMainWindow):
                 nav_idx = self._settings_nav_button_indices.get(
                     str(getattr(self, "_settings_nav_context", "main") or "main")
                 )
+            elif label == "Messages":
+                nav_idx = self._messages_nav_button_indices.get(
+                    str(getattr(self, '_messages_nav_context', 'inbox') or 'inbox')
+                )
             elif label == "Resources":
                 nav_idx = self._resources_nav_button_indices.get(
                     str(getattr(self, "_resources_nav_context", "frequency_catalog") or "frequency_catalog")
@@ -6528,6 +6919,9 @@ class MainWindow(QMainWindow):
             btn = self.nav_buttons[nav_idx]
             if not btn.isChecked():
                 btn.setChecked(True)
+            update = getattr(self, '_update_ncs_nav_button_styles', None)
+            if callable(update):
+                update()
         except Exception:
             pass
 
@@ -6544,7 +6938,7 @@ class MainWindow(QMainWindow):
                 self._ensure_lazy_tab_loaded(label, idx)
         except Exception:
             pass
-        QTimer.singleShot(1500, self._prewarm_next_lazy_tab)
+        QTimer.singleShot(1500, self, self._prewarm_next_lazy_tab)
 
     def _create_freq_planner_tab(self) -> QWidget:
         with perf_span(
@@ -6575,6 +6969,8 @@ class MainWindow(QMainWindow):
                 settings_manager=SettingsManager(initialized_source=self.settings),
                 defer_compose=True,
             )
+            self.message_viewer_tab.localNcsReportRequested.connect(self._open_local_ncs_report)
+            self.message_viewer_tab.bbsAutomationProgress.connect(self._on_station_bbs_automation_progress)
             try:
                 self.settings_tab.settings_saved.connect(self.message_viewer_tab.on_settings_saved)
             except Exception:
@@ -6603,7 +6999,14 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             log.debug("MainWindow deferred screen signal wiring failed: %s: %s", key, exc)
 
+    def _open_today_agenda(self, checked=False):
+        from freqinout.gui.today_agenda_host import install_today
+        install_today(self).open()
+
     def _notify_ops_schedule_sources_changed(self):
+        today = getattr(self, '_today_agenda_host', None)
+        if today is not None:
+            today.controller.invalidate()
         tab = getattr(self, "controlfreq_tab", None)
         if tab is not None and hasattr(tab, "on_schedule_sources_changed"):
             tab.on_schedule_sources_changed()
@@ -6612,7 +7015,8 @@ class MainWindow(QMainWindow):
         with perf_span("main_window.create_hf_schedule_tab", settings=self.settings, min_ms=5.0):
             tab = DailyScheduleTab(
                 self, plan_context_service=self.plan_context_service, defer_initial_load=defer_initial_load,
-                settings_manager=SettingsManager(initialized_source=self.settings) if defer_initial_load else None,
+                settings_manager=SettingsManager(initialized_source=self.settings),
+                background_initial_load=not defer_initial_load,
             )
             self.hf_schedule_tab = tab
             self._connect_lazy_screen_signal(
@@ -6751,7 +7155,8 @@ class MainWindow(QMainWindow):
 
     def _open_independent_ncs_net(self, protocol):
         # Navigation only: never select a radio, adopt preparation or start a net.
-        index = getattr(self, '_ncs_nav_indices', {}).get(str(protocol).upper())
+        label = {'JS8': 'NCS-JS8', 'FLDIGI': 'NCS-FLDigi/SSB', 'LOCAL': 'NCS-Local'}.get(str(protocol).upper())
+        index = getattr(self, '_screen_index_by_label', {}).get(label)
         if index is not None:
             self._set_screen(index)
 
@@ -6806,6 +7211,22 @@ class MainWindow(QMainWindow):
         if not controller.run or controller.run['run_id'] != context.get('run_id'):
             controller.open_run(context.get('run_id', ''))
 
+    def open_sop_compose(self, work_view, intent):
+        from freqinout.gui.sop_compose_handoff import begin_navigation
+        begin_navigation(self, work_view, intent)
+
+    def accepts_sop_compose_handoff(self, intent):
+        from freqinout.gui.sop_compose_handoff import accepts_navigation
+        return accepts_navigation(self, intent)
+
+    def complete_sop_compose_handoff(self, intent):
+        from freqinout.gui.sop_compose_handoff import complete_navigation
+        complete_navigation(self, intent)
+
+    def return_to_sop_work(self, context, *, return_key=''):
+        from freqinout.gui.sop_compose_handoff import resume_navigation
+        return resume_navigation(self, context, return_key=return_key)
+
     def _create_local_ncs_tab(self) -> QWidget:
         with perf_span("main_window.create_local_ncs_tab", settings=self.settings, min_ms=5.0):
             tab = LocalNCSTab(self)
@@ -6820,6 +7241,7 @@ class MainWindow(QMainWindow):
                 getattr(tab, "net_status_changed", None),
                 self._on_ncs_net_status_changed,
             )
+            tab.report_saved.connect(lambda _report_id: self.request_message_projection_catchup(reason="local_ncs_report_saved"))
             self._wire_lazy_local_data_links()
             return tab
 
@@ -6844,6 +7266,7 @@ class MainWindow(QMainWindow):
             tab.set_identity_resolver(self._station_health_radio_identity_resolver)
             tab.set_runtime_item_provider(self._station_health_runtime_items)
             tab.set_runtime_source_provider(self._station_health_runtime_source_rows)
+            tab.ptt_recovery_requested.connect(self._acknowledge_varac_ptt_recovery)
             self._connect_lazy_screen_signal(
                 "station_health.related_view_requested",
                 getattr(tab, "related_view_requested", None),
@@ -6856,11 +7279,35 @@ class MainWindow(QMainWindow):
         with perf_span("main_window.create_station_bbs_tab", settings=self.settings, min_ms=5.0):
             tab = StationBbsTab(self, settings=self.settings)
             tab.catalog_published.connect(self._on_station_bbs_catalog_published)
+            tab.automation_scan_requested.connect(self._request_station_bbs_automation_scan)
             self.station_bbs_tab = tab
             return tab
 
+    def _request_station_bbs_automation_scan(self) -> None:
+        index = self._screen_index_by_label.get("Messages", -1)
+        if index < 0:
+            MainWindow._on_station_bbs_automation_progress(self, {"running": False, "error": "The received-file worker is unavailable."})
+            return
+        self._ensure_lazy_tab_loaded("Messages", index)
+        viewer = getattr(self, "message_viewer_tab", None)
+        request = getattr(viewer, "request_bbs_automation_scan", None)
+        if callable(request):
+            request()
+        else:
+            MainWindow._on_station_bbs_automation_progress(self, {"running": False, "error": "The received-file worker could not start. Open Inbox to review its status."})
+
+    def _on_station_bbs_automation_progress(self, progress) -> None:
+        tab = getattr(self, "station_bbs_tab", None)
+        update = getattr(tab, "set_automation_scan_progress", None)
+        if callable(update):
+            update(progress)
+
     def _on_station_bbs_catalog_published(self, snapshot) -> None:
-        """Publish to the separate Settings view without a synchronous reload."""
+        """Publish cache invalidations without reloading unrelated editors."""
+        viewer = getattr(self, 'message_viewer_tab', None)
+        invalidate = getattr(viewer, 'on_station_bbs_catalog_changed', None)
+        if callable(invalidate):
+            invalidate()
         tab = getattr(self, 'settings_tab', None)
         publish = getattr(getattr(tab, 'settings', None), 'publish_station_bbs_catalog', None)
         if callable(publish):
@@ -6878,6 +7325,13 @@ class MainWindow(QMainWindow):
             tab.return_requested.connect(self._return_navigation_intent)
             self.resources_tab = tab
             return tab
+
+    def _create_reference_tools_tab(self) -> QWidget:
+        from freqinout.gui.reference_tools_tab import ReferenceToolsWorkspace
+
+        tab = ReferenceToolsWorkspace(self)
+        self.reference_tools_tab = tab
+        return tab
 
     def _create_shortwave_tab(self) -> QWidget:
         from freqinout.gui.shortwave_tab import ShortwaveWorkspace
@@ -6937,6 +7391,10 @@ class MainWindow(QMainWindow):
                 getattr(tab, "operator_history_updated", None),
                 self._on_operator_history_local_update,
             )
+            self._connect_lazy_screen_signal(
+                "operator_history.metadata_updated", tab.operator_metadata_updated,
+                self._on_operator_bulk_metadata_update,
+            )
             return tab
 
     def _create_local_operator_tab(self) -> QWidget:
@@ -6978,8 +7436,9 @@ class MainWindow(QMainWindow):
 
     def _create_local_report_history_tab(self) -> QWidget:
         with perf_span("main_window.create_local_report_history_tab", settings=self.settings, min_ms=5.0):
-            tab = LocalReportHistoryTab(self)
+            tab = LocalReportHistoryTab(self, defer_initial_load=True) if getattr(self, '_opening_local_ncs_source', False) else LocalReportHistoryTab(self)
             self.local_report_history_tab = tab
+            tab.return_to_inbox_requested.connect(lambda: self._activate_navigation_item("Inbox", "Messages"))
             self._connect_lazy_screen_signal(
                 "settings_saved.local_report_history",
                 getattr(self.settings_tab, "settings_saved", None),
@@ -6992,6 +7451,16 @@ class MainWindow(QMainWindow):
             )
             self._wire_lazy_local_data_links()
             return tab
+
+    def _open_local_ncs_report(self, report_id: int) -> None:
+        self._opening_local_ncs_source = True
+        try:
+            self._activate_navigation_item("Local Reports", "Local Reports")
+        finally:
+            self._opening_local_ncs_source = False
+        tab = getattr(self, 'local_report_history_tab', None)
+        if tab is not None:
+            tab.open_report(report_id)
 
     def _wire_lazy_local_data_links(self) -> None:
         """Wire only loaded local-data screens; unloaded screens load fresh state."""
@@ -7045,7 +7514,7 @@ class MainWindow(QMainWindow):
                 plan_context_service=self.plan_context_service,
                 application_host=self,
             )
-            QTimer.singleShot(0, self._sync_map_filters_from_tab)
+            QTimer.singleShot(0, self, self._sync_map_filters_from_tab)
             return self.stations_map_tab
 
     def _ensure_map_window(self) -> PersistentMapWindow:
@@ -7310,7 +7779,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_settings_saved_refresh_pending", False):
             return
         self._settings_saved_refresh_pending = True
-        QTimer.singleShot(120, self._flush_settings_saved_for_lazy_tabs)
+        QTimer.singleShot(120, self, self._flush_settings_saved_for_lazy_tabs)
 
     def _flush_settings_saved_for_lazy_tabs(self) -> None:
         self._settings_saved_refresh_pending = False
@@ -7466,6 +7935,10 @@ class MainWindow(QMainWindow):
             str(profile.get("freq_prompt_interval", "") or "").strip(),
             str(profile.get("fldigi_enforcement_mode", "") or "").strip(),
             str(profile.get("fldigi_prompt_interval", "") or "").strip(),
+            int(profile.get("fldigi_quiet_minutes", 5) or 5),
+            int(profile.get("fldigi_rx_clear_hours", 0) or 0),
+            int(profile.get("fldigi_rx_clear_before_net", 0) or 0),
+            int(profile.get("fldigi_rx_clear_lead_minutes", 5) or 5),
             str(profile.get("js8_enforcement_mode", "") or "").strip(),
             str(profile.get("js8_prompt_interval", "") or "").strip(),
             int(profile.get("schedule_hold_minutes_default", 0) or 0),
@@ -7480,10 +7953,14 @@ class MainWindow(QMainWindow):
             "freq_prompt_interval",
             "fldigi_enforcement_mode",
             "fldigi_prompt_interval",
+            "fldigi_quiet_minutes",
+            "fldigi_rx_clear_hours",
+            "fldigi_rx_clear_before_net",
+            "fldigi_rx_clear_lead_minutes",
             "js8_enforcement_mode",
             "js8_prompt_interval",
         )
-        return {key: profile.get(key) for key in keys if str(profile.get(key, "") or "").strip()}
+        return {key: profile.get(key) for key in keys if profile.get(key) is not None and str(profile.get(key)).strip()}
 
     def _primary_runtime_policy(self) -> dict[str, object]:
         manager = getattr(self, "station_runtime_manager", None)
@@ -7526,12 +8003,14 @@ class MainWindow(QMainWindow):
         first_start = not self._post_shell_services_started
         if first_start:
             self._post_shell_services_started = True
+            from freqinout.gui.today_agenda_host import install_today
+            install_today(self)
             for tab in (getattr(self, "settings_tab", None), getattr(self, "controlfreq_tab", None)):
                 if hasattr(tab, "set_startup_shell_ready"):
                     tab.set_startup_shell_ready()
             launch_startup = getattr(self, "_start_launch_control_startup", None)
             if callable(launch_startup):
-                QTimer.singleShot(1200, launch_startup)
+                QTimer.singleShot(1200, self, launch_startup)
             # Connecting optional radios/mesh transports is runtime work, not shell
             # construction.  Some BLE stacks take tens of seconds to time out; even
             # though the adapter owns a worker, starting it during MainWindow.__init__
@@ -7584,7 +8063,10 @@ class MainWindow(QMainWindow):
         dialog.setIcon(QMessageBox.Information)
         dialog.setText("No existing CommsPlan station was found.")
         dialog.setInformativeText(
-            "Choose your operator information, groups, radios, applications, and operating behavior. Assign a schedule when ready; it follows after current validation and safety checks permit."
+            "Start with operator information, then open Radios & applications and choose Add Radio. "
+            "Choose the radio control and applications you use, then Save radio. "
+            "Select the saved radio and choose Use Radio when ready. Check its connection status, "
+            "or choose Manual control if you operate it yourself. A schedule is optional for manual operation."
         )
         setup_button = dialog.addButton("Set Up Station…", QMessageBox.AcceptRole)
         later_button = dialog.addButton("Set Up Later", QMessageBox.RejectRole)
@@ -7618,7 +8100,7 @@ class MainWindow(QMainWindow):
             "set_up_first_radio" if start_setup else "set_up_later",
         )
         if start_setup:
-            QTimer.singleShot(0, lambda: self.open_settings_section("operator_station_setup", settings_nav_context="main"))
+            QTimer.singleShot(0, self, lambda: self.open_settings_section("operator_station_setup", settings_nav_context="main"))
 
     def request_message_projection_catchup(self, *, reason: str = "source_change"):
         """Coalesce message projection work onto the application-owned lane."""
@@ -7966,7 +8448,7 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
             if bool(getattr(self, "_startup_deferred_prewarm_enabled", False)):
-                QTimer.singleShot(3000, self._start_lazy_prewarm)
+                QTimer.singleShot(3000, self, self._start_lazy_prewarm)
 
         banner_text = self._runtime_banner_text(profile, policy)
         if hasattr(self, "runtime_mode_label"):
@@ -8991,7 +9473,9 @@ class MainWindow(QMainWindow):
     def _station_command_display_evidence(self, snapshot: object) -> dict:
         radio_id = self._station_command_snapshot_id(snapshot)
         evidence = getattr(self, "_station_command_endpoint_status_cache", {}).get(radio_id, {})
-        return project_endpoint_display(evidence)
+        backend = str(self._station_command_value(snapshot, "control_backend", "")).lower()
+        field = "js8_frequency_hz" if backend == "js8call" else "frequency_hz"
+        return project_endpoint_display(evidence, frequency_field=field)
 
     def _station_command_display_dial(self, snapshot: object) -> tuple[str, bool, Optional[int]]:
         """Last-confirmed presentation only; never used to verify a command."""
@@ -9037,9 +9521,13 @@ class MainWindow(QMainWindow):
                 fallback = str(review.get("label") or "Paused by operator")
             elif not review.get("enabled") and (review.get("issues") or review_lane.get("schedule_source_error")):
                 fallback = str(review.get("label") or "Schedule needs repair")
-            elif review_lane.get("schedule_projection_pending"):
+            elif review_lane.get("schedule_projection_pending") and (
+                review_lane.get("schedule_assignment_rechecking", True)
+                or not (review.get("enabled") and review.get("valid"))
+            ):
                 fallback = "Checking assigned schedule"
-            elif review.get("enabled") and review.get("valid") and bool(review_lane.get("schedule_gap")):
+            elif (review.get("enabled") and review.get("valid") and review_lane.get("schedule_gap")
+                  and not review_lane.get("schedule_projection_pending")):
                 fallback = "Schedule gap · holding frequency"
             elif not review.get('enabled'):
                 # Missing internal proof during the assignment worker's
@@ -9052,6 +9540,12 @@ class MainWindow(QMainWindow):
             return "Quick QSY · until next schedule change" + (
                 f" · {fallback}" if fallback.lower().startswith(("scheduling off", "scheduler off", "schedule gap", "schedule blocked", "schedule needs repair", "scheduling paused", "checking assigned", "assigned schedule — checking", "no assigned")) else ""
             )
+        if not kind:
+            from freqinout.core.manual_schedule_mode import classify_schedule_mode
+            lane_getter = getattr(self, '_station_command_lane_for_radio', None)
+            mode = classify_schedule_mode(lane_getter(radio_id) if callable(lane_getter) else {})
+            if mode['state'] in {'off', 'unconfigured'}:
+                fallback = mode['label']
         return authority_text(kind, hold.get("remaining_sec"), fallback)
 
     def _station_command_is_held(self, snapshot: object) -> bool:
@@ -9064,8 +9558,7 @@ class MainWindow(QMainWindow):
                 or self._station_command_scheduler_manual_qsy_active_for_radio(radio_id)
                 or self._station_command_scheduler_suspended_manually_for_radio(radio_id)
                 or bool(self._station_command_hold_snapshot_for_radio(radio_id).get("active"))
-                or legacy_operator_paused
-                or not self._station_command_bool(self._station_command_value(snapshot, "scheduler_enabled", True), default=True))
+                or legacy_operator_paused)
 
     def _station_command_qsy_progress_text(self, snapshot: object) -> str:
         radio_id = self._station_command_snapshot_id(snapshot)
@@ -9937,6 +10430,8 @@ class MainWindow(QMainWindow):
                     process_ini=str(readiness.get('process_ini') or readiness.get('profile_selector') or ''),
                     wine_prefix=str(readiness.get('wine_prefix') or environment.get('WINEPREFIX') or ''),
                     local_expected=str(readiness.get('local_expected','true')).lower() not in {'0','false'})
+                if name == "JS8Call":
+                    identities[name].update(LaunchOrchestrator.js8_launcher_process_identity(item))
             scopes[radio_profile_id] = dict(host_override=profile.get('js8_host'),port_override=profile.get('js8_port'),
                 flrig_host_override=profile.get('flrig_host'),flrig_port_override=profile.get('flrig_port'),
                 fldigi_host_override=profile.get('fldigi_host'),fldigi_port_override=profile.get('fldigi_port'),
@@ -10396,6 +10891,9 @@ class MainWindow(QMainWindow):
                 if not isinstance(raw_info, Mapping):
                     continue
                 state = str(raw_info.get("state", "idle") or "idle").strip().lower()
+                if (state == "checking" and raw_info.get("evidence_state") == "checking"
+                        and self._station_command_value(snapshot, "operational_state", "") == "checking_endpoint"):
+                    continue
                 is_live_idle = state not in {"ok", "error", "warn", "warning", "attention"} and self._station_command_health_is_live_dependency(
                     str(key), snapshot
                 )
@@ -11506,6 +12004,8 @@ class MainWindow(QMainWindow):
         self._refresh_station_command_bar(force=True)
 
     def _reflow_adaptive_station_shell(self) -> None:
+        if getattr(self, "_shutting_down", False):
+            return
         if not bool(getattr(self, "_adaptive_station_shell_enabled", False)):
             return
         choices = list(getattr(self, "_station_command_last_choices", []) or [])
@@ -11933,6 +12433,18 @@ class MainWindow(QMainWindow):
         # QHBoxLayout-compatible methods used below so status publication can
         # keep treating this as a cache-only presentation surface.
         row = rail
+        today = QPushButton('Today', rail)
+        today.setObjectName('todayAgendaCue')
+        today.setToolTip('Open today’s commitments.')
+        today.setStyleSheet(button_style('muted', theme))
+        host = getattr(self, '_today_agenda_host', None)
+        if host is not None:
+            host.register_cue(today)
+        else:
+            today.setProperty('todayFallback', True)
+            today.clicked.connect(self._open_today_agenda)
+            fit_text_action_button(today)
+        row.addWidget(today)
         self._station_command_source_widgets = {}
         self._station_command_mesh_widgets = {}
         self.station_command_local_time_label = None
@@ -12008,7 +12520,7 @@ class MainWindow(QMainWindow):
             self._station_command_source_widgets[ident] = button
             row.addWidget(button)
         condition_levels = self._collect_condition_levels()
-        if density != "condensed":
+        if density != "condensed" or parent.objectName() == "radioControlGlobalContext":
             for group, level in condition_levels:
                 condition = QPushButton(f"{group}  L{level}", rail)
                 condition.setObjectName("stationCommandConditionChip")
@@ -12059,27 +12571,20 @@ class MainWindow(QMainWindow):
         clock_layout = QVBoxLayout(clock)
         clock_layout.setContentsMargins(5, 0, 5, 0)
         clock_layout.setSpacing(0)
-        if density != "condensed":
-            self.station_command_local_time_label = QLabel(local_text, clock)
-            self.station_command_local_time_label.setObjectName("stationCommandLocalTime")
-            self.station_command_utc_time_label = QLabel(utc_text, clock)
-            self.station_command_utc_time_label.setObjectName("stationCommandUtcTime")
-            for label in (self.station_command_local_time_label, self.station_command_utc_time_label):
-                label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                label.setProperty("clockSeconds", density == "roomy")
-                if density != "roomy":
-                    label.setText(re.sub(r"(\d{2}:\d{2}):\d{2}", r"\1", label.text()))
-            clock_layout.addWidget(self.station_command_local_time_label)
-            clock_layout.addWidget(self.station_command_utc_time_label)
-        else:
-            compact_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%MZ")
-            self.station_command_utc_time_label = QLabel(compact_utc, clock)
-            self.station_command_utc_time_label.setObjectName("stationCommandUtcTime")
-            self.station_command_utc_time_label.setProperty("compactClock", True)
-            self.station_command_utc_time_label.setToolTip(utc_text)
-            self.station_command_utc_time_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            clock_layout.addWidget(self.station_command_utc_time_label)
+        self.station_command_local_time_label = QLabel(local_text, clock)
+        self.station_command_local_time_label.setObjectName("stationCommandLocalTime")
+        self.station_command_utc_time_label = QLabel(utc_text, clock)
+        self.station_command_utc_time_label.setObjectName("stationCommandUtcTime")
+        for label in (self.station_command_local_time_label, self.station_command_utc_time_label):
+            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            label.setProperty("clockSeconds", density == "roomy")
+            if density != "roomy":
+                label.setText(re.sub(r"(\d{2}:\d{2}):\d{2}", r"\1", label.text()))
+            clock_layout.addWidget(label)
         row.addWidget(clock)
+        panel = getattr(self, "radio_control_panel", None)
+        if panel is not None and panel.property("clockInNavigation"):
+            clock.setVisible(bool(panel.property("dockMode")))
         return rail
 
     def _show_current_mesh_source_menu(self, anchor, key) -> None:
@@ -12242,8 +12747,12 @@ class MainWindow(QMainWindow):
             summaries.append(("JS8", text,
                 "Actual JS8Call offset. Busy is not proof of RX. Click JS8 to edit and save the default; scheduler locks and fresh activity safety still apply."))
         if profile.get("use_varac"):
-            text = varac_display_text(evidence.get("varac_status"), current=states.get("varac_status") == "current")
+            services = self._station_command_value(selected, "service_states", {}) or {}
+            view = services.get("VarAC", {}) if isinstance(services, Mapping) else {}
+            text = ("VarAC · " + str(view["label"]) if view.get("evidence_state") else
+                    varac_display_text(evidence.get("varac_status"), current=states.get("varac_status") == "current"))
             summaries.append(("VarAC", text,
+                str(view.get("tooltip") or "") + "\n" +
                 "Connected means CommsPlan can read this configured VarAC instance’s status while its process is running. It does not confirm VARA modem or RF readiness. QSO-BBS requires explicit BBS-session evidence."))
         lane = self._station_command_lane_for_radio(radio_id) or {}
         activity = display_activity_text(evidence, net=str(lane.get("current_source") or "").upper() == "NET")
@@ -12609,7 +13118,43 @@ class MainWindow(QMainWindow):
         self._sync_station_command_radio_summary_height(card_mode=True)
         self._schedule_station_command_summary_geometry()
 
-    def _station_command_card_plan_options(self, snapshot: object) -> tuple[dict, ...]:
+    def _station_command_card_catalog(self) -> tuple[tuple[str, dict], ...]:
+        """Normalize the published catalog once for a card publication."""
+        catalog = []
+        for row in self._station_command_operating_group_qsy_rows():
+            meta = dict(row)
+            meta["freq"] = parse_frequency_mhz(meta.get("frequency") or meta.get("freq"))
+            if meta["freq"] is not None:
+                key = self._station_command_qsy_option_key(meta)
+                if key:
+                    catalog.append((key, meta))
+        return tuple(catalog)
+
+    @staticmethod
+    def _station_command_card_ref_key(ref: object) -> tuple | None:
+        """Exact interpretation inputs; calendar fields do not select a destination.
+
+        Keep these fields aligned with _station_command_qsy_meta_from_plan_ref.
+        Custom mappings/values bypass reuse rather than running extra getters.
+        """
+        if type(ref) is str:
+            return ("text", ref)
+        if type(ref) is not dict:
+            return None
+        values = tuple(ref.get(field) for field in (
+            "group_name", "group", "label", "band", "band_name",
+            "frequency", "freq", "frequency_mhz", "name", "mode", "vfo",
+            "fldigi_mode", "fldigi_offset", "auto_tune",
+            "operating_group_frequency_key", "operating_group_key",
+        ))
+        if any(type(value) not in (str, int, float, bool, type(None)) for value in values):
+            return None
+        return ("mapping", tuple((type(value), value) for value in values))
+
+    def _station_command_card_plan_options(
+        self, snapshot: object, *, catalog: Sequence[tuple[str, dict]] | None = None,
+        resolved_refs: dict | None = None,
+    ) -> tuple[dict, ...]:
         """Resolve destinations from worker-published plan rows and memory settings."""
         raw = self._station_command_value(snapshot, "plan_options", ())
         if isinstance(raw, Mapping):
@@ -12621,25 +13166,30 @@ class MainWindow(QMainWindow):
             lookup = self._station_command_operating_group_qsy_lookup()
             options = []
             seen = set()
+            resolutions = {} if resolved_refs is None else resolved_refs
             for ref in self._station_command_assigned_plan_refs_for_radio(ident):
-                meta = self._station_command_qsy_meta_from_plan_ref(ref, lookup)
+                ref_key = self._station_command_card_ref_key(ref)
+                if ref_key is not None and ref_key in resolutions:
+                    cached = resolutions[ref_key]
+                    meta = dict(cached) if cached is not None else None
+                else:
+                    meta = self._station_command_qsy_meta_from_plan_ref(ref, lookup)
+                    if ref_key is not None and len(resolutions) < 256:
+                        resolutions[ref_key] = dict(meta) if meta is not None else None
                 if not meta:
                     continue
                 key = (meta.get("group"), meta.get("band"), meta.get("freq"))
                 if key not in seen:
                     seen.add(key)
                     options.append(meta)
-        catalog = []
-        for row in self._station_command_operating_group_qsy_rows():
-            meta = dict(row)
-            meta["freq"] = parse_frequency_mhz(meta.get("frequency") or meta.get("freq"))
-            if meta["freq"] is not None:
-                catalog.append(meta)
         unique = {}
-        for meta in (*options, *catalog):
+        for meta in options:
             key = self._station_command_qsy_option_key(meta)
             if key:
                 unique[key] = meta
+        for key, meta in self._station_command_card_catalog() if catalog is None else catalog:
+            # Next markers are radio-specific; never mutate the shared catalog.
+            unique[key] = dict(meta)
         options = list(unique.values())
         # Next is a shortcut to an existing assigned destination, never a new
         # command target fabricated by the UI from a countdown or label.
@@ -12761,13 +13311,19 @@ class MainWindow(QMainWindow):
         if isinstance(transition, Mapping) and transition.get("state") == "ready":
             target = transition.get("entry") or {}
             next_group, next_band = self._station_command_entry_group_band(target)
+            next_frequency = self._station_command_qsy_frequency_text(target)
+            same_frequency = bool(dial_current and dial_hz and normalize_frequency_hz(next_frequency) == dial_hz)
+            current_mode = str((observed_meta or {}).get("mode") or "").strip().upper()
+            next_mode = str(target.get("mode") or "").strip().upper()
             next_text = compact_card_next_text(
                 group=next_group, band=next_band,
-                frequency=self._station_command_qsy_frequency_text(target),
+                frequency=next_frequency,
                 current_group=group, current_band=band,
+                same_frequency=same_frequency,
+                changed_mode=next_mode if current_mode and current_mode != next_mode else "",
                 minutes=self._station_command_next_minutes(snapshot), held=self._station_command_is_held(snapshot))
             next_tooltip += "\n" + " · ".join(str(part) for part in
-                (next_group, next_band, self._station_command_qsy_frequency_text(target), transition.get("start_utc")) if part)
+                (next_group, next_band, next_frequency, transition.get("start_utc")) if part)
         elif isinstance(transition, Mapping) and transition.get("state") == "no_next":
             next_text = "Next: none"
         elif isinstance(transition, Mapping) and transition.get("state") == "pending":
@@ -12818,26 +13374,125 @@ class MainWindow(QMainWindow):
         choices = radio_choices({OPERATOR_CONTROLS_KEY: self.settings.get(OPERATOR_CONTROLS_KEY, {}),
                                  "sop_schedule_layer_enabled": self.settings.get("sop_schedule_layer_enabled", True)}, ident)
         lane = self._station_command_lane_for_radio(ident) or {}
+        from freqinout.core.manual_schedule_mode import classify_schedule_mode
+        mode_lane = {**lane, 'source_choices': choices}
+        if isinstance(transition, Mapping) and transition.get('state') == 'unavailable':
+            mode_lane['schedule_source_error'] = 'Schedule refresh failed; automatic tuning remains held.'
+        schedule_mode = classify_schedule_mode(mode_lane)
         net_active = bool(scheduler is not None and scheduler._manual_net_active_for_radio(ident))
         net_active = net_active or (str(lane.get("current_source") or "").upper() == "NET"
+                                    and schedule_mode['state'] not in {'off', 'unconfigured', 'checking', 'unavailable'}
                                     and not self._station_command_is_held(snapshot))
         policy = scheduler.radio_timer_policy(ident) if scheduler is not None else {}
+        dashboard_attention_role = role
         if net_active:
             authority = "Net · operator control"
             role = "info"
             next_text = "Schedule paused"
             next_tooltip = "Net mode: operator controls tuning; no automatic frequency, mode or offset corrections."
-        elif choices.get("routine_schedule_enabled") is False and choices.get("sop_tuning_enabled") is False:
-            authority = "Schedule sources off"
-            next_text = "Sources off"
-            next_tooltip = "Automatic tuning disabled: all schedule sources are off for this radio."
         elif isinstance(transition, Mapping) and transition.get("state") == "unavailable":
             next_text = "Schedule unavailable"
             next_tooltip = "Schedule refresh failed. Automatic tuning is held while CommsPlan retries. See Station Health."
         elif lane.get("schedule_projection_pending"):
             next_text = "Schedule updating"
             next_tooltip = "Schedule updating: automatic tuning waits for the refreshed plan."
+        elif schedule_mode['state'] in {'off', 'unconfigured'}:
+            authority = schedule_mode['label']
+            if authority == 'Daily/net plan off':
+                next_tooltip += '\n'+schedule_mode['detail']
+            else:
+                next_text = 'No automatic tuning'
+                next_tooltip = schedule_mode['detail']
+        # Conservative, cache-only dashboard projection. An affirmative worker
+        # schedule verification is required for green; CAT alone is insufficient.
+        operational = str(self._station_command_value(snapshot, "operational_state", "") or "").lower()
+        detail = str(self._station_command_value(snapshot, "operational_detail", "") or notice or "")
+        held = self._station_command_is_held(snapshot)
+        dashboard_state = "unknown"
+        app_issue = ""
+        reason_getter = getattr(self, "_station_command_cached_attention_reason", None)
+        attention_reason = reason_getter(snapshot) if callable(reason_getter) else ""
+        intent_reasons = {"", "review status", "manual hold", "manual qsy", "scheduler suspended", "paused", "net control"}
+        if schedule_mode['state'] in {'off', 'unconfigured'}:
+            intent_reasons.update({'scheduler off', 'scheduler needs review', 'no assigned schedule', 'scheduling off', 'schedule sources off'})
+        explicit_warning = str(dashboard_attention_role) == "warning" and attention_reason.casefold() not in intent_reasons
+        if attention_reason and attention_reason.casefold() not in intent_reasons:
+            detail = attention_reason
+        if inactive or observer:
+            dashboard_state = "inactive" if inactive else "observer"
+        elif str(dashboard_attention_role) == "danger":
+            safety_block = any(token in attention_reason.casefold() for token in ("ptt", "rf guard"))
+            dashboard_state = "unavailable" if operational in {"control_stalled", "endpoint_unavailable", "receiver_unavailable"} and not safety_block else "blocked"
+        elif explicit_warning:
+            dashboard_state = "off_schedule" if attention_reason.casefold() == "off schedule" else "needs_attention"
+        elif str(self._station_command_value(snapshot, "control_backend", "")).casefold() == "manual":
+            dashboard_state = "manual"
+        elif operational in {"control_stalled", "endpoint_unavailable", "receiver_unavailable"}:
+            dashboard_state = "unavailable"
+        elif operational == "checking_endpoint":
+            dashboard_state = "checking"
+        elif not dial_current or state in {"delayed", "unavailable", "invalidated"}:
+            dashboard_state = "stale" if dial_hz else "unavailable"
+        elif progress_text:
+            dashboard_state = "pending"
+        elif operational == "readback_mismatch":
+            dashboard_state = "off_schedule"
+        elif net_active:
+            dashboard_state = "net"
+        elif held:
+            dashboard_state = "paused" if not self._station_command_scheduler_manual_qsy_active_for_radio(ident) else "manual"
+        elif next_text == "Schedule unavailable":
+            dashboard_state = "delayed"
+        elif lane.get("schedule_projection_pending"):
+            dashboard_state = "updating"
+        elif schedule_mode['state'] in {'off', 'unconfigured'}:
+            dashboard_state = 'schedule_manual' if schedule_mode['state'] == 'unconfigured' else 'sources_off'
+            detail = schedule_mode['detail']
+            role = 'muted'
+        elif operational == "waiting_shared_resource":
+            dashboard_state = "deferred"
+        elif operational == "applying_schedule":
+            dashboard_state = "applying"
+        elif operational in {"verification_unavailable", "js8_verification_unavailable", "targets_match_link_unverified"}:
+            dashboard_state = "unverified"
+        elif operational == "manual_tuning":
+            dashboard_state = "manual"
+        elif str(dashboard_attention_role) == "warning" or notice:
+            dashboard_state = "delayed"
+        elif operational == "on_schedule_verified" and dial_current and dial_hz:
+            dashboard_state = "on_schedule"
+        wait_kind = str(self._station_command_value(snapshot, "operational_wait_kind", "") or "")
+        wait_id = str(self._station_command_value(snapshot, "operational_wait_id", "") or "")
+        if dashboard_state == "deferred" and wait_kind in {"receive", "checking"} and wait_id:
+            dashboard_state = "coordination_wait"
+        if dashboard_state in {"delayed", "off_schedule", "needs_attention", "blocked"}:
+            reason_getter = getattr(self, "_station_command_cached_attention_reason", None)
+            if callable(reason_getter): detail = reason_getter(snapshot) or detail
+        # Prefer the operation's own topic (e.g. FLDigi settings deferred)
+        # over a secondary receive/VarAC reason mentioned in its evidence.
+        # A service advisory/healthy activity mention is not an operational
+        # fault. Warning/danger, stale CAT and pending control already won
+        # precedence above; preserve the shared health model's distinction.
+        if dashboard_state != "on_schedule":
+            for context in (str(authority), detail):
+                app_issue = next((name for name, _text, _tip in app_rows
+                                  if name in {"FLDigi", "JS8", "VarAC"} and name.casefold() in context.casefold()), "")
+                if app_issue: break
+        reminder = ""
+        if isinstance(transition, Mapping) and transition.get("state") == "ready":
+            entry = transition.get("entry") or {}
+            minutes = self._station_command_next_minutes(snapshot)
+            source = str(lane.get("next_entry_source") or lane.get("next_source") or entry.get("source") or entry.get("entry_type") or entry.get("type") or "").upper()
+            if (source == "NET" or entry.get("net_name")) and minutes is not None and 0 <= minutes <= 30:
+                title = str(entry.get("net_name") or entry.get("name") or entry.get("label") or "Scheduled net")
+                reminder = f"{title} in {max(0, math.ceil(minutes))} min · Prepare to check in"
         return RadioCardDisplay(
+            dashboard_state=dashboard_state,
+            dashboard_detail=detail,
+            dashboard_app=app_issue,
+            dashboard_wait_kind=wait_kind if dashboard_state == "coordination_wait" else "",
+            dashboard_wait_id=wait_id if dashboard_state == "coordination_wait" else "",
+            action_reminder=reminder,
             observed_text=dial_text,
             observed_hz=dial_hz,
             observed_meta=dict(observed_meta) if isinstance(observed_meta, Mapping) else None,
@@ -12845,6 +13500,7 @@ class MainWindow(QMainWindow):
             current_group=group,
             current_band=band,
             authority=str(authority or "On schedule"),
+            authority_detail=detail if dashboard_state in {'schedule_manual', 'sources_off'} else str(self._station_command_value(snapshot, "operational_detail", "") or ""),
             authority_role=str(role or "info"),
             next_text=next_text,
             next_tooltip=next_tooltip,
@@ -12885,12 +13541,6 @@ class MainWindow(QMainWindow):
                 global_signature = ((), (), "compact")
             if global_signature != getattr(panel, "_global_context_signature", None):
                 panel._global_context_signature = global_signature
-                while global_layout.count():
-                    item = global_layout.takeAt(0)
-                    widget = item.widget()
-                    if widget is not None:
-                        widget.hide()
-                        widget.deleteLater()
                 try:
                     global_rail = self._build_adaptive_station_awareness_rail(
                         panel.global_context,
@@ -12899,10 +13549,9 @@ class MainWindow(QMainWindow):
                         density=global_signature[2] if global_signature[2] in {"condensed", "compact", "roomy"} else "compact",
                         theme=theme,
                     )
-                    global_layout.addWidget(global_rail)
-                    panel._global_awareness_rail = global_rail
+                    panel.set_awareness_rail(global_rail)
                 except Exception:
-                    panel._global_awareness_rail = None
+                    log.exception("Could not refresh Control Bar awareness")
             # The one-second clock publisher owns formatting. Status polls
             # must not overwrite its minute-only/compact presentation.
         in_dock = bool(panel.property("dockMode"))
@@ -12930,11 +13579,16 @@ class MainWindow(QMainWindow):
         held_by_id: dict[int, bool] = {}
         sop_text_by_id: dict[int, str] = {}
         sop_minutes_by_id: dict[int, float | None] = {}
+        catalog = None
+        resolved_refs: dict = {}
         for snapshot in choices:
             ident = self._station_command_snapshot_id(snapshot)
             if ident <= 0:
                 continue
-            raw_options = self._station_command_card_plan_options(snapshot)
+            if catalog is None:
+                catalog = self._station_command_card_catalog()
+            raw_options = self._station_command_card_plan_options(snapshot, catalog=catalog,
+                                                                  resolved_refs=resolved_refs)
             options_by_id[ident] = raw_options
             display_by_id[ident] = self._radio_card_display(snapshot, plan_options=raw_options)
             held_by_id[ident] = bool(
@@ -13239,7 +13893,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(grid)
         current = self.scheduler.radio_timer_policy(radio_id)
         combos = {}
-        for row, (prefix, label) in enumerate((("freq", "Frequency"), ("fldigi", "FLDigi mode / offset"), ("js8", "JS8 offset"))):
+        for row, (prefix, label) in enumerate((("freq", "Frequency"), ("js8", "JS8 offset"))):
             grid.addWidget(QLabel(label, dialog), row, 0)
             for column, (suffix, options, default) in enumerate((("enforcement_mode", POLICY_MODES, "On Schedule Change"), ("prompt_interval", POLICY_INTERVALS, "Hourly")), 1):
                 key = prefix + "_" + suffix
@@ -13249,6 +13903,12 @@ class MainWindow(QMainWindow):
                 combo.setAccessibleName(label + (" policy" if column == 1 else " reminder interval"))
                 grid.addWidget(combo, row, column)
                 combos[key] = combo
+        grid.addWidget(QLabel("Quiet Time after FLDigi Traffic (TX/RX)", dialog), 2, 0)
+        quiet_combo = QComboBox(dialog)
+        quiet_combo.addItems(("5 minutes", "10 minutes", "15 minutes"))
+        quiet_combo.setCurrentText(f"{current.get('fldigi_quiet_minutes', 5)} minutes")
+        quiet_combo.setAccessibleName("Quiet Time after FLDigi Traffic TX RX")
+        grid.addWidget(quiet_combo, 2, 1)
         actions = QHBoxLayout()
         layout.addLayout(actions)
         defaults = QPushButton("Use profile defaults", dialog)
@@ -13265,21 +13925,29 @@ class MainWindow(QMainWindow):
         cancel.clicked.connect(dialog.reject)
         save.clicked.connect(dialog.accept)
         if dialog.exec() == QDialog.Accepted:
-            self._save_operator_card_choices(radio_id, {"timer_policy": validated_timer_policy({k: combo.currentText() for k, combo in combos.items()})})
+            self._save_operator_card_choices(radio_id, {"timer_policy": validated_timer_policy({
+                **{key: combo.currentText() for key, combo in combos.items()},
+                "fldigi_quiet_minutes": int(quiet_combo.currentText().split()[0]),
+            })})
 
     def _open_net_tuning_dialog_for_radio(self, radio_id: int) -> None:
-        """Open the cache-only NET FLDigi action for exactly one radio."""
+        """Open an inline review for exactly one radio; retain NCS ownership."""
         ident = int(radio_id or 0)
         profile = self._operator_card_target(ident)
         scheduler = getattr(self, "scheduler", None)
         if profile is None or scheduler is None:
             return
-        show_net_tuning_dialog(
-            self,
-            scheduler,
-            ident,
-            radio_name=str(profile.get("name") or profile.get("label") or f"Radio {ident}"),
-        )
+        for index, (label, _widget) in enumerate(self._screens):
+            if label == "NCS-FLDigi/SSB":
+                self._set_screen(index)
+                tab = self._get_tab_by_label(label)
+                opener = getattr(tab, "open_net_tuning_review", None)
+                if callable(opener):
+                    opener(
+                        scheduler, ident,
+                        radio_name=str(profile.get("name") or profile.get("label") or f"Radio {ident}"),
+                    )
+                return
 
     def _add_net_tuning_menu_action(self, menu: QMenu, radio_id: int, anchor: QWidget) -> QAction:
         """Add the configured label from the scheduler cache without widening the menu."""
@@ -13375,7 +14043,7 @@ class MainWindow(QMainWindow):
             opener = getattr(getattr(self, "freq_planner_tab", None), "focus_frequency_plan", None)
             if callable(opener):
                 opener(plan_id, device_profile_id=ident)
-        QTimer.singleShot(0, lambda: self._run_if_screen_current(index, epoch, focus_plan))
+        QTimer.singleShot(0, self, lambda: self._run_if_screen_current(index, epoch, focus_plan))
 
     def _on_radio_card_launch(self, radio_id: int) -> None:
         ident = int(radio_id or 0)
@@ -13489,7 +14157,7 @@ class MainWindow(QMainWindow):
                 self.restoreGeometry(geometry)
             except Exception:
                 pass
-        QTimer.singleShot(0, self._schedule_station_command_summary_geometry)
+        QTimer.singleShot(0, self, self._schedule_station_command_summary_geometry)
 
     def _refresh_station_command_radio_summary(self, choices: list[object], selected_id: int) -> None:
         layout = getattr(self, "station_command_radio_summary_layout", None)
@@ -13618,8 +14286,15 @@ class MainWindow(QMainWindow):
                     pass
                 cards = getattr(panel, "cards", {})
                 first_card = next((card for card in cards.values() if not card.isHidden()), None) if cards else None
-                card_height = max(int(first_card.sizeHint().height() or 0), first_card.minimumSizeHint().height(),
-                    first_card.heightForWidth(first_card.width()) if first_card.hasHeightForWidth() else 0) if first_card is not None else 0
+                card_height = 0
+                if first_card is not None:
+                    at_width = first_card.heightForWidth(first_card.width()) if first_card.hasHeightForWidth() else 0
+                    if getattr(first_card, "_single_radio_inline", False) and at_width > 0:
+                        # Wrapped text in the wide card has a taller generic
+                        # hint than its height at the settled viewport width.
+                        card_height = at_width
+                    else:
+                        card_height = max(first_card.sizeHint().height(), first_card.minimumSizeHint().height(), at_width)
                 panel_layout = panel.layout()
                 # Subtract the viewport's hint from the finished layout so
                 # hidden rows contribute neither height nor phantom spacing.
@@ -15141,6 +15816,7 @@ class MainWindow(QMainWindow):
 
         return (
             _text("control_via", "FLRig").upper(),
+            MainWindow._legacy_station_control_allowed(self),
             _text("rig_host", "127.0.0.1"),
             _int("rig_port", 4532),
             _text("flrig_host", "127.0.0.1"),
@@ -15174,7 +15850,33 @@ class MainWindow(QMainWindow):
                 continue
         return VarACStatusClient()
 
+    def _legacy_station_control_allowed(self):
+        if not legacy_radio_control_is_configured(self.settings):
+            return False
+        store = getattr(self, "multi_radio_store", None)
+        if store is not None:
+            # Disabled modern radios must not revive a legacy mirrored endpoint.
+            try:
+                if store.list_device_profiles():
+                    return False
+            except Exception as error:
+                log.debug("Legacy control topology could not be verified: %s", error)
+                return False
+        return True
+
+    def _resolve_station_rig_client(self, primary_runtime):
+        if primary_runtime is not None:
+            # A manual/read-only primary intentionally owns no control client.
+            return primary_runtime.rig_client
+        if MainWindow._legacy_station_control_allowed(self):
+            return rig_control_client_from_settings(self.settings)
+        return None
+
     def _rebuild_runtime_clients(self, *, force: bool = False) -> None:
+        if getattr(self, "_shutting_down", False):
+            return
+        for controller in getattr(self, "_tx_radio_controllers", {}).values():
+            controller.binding_changed()
         old_signature = self._runtime_client_signature
         station_runtime_manager = getattr(self, "station_runtime_manager", None)
         try:
@@ -15186,12 +15888,18 @@ class MainWindow(QMainWindow):
                 station_runtime_manager.sync_with_store()
             except Exception as e:
                 log.debug("MainWindow: station runtime sync failed: %s", e)
+        if hasattr(self, "_tx_radio_controllers"):
+            self._prime_tx_coordination_intent()
+        self._sync_swr_bindings()
+        self._sync_tx_coordination_wire_guards()
+        preference = getattr(self, "tx_coordination_preference", None)
+        if preference is not None:
+            preference.refresh_radios(self.multi_radio_store.list_device_profiles)
         signature = self._runtime_client_signature_for_settings()
         if not force and signature == self._runtime_client_signature:
             self._refresh_station_overview(force=False)
             return
         self._runtime_client_signature = signature
-
         old_js8 = getattr(self, "js8_control", None)
         if old_signature is not None and signature != old_signature:
             try:
@@ -15201,11 +15909,7 @@ class MainWindow(QMainWindow):
 
         primary_runtime = station_runtime_manager.get_primary_runtime() if station_runtime_manager is not None else None
         try:
-            self.rig_client = (
-                primary_runtime.rig_client
-                if primary_runtime is not None and primary_runtime.rig_client is not None
-                else rig_control_client_from_settings(self.settings)
-            )
+            self.rig_client = MainWindow._resolve_station_rig_client(self, primary_runtime)
         except Exception as e:
             log.debug("MainWindow: rig backend rebuild failed: %s", e)
             self.rig_client = None
@@ -15375,6 +16079,276 @@ class MainWindow(QMainWindow):
             verification=verification if isinstance(verification, Mapping) else None,
         )
 
+    def _set_tx_coordination_radios(self, radios: list[tuple[int, str]]) -> None:
+        previous, self._tx_radio_names = self._tx_radio_names, dict(radios)
+        self.settings_tab.set_tx_coordination_radios(radios)
+        for radio_id in previous.keys() - self._tx_radio_names.keys():
+            self._apply_tx_coordination_intent(radio_id, False)
+        preferences = self.settings.get(PREFERENCE_KEY)
+        if not self._tx_legacy_checked:
+            self._tx_legacy_checked = True
+            if preferences is None and self.settings_tab._is_truthy(self.settings.get("tx_coordination_enabled", False)):
+                active = self.station_runtime_manager._runtimes
+                single = radios[0][0] if len(radios) == 1 and radios[0][0] in active else None
+                self.tx_coordination_preference.initialize_legacy(single)
+        if isinstance(preferences, dict):
+            for radio_id in self._tx_radio_names.keys() - previous.keys():
+                if preferences.get(str(radio_id)) is True:
+                    self._apply_tx_coordination_intent(radio_id, True)
+
+    def _apply_tx_coordination_intent(self, radio_id: int, enabled: bool) -> None:
+        if getattr(self, "_shutting_down", False):
+            return
+        controller = self._tx_radio_controllers.get(radio_id)
+        if enabled and radio_id not in self._tx_radio_names:
+            return
+        self.scheduler.set_tx_coordination_intent(radio_id, enabled)
+        if enabled and controller is None:
+            controller = self._tx_radio_controllers[radio_id] = TxStationController(
+                self, self.scheduler,
+                lambda: resolve_station_endpoint(
+                    self.scheduler, self.station_runtime_manager, radio_id,
+                    scopes=self.settings.get(VARAC_HOLD_PREFERENCE, {}),
+                    varac_proxy=self._independent_varac_proxy(radio_id),
+                ),
+                self._tx_radio_authority,
+                lambda checked, status: self._render_tx_coordination_status(radio_id, checked, status),
+            )
+        if controller is not None:
+            controller.request(enabled)
+        else:
+            self._render_tx_coordination_status(radio_id, False, "Off")
+
+    def _stop_tx_coordination(self) -> None:
+        for controller in getattr(self, "_tx_radio_controllers", {}).values():
+            try:
+                controller.stop()
+            except Exception as exc:
+                # A faulty radio must not prevent peers from fencing grants.
+                log.warning("TX Coordination stop failed: %s", exc)
+
+    def _open_varac_tx_setup(self, cluster_id: int) -> None:
+        cluster = self.settings_tab._varac_cluster_by_id(cluster_id)
+        if cluster is None:
+            return
+        members = [row for row in self.settings_tab.varac_cluster_members
+                   if row.get("cluster_db_id") == cluster_id and int(row.get("enabled") or 0) == 1]
+        self.varac_tx_setup.open(cluster, self.settings_tab.device_profiles, members)
+
+    def _varac_tx_setup_saved(self) -> None:
+        for controller in self._tx_radio_controllers.values():
+            controller.binding_changed()
+        self.settings_tab.set_varac_tx_saved_scopes(self.settings.get(VARAC_HOLD_PREFERENCE, {}))
+
+    def _varac_tx_restore_status(self, cluster_id: int, issue: str) -> None:
+        key = f"varac-tx-ports:{cluster_id}"
+        if issue:
+            self.scheduler._record_scheduler_health_issue(
+                key, f"VarAC test ports · {issue}",
+                action="Open Set up VarAC hold to retry or restore direct control",
+            )
+        else:
+            self.scheduler._clear_scheduler_health_issue(key)
+
+    def _varac_tx_authority_until(self, member: VaracPortMember, *, owned: bool = False) -> float:
+        controller = self._tx_radio_controllers.get(member.radio_id)
+        return controller.varac_authority_until(member.host, member.port, owned=owned) if controller is not None else 0.0
+
+    def _varac_ptt_authority_detail(self, member: VaracPortMember) -> str:
+        if self.swr_protection.radio_blocked(member.radio_id):
+            return "SWR protection is blocking TX. Check High SWR protection for this radio."
+        enabled, status = self._tx_radio_status.get(member.radio_id, (False, ""))
+        if not enabled:
+            return "TX Coordination is unavailable for this radio" + (f" · {status}" if status else "")
+        return "Fresh TX clearance is unavailable" + (f" · {status}" if status else "")
+
+    def _stock_varac_proxy(self, radio_id: int):
+        setup = getattr(self, "varac_tx_setup", None)
+        return setup.independent_proxy(radio_id) if setup is not None else None
+
+    def _varac_independent_routes_changed(self, radios):
+        for radio_id in radios:
+            self.scheduler._invalidate_command_authority(radio_id)
+            controller = self._tx_radio_controllers.get(radio_id)
+            if controller is not None:
+                controller.binding_changed()
+        self._sync_swr_bindings()
+
+    def _independent_varac_proxy(self, radio_id: int):
+        lookup = getattr(self.scheduler, "_varac_independent_proxy", None)
+        return lookup(radio_id) if lookup is not None else None
+
+    def _varac_recovery_profiles(self, port):
+        profiles = getattr(self.settings_tab, "device_profiles", ())
+        return [row for row in profiles if str(row.get("flrig_port")) == str(port)
+                and str(row.get("flrig_host") or "127.0.0.1").lower() in ("localhost", "127.0.0.1")
+                and str(row.get("control_backend") or "").lower() == "flrig"]
+
+    def _varac_ptt_recovery_scan_issue(self, issue: str) -> None:
+        key = "varac-ptt-recovery-scan"
+        if issue:
+            self.scheduler._record_scheduler_health_issue(
+                key, f"VarAC PTT recovery records unavailable · {issue}",
+                action="Close older CommsPlan versions and review the station safety records",
+            )
+        else:
+            self.scheduler._clear_scheduler_health_issue(key)
+
+    def _varac_ptt_recovery_status(self, ports) -> None:
+        for port in getattr(self, "_varac_recovery_ports", frozenset()) - ports:
+            self.scheduler._clear_scheduler_health_issue(f"varac-ptt-recovery-{port}")
+        self._varac_recovery_ports = ports
+        for port in sorted(ports):
+            radios = self._varac_recovery_profiles(port)
+            label = f"FLRig port {port}"
+            if len(radios) == 1:
+                label = f"{radios[0]['name']} · {label}"
+            self.scheduler._record_scheduler_health_issue(
+                f"varac-ptt-recovery-{port}", f"VarAC PTT release unconfirmed on {label}",
+                action=f"Verify PTT is off on {label}, then acknowledge recovery.",
+                recovery_port=port, scope=label,
+            )
+        if self.station_health_tab is not None:
+            self.station_health_tab.refresh_from_registry()
+
+    def _acknowledge_varac_ptt_recovery(self, port: int) -> None:
+        if port not in getattr(self, "_varac_recovery_ports", ()) or getattr(self, "_varac_ack_pending", None):
+            return
+        radios = self._varac_recovery_profiles(port)
+        if len(radios) != 1:
+            QMessageBox.information(self, "PTT recovery", "Assign a unique FLRig radio to this port before acknowledging recovery.")
+            return
+        radio = radios[0]
+        member = VaracPortMember(int(radio["id"]), str(radio["name"]), 0, "",
+                                 str(radio.get("radio_model") or ""), "flrig", "127.0.0.1", port)
+        if QMessageBox.question(
+            self, "Acknowledge PTT Recovery",
+            f"Confirm that {member.radio_name} is idle and FLRig port {port} still controls that radio. "
+            "CommsPlan will check idle PTT before clearing the record.",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._varac_ack_pending = port
+        self.varac_tx_setup.acknowledge_recovery(member)
+
+    def _varac_ptt_recovery_acknowledged(self, port: int, error: str) -> None:
+        self._varac_ack_pending = None
+        if error:
+            QMessageBox.warning(self, "PTT recovery still needed", f"FLRig port {port} · {error}")
+
+    def _tx_coordination_stopped(self) -> bool:
+        return all(controller.is_stopped() for controller in getattr(self, "_tx_radio_controllers", {}).values())
+
+    def _render_tx_coordination_status(self, radio_id: int, enabled: bool, status: str) -> None:
+        if self._tx_radio_status.get(radio_id) == (enabled, status):
+            return
+        self._tx_radio_status[radio_id] = (enabled, status)
+        self.settings_tab.set_tx_coordination_status(radio_id, enabled, status)
+        key = f"tx-coordination:{radio_id}"
+        if status.startswith(("Setup needed", "Unavailable", "Recovery needed", "State unknown")) or any(
+            issue in status for issue in (
+                " · VarAC setup needed", " · VarAC: ", " · VarAC idle state unavailable",
+                " · Receive coverage unavailable",
+            )
+        ):
+            self.scheduler._record_scheduler_health_issue(
+                key, f"{self._tx_radio_names.get(radio_id, f'Radio {radio_id}')} · {status}",
+                action="Review TX Coordination in Configuration → Main → Preferences",
+            )
+        else:
+            self.scheduler._clear_scheduler_health_issue(key)
+
+    def _sync_swr_bindings(self) -> None:
+        protection = getattr(self, "swr_protection", None)
+        if protection is None:
+            return
+        bindings = []
+        for radio_id, runtime in self.station_runtime_manager._runtimes.items():
+            profile = runtime.profile
+            if profile.get("device_class") == "observer":
+                continue
+            rig = runtime.rig_client
+            host = getattr(rig, "host", "")
+            port = getattr(rig, "port", None)
+            key = (f"{type(rig).__name__}:{host.casefold()}:{port}" if host and port else f"unbound:{radio_id}")
+            js8 = None
+            if runtime.js8_control_client is not None and js8_profile_allows_transmit(profile):
+                endpoint = js8_endpoint_from_radio_profile(profile, fallback_settings=runtime.settings_proxy)
+                js8 = JS8ApiClientRegistry.get(endpoint)
+            companion = bool(profile.get("use_js8call") or profile.get("js8_instance_id"))
+            proxy = self._independent_varac_proxy(radio_id)
+            owned_stop = None
+            upstream_host = "127.0.0.1" if host in {"localhost", "::1"} else host
+            if proxy is not None and proxy.upstream_address == (upstream_host, port):
+                owned_stop = lambda radio_id=radio_id, proxy=proxy: (
+                    self._independent_varac_proxy(radio_id) is proxy and proxy.stop_owned_ptt()
+                )
+            bindings.append(SwrBinding(int(radio_id), str(profile.get("name") or f"Radio {radio_id}"),
+                                       key, rig, js8, companion, owned_stop))
+        protection.set_bindings(bindings)
+
+    def _prime_tx_coordination_intent(self) -> None:
+        preferences = self.settings.get(PREFERENCE_KEY, {})
+        manager = getattr(self, "station_runtime_manager", None)
+        if isinstance(preferences, dict):
+            for radio_id, runtime in getattr(manager, "_runtimes", {}).items():
+                if runtime.profile.get("device_class") != "observer" and preferences.get(str(radio_id)) is True:
+                    self.scheduler.set_tx_coordination_intent(radio_id, True)
+
+    def _sync_tx_coordination_wire_guards(self) -> None:
+        clients = {}
+        manager = getattr(self, "station_runtime_manager", None)
+        for radio_id, runtime in getattr(manager, "_runtimes", {}).items():
+            profile = runtime.profile
+            if profile.get("use_js8call") or profile.get("js8_instance_id"):
+                endpoint = js8_endpoint_from_radio_profile(profile, fallback_settings=runtime.settings_proxy)
+                client = JS8ApiClientRegistry.get(endpoint)
+                clients.setdefault(client, set()).add(radio_id)
+        for client, radio_ids in clients.items():
+            pending = self.scheduler.tx_coordination_binding_pending
+            requested = self.scheduler.tx_coordination_requested
+            client.tx_coordination_pending = (
+                lambda ids=frozenset(radio_ids), endpoint_client=client:
+                any(map(pending, ids)) or (
+                    endpoint_client.tx_coordination_route is None and any(map(requested, ids))
+                )
+            )
+        for client in getattr(self, "_tx_coordination_wire_clients", set()) - clients.keys():
+            client.tx_coordination_pending = None
+        self._tx_coordination_wire_clients = set(clients)
+
+    def _render_swr_protection(self, rows) -> None:
+        self.settings_tab.set_swr_protection_radios(rows)
+        locked = [f"{row['name']} · {row['status']}" for row in rows if row["locked_out"]]
+        if locked:
+            self.scheduler._record_scheduler_health_issue(
+                "swr-protection", " | ".join(locked), action="Review High SWR in Configuration → Main",
+            )
+        else:
+            self.scheduler._clear_scheduler_health_issue("swr-protection")
+
+    def _set_tx_coordination_enabled(self, radio_id: int, enabled: bool) -> None:
+        if radio_id in self._tx_radio_names:
+            self.tx_coordination_preference.request(radio_id, enabled)
+
+    def _on_settings_section_saved(self, result):
+        """Publish a committed owner's values without loading other form drafts."""
+        for key, value in result.get('values', {}).items():
+            self.settings.publish_cached_value(key, value)
+        section = result.get('section')
+        if section == 'mesh':
+            self._restart_mesh_runtime_if_needed()
+        elif section == 'operator':
+            self.refresh_operator_history_views()
+        elif section == 'logging':
+            self._update_log_indicator()
+        elif section in {'auth', 'conditions', 'legacy_js8'}:
+            self.background_ingest.refresh_runtime_settings()
+            if section == 'conditions':
+                self._refresh_condition_level_panel()
+        elif section == 'preferences' and any(key.endswith(('_enforcement_mode', '_prompt_interval'))
+                for key in result.get('changed_keys', ())):
+            self._on_runtime_settings_saved()
+
     def _on_runtime_settings_saved(self) -> None:
         self._station_command_qsy_requests = {}
         self._station_command_qsy_dispositions = {}
@@ -15399,6 +16373,27 @@ class MainWindow(QMainWindow):
                 self.scheduler.force_refresh()
         except Exception:
             pass
+
+    def _on_rx_clear_policy_applied(self, radio_id: int, values: object) -> None:
+        """Publish committed housekeeping policy without rebuilding clients or reading SQLite."""
+        if not isinstance(values, dict):
+            return
+        keys = ("fldigi_rx_clear_hours", "fldigi_rx_clear_before_net", "fldigi_rx_clear_lead_minutes")
+        updates = {key: values[key] for key in keys if key in values}
+        manager = getattr(self, "station_runtime_manager", None)
+        runtime = getattr(manager, "_runtimes", {}).get(radio_id)
+        if runtime is not None:
+            runtime.profile.update(updates)
+            proxy = getattr(runtime, "settings_proxy", None)
+            for target in (getattr(proxy, "profile", None), getattr(proxy, "_data", None)):
+                if isinstance(target, dict):
+                    target.update(updates)
+        for profile in getattr(self, "_station_command_profile_cache", ()):
+            if isinstance(profile, dict) and profile.get("id") == radio_id:
+                profile.update(updates)
+        active = getattr(self, "_active_runtime_profile", None)
+        if isinstance(active, dict) and active.get("id") == radio_id:
+            active.update(updates)
 
     def _on_runtime_device_profiles_changed(self) -> None:
         self._station_command_qsy_requests = {}
@@ -15449,13 +16444,16 @@ class MainWindow(QMainWindow):
             pass
 
     def _start_launch_control_startup(self) -> None:
+        if getattr(self, "_no_startup_launch", False):
+            log.info("Automatic app startup skipped for this session; monitoring and saved launch choices remain enabled")
+            return
         if getattr(self, "_shutting_down", False):
             return
         try:
             if hasattr(self, "launch_orchestrator"):
                 self.launch_orchestrator.start_startup_sequence()
         except Exception as e:
-            log.debug("MainWindow: launch-control startup sequence failed to start: %s", e)
+            log.warning("MainWindow: launch-control startup sequence failed to start: %s", e)
 
     @staticmethod
     def _launch_sequence_radio_ids(payload: object) -> set[int]:
@@ -15686,7 +16684,7 @@ class MainWindow(QMainWindow):
         if pix.isNull():
             self.logo_label.clear()
             return
-        pix = pix.scaledToWidth(96, Qt.SmoothTransformation)
+        pix = pix.scaledToWidth(max(36, self.logo_label.fontMetrics().lineSpacing() * 3), Qt.SmoothTransformation)
         self.logo_label.setPixmap(pix)
 
     def _load_nav_group_states(self) -> dict[str, bool]:
@@ -15702,10 +16700,15 @@ class MainWindow(QMainWindow):
             "Configuration": False,
         }
         try:
-            raw = self.settings.get("main_nav_group_states", {}) or {}
+            preferences = getattr(self, '_window_preferences', None)
+            if preferences is not None and preferences.contains('navigation/groupStates'):
+                raw = json.loads(str(preferences.value('navigation/groupStates')))
+            else:
+                raw = self.settings.get("main_nav_group_states", {}) or {}
         except Exception:
             raw = {}
         if isinstance(raw, dict):
+            raw = dict(raw)  # Normalize legacy UI state without mutating Settings.
             # Backward compatibility for prior key name.
             if "FreqPlanner" not in raw and "Schedules" in raw:
                 raw["FreqPlanner"] = raw.get("Schedules")
@@ -15718,13 +16721,15 @@ class MainWindow(QMainWindow):
             for key in defaults:
                 if key in raw:
                     defaults[key] = bool(raw.get(key))
-        return defaults
+        # Old profiles may have several expanded groups. Keep one in the same
+        # stable order used by the rail; normalization alone does not save Settings.
+        opened = next((key for key, expanded in defaults.items() if expanded), None)
+        return {key: key == opened for key in defaults}
 
     def _persist_nav_group_states(self) -> None:
-        try:
-            self.settings.set("main_nav_group_states", dict(self._nav_group_states))
-        except Exception:
-            pass
+        # Route selection/disclosure remains cache-only. The existing window
+        # geometry owner flushes these UI preferences on normal shutdown.
+        self._nav_group_preferences_dirty = True
 
     @staticmethod
     def _nav_group_for_label(button_label: str, screen_label: str = "") -> str:
@@ -15739,7 +16744,7 @@ class MainWindow(QMainWindow):
             return "Messages"
         if screen in {"HF Operators", "Local Operators", "Local Reports", "Call Finder"}:
             return "Operators"
-        if screen in {"Resources", "Shortwave"}:
+        if screen in {"Resources", "Shortwave", "Reference tools"}:
             return "Resources"
         if screen == "Settings":
             return "Configuration"
@@ -15759,18 +16764,7 @@ class MainWindow(QMainWindow):
         key = self._nav_group_for_screen_label(screen_label)
         if not key:
             return
-        body = self._nav_group_bodies.get(key)
-        header = self._nav_group_headers.get(key)
-        if body is not None:
-            body.setVisible(True)
-        if header is not None and not header.isChecked():
-            header.blockSignals(True)
-            try:
-                header.setChecked(True)
-            finally:
-                header.blockSignals(False)
-            self._set_nav_group_header_visual_state(header, True)
-        self._nav_group_states[key] = True
+        self._on_nav_group_toggled(key, True, focus=False)
 
     def _ensure_nav_group_layout(self, group_key: str, nav_layout: QVBoxLayout) -> QVBoxLayout:
         key = str(group_key or "").strip()
@@ -15810,43 +16804,65 @@ class MainWindow(QMainWindow):
         nav_layout.addWidget(section)
         return body_layout
 
-    def _on_nav_group_toggled(self, group_key: str, expanded: bool) -> None:
+    def _on_nav_group_toggled(self, group_key: str, expanded: bool, *, focus: bool = True) -> None:
         key = str(group_key or "").strip()
-        body = self._nav_group_bodies.get(key)
-        header = self._nav_group_headers.get(key)
-        if body is not None:
-            body.setVisible(bool(expanded))
-        if header is not None:
-            self._set_nav_group_header_visual_state(header, expanded)
-        self._nav_group_states[key] = bool(expanded)
-        self._persist_nav_group_states()
+        if key not in self._nav_group_states:
+            return
+        if focus:
+            self._nav_focus_target = key
+        changed = False
+        for peer in self._nav_group_states:
+            if peer != key and not expanded:
+                continue
+            desired = bool(expanded) if peer == key else False
+            changed = changed or self._nav_group_states[peer] != desired
+            body = self._nav_group_bodies.get(peer)
+            header = self._nav_group_headers.get(peer)
+            if body is not None:
+                body.setVisible(desired)
+            if header is not None:
+                blocked = header.blockSignals(True)
+                try:
+                    header.setChecked(desired)
+                finally:
+                    header.blockSignals(blocked)
+                self._set_nav_group_header_visual_state(header, desired)
+            self._nav_group_states[peer] = desired
+        if changed:
+            self._persist_nav_group_states()
         try:
             self._update_nav_group_header_styles(resolve_theme(self.settings))
         except Exception:
             pass
+        MainWindow._sync_compact_navigation_selection(self, MainWindow._current_screen_label(self))
         self._update_nav_layout_metrics()
         # A group can change the rail width without a window resize. Reflow the
         # cache-only station command bar immediately so compact controls stay
         # reachable rather than waiting for a later resize event.
         try:
-            QTimer.singleShot(0, self._reflow_adaptive_station_shell)
+            QTimer.singleShot(0, self, self._reflow_adaptive_station_shell)
         except Exception:
             pass
 
     def _update_nav_group_header_styles(self, theme: dict) -> None:
         align_style = self._nav_button_alignment_style()
         ncs_tooltip = self._active_ncs_session_tooltip()
+        current_group = MainWindow._nav_group_for_label('', MainWindow._current_screen_label(self))
+        focus_group = getattr(self, '_nav_focus_target', None) or current_group
         for key in self._nav_group_order:
             header = self._nav_group_headers.get(key)
             if header is None:
                 continue
             self._sync_nav_group_header_font(header)
             expanded = bool(self._nav_group_states.get(key, True))
-            role = "secondary" if expanded else "muted"
+            current = key == current_group
+            focused = key == focus_group
+            running = key == 'NCS' and any(bool(v) for v in self._ncs_net_active.values())
+            role = 'eligible_primary' if focused else 'secondary' if expanded else 'muted'
             # If NCS group is collapsed while any net is active, keep an explicit
             # reminder on the accordion header.
-            if key == "NCS" and (not expanded) and any(bool(v) for v in self._ncs_net_active.values()):
-                role = "warning"
+            if running:
+                role = 'eligible_primary' if focused else 'eligible_warning'
                 header.setToolTip(ncs_tooltip)
             elif key == "NCS":
                 header.setToolTip(ncs_tooltip)
@@ -15861,8 +16877,14 @@ class MainWindow(QMainWindow):
                 else:
                     header.setToolTip("")
             self._set_nav_group_header_visual_state(header, expanded)
+            label = 'Plans' if key == 'Plan Builder' else key
+            set_widget_value(header, 'text', ('● ' if running else '') + label)
+            set_widget_value(header, 'accessibleName', label)
+            set_widget_value(header, 'accessibleDescription',
+                ('Navigation focus. ' if focused else '') + ('Contains current workspace. ' if current else '') + ('NCS net running. ' if running else '')
+                + ('Expanded.' if expanded else 'Collapsed.'))
             try:
-                set_widget_value(header, "styleSheet", button_style(role, theme) + align_style)
+                set_widget_value(header, "styleSheet", navigation_button_style(role, theme, current=focused) + align_style)
             except Exception:
                 pass
 
@@ -15946,7 +16968,7 @@ class MainWindow(QMainWindow):
             body = self._nav_group_bodies.get(key)
             if body is not None:
                 body.setVisible(False)
-            header.setArrowType(Qt.RightArrow)
+            self._set_nav_group_header_visual_state(header, False)
             self._nav_group_states[key] = False
             changed = True
             try:
@@ -16250,7 +17272,7 @@ class MainWindow(QMainWindow):
                 pass
             self._refresh_condition_level_panel()
             dlg.accept()
-            QTimer.singleShot(0, self._queue_condition_levels_changed)
+            QTimer.singleShot(0, self, self._queue_condition_levels_changed)
 
         save_btn.clicked.connect(_save)
         cancel_btn.clicked.connect(dlg.reject)
@@ -16301,6 +17323,7 @@ class MainWindow(QMainWindow):
                     self._restore_nav_selection_to_active_tab()
                     self._sync_compact_navigation_selection(self._current_screen_label())
                     return
+                self._nav_focus_target = self._nav_group_for_screen_label(label) or label
                 try:
                     if label == "Settings":
                         nav_idx = self._settings_nav_button_indices.get(
@@ -16342,7 +17365,12 @@ class MainWindow(QMainWindow):
                 self._active_tab_index = index
                 self._sync_compact_navigation_selection(label)
                 try:
-                    fit_child_combo_boxes(self.stack.widget(index))
+                    active_page = self.stack.widget(index)
+                    fit_visible = getattr(active_page, "fit_navigation_controls", None)
+                    if callable(fit_visible):
+                        fit_visible()
+                    else:
+                        fit_child_combo_boxes(active_page)
                 except Exception:
                     pass
                 try:
@@ -16358,7 +17386,7 @@ class MainWindow(QMainWindow):
                         if hasattr(widget_active, "on_settings_saved"):
                             QTimer.singleShot(
                                 0,
-                                lambda target=widget_active: self._run_timed_ui_refresh(
+                                self, lambda target=widget_active: self._run_timed_ui_refresh(
                                     "settings_saved.sop.activate", target.on_settings_saved
                                 ),
                             )
@@ -16366,7 +17394,7 @@ class MainWindow(QMainWindow):
                     pass
                 self._update_map_filters_visibility(index)
                 self._update_ncs_nav_button_styles()
-                QTimer.singleShot(0, self._schedule_status_refresh)
+                QTimer.singleShot(0, self, self._schedule_status_refresh)
                 try:
                     widget = self.stack.widget(index)
                     if hasattr(widget, "show_loading_toast"):
@@ -16374,7 +17402,7 @@ class MainWindow(QMainWindow):
                     if hasattr(widget, "on_tab_activated"):
                         QTimer.singleShot(
                             0,
-                            lambda target=widget, expected=index, epoch=navigation_epoch: self._run_if_screen_current(
+                            self, lambda target=widget, expected=index, epoch=navigation_epoch: self._run_if_screen_current(
                                 expected,
                                 epoch,
                                 target.on_tab_activated,
@@ -16384,16 +17412,16 @@ class MainWindow(QMainWindow):
                     pass
                 QTimer.singleShot(
                     0,
-                    lambda expected=index, epoch=navigation_epoch: self._settle_active_screen_layout(
+                    self, lambda expected=index, epoch=navigation_epoch: self._settle_active_screen_layout(
                         expected,
                         epoch,
                     ),
                 )
 
     def _on_ncs_net_status_changed(self, kind: str, active: bool) -> None:
-        kind_key = (kind or "").strip().upper()
-        if kind_key in self._ncs_net_active:
-            self._ncs_net_active[kind_key] = bool(active)
+        state = MainWindow._ncs_navigation_state(self)
+        state.unscoped(kind, active)
+        MainWindow._refresh_ncs_activity_from_snapshots(self, kind=kind)
         self._update_ncs_nav_button_styles()
         self._refresh_scheduler_status_panel()
 
@@ -16405,16 +17433,60 @@ class MainWindow(QMainWindow):
             if kind_key in {"FLDIGI", "JS8"} and int(radio_id or 0) > 0 and hasattr(self, "scheduler"):
                 if active:
                     self._dismiss_radio_off_schedule_prompt(int(radio_id))
+                selection = {}
+                if active and kind_key == "FLDIGI":
+                    tab = getattr(self, "fldigi_tab", None)
+                    selected = getattr(tab, "tx_coordination_js8_selected", None)
+                    include_js8 = bool(callable(selected) and selected())
+                    receiver = getattr(tab, "_prepared_receiver", None)
+                    prepared = getattr(receiver, "prepared", None) if getattr(receiver, "dispatching", False) else None
+                    if (not include_js8 and prepared is not None
+                            and prepared.scope.radio_id == int(radio_id)):
+                        source = prepared.request.source
+                        if source.values.values().get("tx_coordination_js8") is True:
+                            try:
+                                if self.scheduler.tx_prepared_net_includes_js8(int(radio_id), source):
+                                    include_js8 = True
+                                else:
+                                    include_js8 = None
+                            except Exception:
+                                log.debug("TX Coordination could not verify the prepared net occurrence", exc_info=True)
+                                include_js8 = None
+                    if include_js8 is not False:
+                        selection["include_js8"] = include_js8
                 self.scheduler.set_manual_net_active(
                     kind_key,
                     bool(active),
                     radio_id=int(radio_id or 0) or None,
                     session_id=str(session_id or ""),
+                    **selection,
                 )
         except Exception:
             pass
 
+        # The source/token lifecycle, not the last unscoped False, owns the
+        # presentation. This cannot change scheduler or transmission ownership.
+        if hasattr(self, '_ncs_net_active'):
+            state = MainWindow._ncs_navigation_state(self)
+            MainWindow._refresh_ncs_activity_from_snapshots(self, kind=kind_key)
+            state.scoped(kind_key, bool(active), radio_id, session_id)
+            self._ncs_net_active = state.flags()
+            self._ncs_navigation_labels = state.labels()
+            update = getattr(self, '_update_ncs_nav_button_styles', None)
+            if callable(update):
+                update()
+
+    def _ncs_navigation_state(self):
+        state = getattr(self, '_ncs_navigation_sessions', None)
+        if state is None:
+            state = NavigationSessions()
+            self._ncs_navigation_sessions = state
+            for kind, active in getattr(self, '_ncs_net_active', {}).items():
+                state.unscoped(kind, active)
+        return state
+
     def _active_ncs_session_flags_from_settings(self) -> dict[str, bool]:
+        """Checkpoint diagnostic only; not proof that a live session resumed."""
         try:
             return active_ncs_session_flags(self.settings)
         except Exception as exc:
@@ -16443,22 +17515,27 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             log.debug("Main shell: failed to clear stale NCS session snapshots on startup: %s", exc)
 
-    def _refresh_ncs_activity_from_snapshots(self) -> None:
+    def _refresh_ncs_activity_from_snapshots(self, *, kind=None) -> None:
+        state = MainWindow._ncs_navigation_state(self)
+        kind = ncs_session_kind(kind) if kind is not None else None
         try:
-            snapshot_flags = active_ncs_session_flags(self.settings)
+            # Tabs own detached Settings caches. Read the publishing source's
+            # cache only at its lifecycle boundary; never reload a database or
+            # let that cache overwrite another protocol's current metadata.
+            owner = {'FLDIGI':'fldigi_tab','JS8':'js8_tab','LOCAL':'local_ncs_tab'}.get(kind)
+            source = getattr(self, owner, None) if owner else None
+            settings = getattr(source, 'settings', None) or getattr(self, 'settings', None)
+            # An earlier process's active checkpoint cannot prove a current
+            # session, even if its interruption write failed. Current or
+            # legitimately resumed sessions publish an explicit lifecycle event.
+            state.replace_snapshots(read_ncs_session_snapshots(settings) if kind is not None else {}, kind=kind)
         except Exception as exc:
             log.debug("Main shell: failed to refresh NCS session snapshots: %s", exc)
-            return
-        for kind_key, active in snapshot_flags.items():
-            if kind_key in self._ncs_net_active:
-                self._ncs_net_active[kind_key] = bool(active)
+        self._ncs_net_active = state.flags()
+        self._ncs_navigation_labels = state.labels()
 
     def _active_ncs_session_tooltip(self, kind: str | None = None) -> str:
-        try:
-            by_kind = active_ncs_session_summaries_by_kind(self.settings)
-        except Exception as exc:
-            log.debug("Main shell: failed to read NCS session summaries: %s", exc)
-            by_kind = {}
+        by_kind = getattr(self, '_ncs_navigation_labels', {})
         if kind:
             summaries = list(by_kind.get(str(kind or "").strip().upper(), []))
         else:
@@ -16533,9 +17610,11 @@ class MainWindow(QMainWindow):
         )
         theme_signature = tuple(sorted((str(key), repr(value)) for key, value in theme.items()))
         signature = (
+            MainWindow._current_screen_label(self),
+            getattr(self, "_nav_focus_target", None),
             theme_signature,
             align_style,
-            tuple((id(btn), bool(btn.isChecked())) for btn in self.nav_buttons),
+            tuple((id(btn), bool(btn.isChecked()), btn.text().removeprefix('● ')) for btn in self.nav_buttons),
             font_signature(self.nav_buttons[0] if self.nav_buttons else self),
             tuple(sorted((int(index), str(kind)) for index, kind in ncs_by_index.items())),
             tuple(sorted((str(kind), bool(self._ncs_net_active.get(kind)), str(tip))
@@ -16547,6 +17626,7 @@ class MainWindow(QMainWindow):
             health_index,
             issue_count,
             severity,
+            tuple(btn.text() for btn in self.nav_buttons),
         )
         if signature == getattr(self, "_ncs_nav_projection_signature", None):
             return
@@ -16557,18 +17637,29 @@ class MainWindow(QMainWindow):
         for idx, btn in enumerate(self.nav_buttons):
             role = "primary" if btn.isChecked() else "muted"
             kind = ncs_by_index.get(idx)
+            running = bool(kind and self._ncs_net_active.get(kind))
             try:
+                label = btn.text()
+                if kind is not None:
+                    label = label.removeprefix('● ')
+                    set_widget_value(btn, 'text', ('● ' if running else '') + label)
+                set_widget_value(btn, 'accessibleName', label)
+                set_widget_value(btn, 'accessibleDescription',
+                    ('Current workspace. ' if btn.isChecked() else '') + ('NCS net running.' if running else ''))
                 if kind is not None:
                     set_widget_value(btn, "toolTip", ncs_tooltips.get(kind, ""))
-                    if bool(self._ncs_net_active.get(kind)):
-                        role = "warning"
+                    if running and not btn.isChecked():
+                        role = "eligible_warning"
                 if idx == health_index and issue_count > 0:
                     role = "danger" if severity == "danger" else "warning"
-                set_widget_value(btn, "styleSheet", button_style(role, theme) + align_style)
+                set_widget_value(btn, "styleSheet", navigation_button_style(role, theme, current=btn.isChecked()) + align_style)
             except Exception:
                 pass
         self._apply_station_health_nav_alert(theme, align_style)
-        self._ncs_nav_projection_signature = signature
+        MainWindow._project_compact_navigation_activity(self)
+        # Caption owners may republish the same callsign without our marker.
+        # Cache the final rendered captions so that repair is idempotent.
+        self._ncs_nav_projection_signature = signature[:-1] + (tuple(btn.text() for btn in self.nav_buttons),)
 
     def _station_health_nav_label(self, issue_count: int = 0) -> str:
         idx = getattr(self, "_station_health_nav_index", None)
@@ -16859,7 +17950,7 @@ class MainWindow(QMainWindow):
                 btn.setToolTip("Station Health: no known external software responsiveness issues.")
                 return
             role = "danger" if severity == "danger" else "warning"
-            set_widget_value(btn, "styleSheet", button_style(role, theme) + align_style)
+            set_widget_value(btn, "styleSheet", navigation_button_style(role, theme, current=btn.isChecked()) + align_style)
             btn.setToolTip(
                 f"Station Health: {issue_count} responsiveness issue"
                 f"{'s' if issue_count != 1 else ''}. Open Station Health for details."

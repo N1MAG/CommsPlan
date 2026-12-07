@@ -237,6 +237,8 @@ def _ensure_local_operator_tables(conn: sqlite3.Connection) -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_state ON local_operator_reports(state)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_grid ON local_operator_reports(grid)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_status ON local_operator_reports(status)")
+    from freqinout.core.local_ops_store import ensure_local_report_schema
+    ensure_local_report_schema(conn)
 
 
 def _ensure_js8_links(conn: sqlite3.Connection) -> None:
@@ -1594,6 +1596,7 @@ def _ensure_nets_db() -> None:
                 early_checkin INTEGER NOT NULL,
                 auto_tune INTEGER DEFAULT 0,
                 primary_js8call_group TEXT,
+                tx_coordination_js8 INTEGER NOT NULL DEFAULT 0,
                 comment TEXT,
                 net_name TEXT,
                 group_name TEXT,
@@ -1628,6 +1631,7 @@ def _ensure_nets_db() -> None:
                 "early_checkin": "INTEGER DEFAULT 0",
                 "auto_tune": "INTEGER DEFAULT 0",
                 "primary_js8call_group": "TEXT",
+                "tx_coordination_js8": "INTEGER NOT NULL DEFAULT 0",
                 "comment": "TEXT",
                 "net_name": "TEXT",
                 "group_name": "TEXT",
@@ -1660,6 +1664,7 @@ def _ensure_nets_db() -> None:
                 early_checkin INTEGER NOT NULL,
                 auto_tune INTEGER DEFAULT 0,
                 primary_js8call_group TEXT,
+                tx_coordination_js8 INTEGER NOT NULL DEFAULT 0,
                 comment TEXT,
                 net_name TEXT,
                 group_name TEXT,
@@ -1692,6 +1697,7 @@ def _ensure_nets_db() -> None:
                 "early_checkin": "INTEGER DEFAULT 0",
                 "auto_tune": "INTEGER DEFAULT 0",
                 "primary_js8call_group": "TEXT",
+                "tx_coordination_js8": "INTEGER NOT NULL DEFAULT 0",
                 "comment": "TEXT",
                 "net_name": "TEXT",
                 "group_name": "TEXT",
@@ -2170,6 +2176,8 @@ def _ensure_nets_db() -> None:
             """CREATE INDEX IF NOT EXISTS idx_local_net_occurrence_schedule
                ON local_net_occurrence_state(local_net_schedule_key, occurrence_start_utc)"""
         )
+        from freqinout.core.local_net_projection_revision import ensure_schema as ensure_local_outlook_revision
+        ensure_local_outlook_revision(conn)
 
         with perf_span("startup.database.nets.operator_checkins", min_ms=10.0):
             _ensure_operator_checkins(conn)

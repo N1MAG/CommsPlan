@@ -216,7 +216,7 @@ class CanadaPostalGridStore:
             conn.close()
             conn = None
             check()
-            with temporary.open("rb") as stream:
+            with temporary.open("r+b") as stream:
                 os.fsync(stream.fileno())
             with _LOCK:
                 check()

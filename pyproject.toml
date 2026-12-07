@@ -5,16 +5,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "freqinout"
-version = "2.0.11"
+version = "2.1.0"
 description = "CommsPlan HF radio operations console"
 readme = "README.md"
 authors = [{ name = "Bill Daniel" }]
 license = { text = "GPL-3.0-only" }
 requires-python = ">=3.10,<3.14"
 dependencies = [
-  "PySide6==6.8.1.1",
-  "PySide6-Essentials==6.8.1.1",
-  "PySide6-Addons==6.8.1.1",
+  "shiboken6==6.9.3; sys_platform == 'linux'",
+  "PySide6==6.9.3; sys_platform == 'linux'",
+  "PySide6==6.8.1.1; sys_platform != 'darwin' and sys_platform != 'linux'",
+  "PySide6-Essentials==6.9.3; sys_platform == 'linux'",
+  "PySide6-Essentials==6.8.1.1; sys_platform != 'darwin' and sys_platform != 'linux'",
+  "PySide6-Addons==6.9.3; sys_platform == 'linux'",
+  "PySide6-Addons==6.8.1.1; sys_platform != 'darwin' and sys_platform != 'linux'",
+  "PySide6==6.12.1; sys_platform == 'darwin'",
+  "shiboken6==6.12.1; sys_platform == 'darwin'",
   "bleak>=1.0.0",
   "meshtastic>=2.7.11,<3",
   "meshcore>=2.3.14,<3",
@@ -24,6 +30,7 @@ dependencies = [
   "tzdata>=2024.1",
   "keyring>=25.0",
   "reportlab>=4.0",
+  "cryptography>=41.0",
 ]
 
 [project.scripts]
@@ -39,4 +46,4 @@ dev = [
 include = ["freqinout*"]
 
 [tool.setuptools.package-data]
-freqinout = ["gui/qml/*.qml", "resources/spotter_forms/*.txt"]
+freqinout = ["gui/qml/*.qml", "resources/spotter_forms/*.txt", "data/*.json"]

@@ -1,0 +1,1335 @@
+{
+  "version": "2026-12-01.1",
+  "states": [
+    {
+      "code": "AL",
+      "name": "Alabama"
+    },
+    {
+      "code": "AK",
+      "name": "Alaska"
+    },
+    {
+      "code": "AZ",
+      "name": "Arizona"
+    },
+    {
+      "code": "AR",
+      "name": "Arkansas"
+    },
+    {
+      "code": "CA",
+      "name": "California"
+    },
+    {
+      "code": "CO",
+      "name": "Colorado"
+    },
+    {
+      "code": "CT",
+      "name": "Connecticut"
+    },
+    {
+      "code": "DE",
+      "name": "Delaware"
+    },
+    {
+      "code": "DC",
+      "name": "District of Columbia"
+    },
+    {
+      "code": "FL",
+      "name": "Florida"
+    },
+    {
+      "code": "GA",
+      "name": "Georgia"
+    },
+    {
+      "code": "HI",
+      "name": "Hawaii"
+    },
+    {
+      "code": "ID",
+      "name": "Idaho"
+    },
+    {
+      "code": "IL",
+      "name": "Illinois"
+    },
+    {
+      "code": "IN",
+      "name": "Indiana"
+    },
+    {
+      "code": "IA",
+      "name": "Iowa"
+    },
+    {
+      "code": "KS",
+      "name": "Kansas"
+    },
+    {
+      "code": "KY",
+      "name": "Kentucky"
+    },
+    {
+      "code": "LA",
+      "name": "Louisiana"
+    },
+    {
+      "code": "ME",
+      "name": "Maine"
+    },
+    {
+      "code": "MD",
+      "name": "Maryland"
+    },
+    {
+      "code": "MA",
+      "name": "Massachusetts"
+    },
+    {
+      "code": "MI",
+      "name": "Michigan"
+    },
+    {
+      "code": "MN",
+      "name": "Minnesota"
+    },
+    {
+      "code": "MS",
+      "name": "Mississippi"
+    },
+    {
+      "code": "MO",
+      "name": "Missouri"
+    },
+    {
+      "code": "MT",
+      "name": "Montana"
+    },
+    {
+      "code": "NE",
+      "name": "Nebraska"
+    },
+    {
+      "code": "NV",
+      "name": "Nevada"
+    },
+    {
+      "code": "NH",
+      "name": "New Hampshire"
+    },
+    {
+      "code": "NJ",
+      "name": "New Jersey"
+    },
+    {
+      "code": "NM",
+      "name": "New Mexico"
+    },
+    {
+      "code": "NY",
+      "name": "New York"
+    },
+    {
+      "code": "NC",
+      "name": "North Carolina"
+    },
+    {
+      "code": "ND",
+      "name": "North Dakota"
+    },
+    {
+      "code": "OH",
+      "name": "Ohio"
+    },
+    {
+      "code": "OK",
+      "name": "Oklahoma"
+    },
+    {
+      "code": "OR",
+      "name": "Oregon"
+    },
+    {
+      "code": "PA",
+      "name": "Pennsylvania"
+    },
+    {
+      "code": "RI",
+      "name": "Rhode Island"
+    },
+    {
+      "code": "SC",
+      "name": "South Carolina"
+    },
+    {
+      "code": "SD",
+      "name": "South Dakota"
+    },
+    {
+      "code": "TN",
+      "name": "Tennessee"
+    },
+    {
+      "code": "TX",
+      "name": "Texas"
+    },
+    {
+      "code": "UT",
+      "name": "Utah"
+    },
+    {
+      "code": "VT",
+      "name": "Vermont"
+    },
+    {
+      "code": "VA",
+      "name": "Virginia"
+    },
+    {
+      "code": "WA",
+      "name": "Washington"
+    },
+    {
+      "code": "WV",
+      "name": "West Virginia"
+    },
+    {
+      "code": "WI",
+      "name": "Wisconsin"
+    },
+    {
+      "code": "WY",
+      "name": "Wyoming"
+    },
+    {
+      "code": "PR",
+      "name": "Puerto Rico"
+    },
+    {
+      "code": "VI",
+      "name": "U.S. Virgin Islands"
+    },
+    {
+      "code": "GU",
+      "name": "Guam"
+    }
+  ],
+  "sources": [
+    {
+      "key": "arrl-band-plan",
+      "label": "ARRL Band Plan",
+      "url": "https://www.arrl.org/band-plan",
+      "checked": "2026-12-01",
+      "revision": null,
+      "notes": "Voluntary U.S. operating guidance. Consult regional plans where local use differs."
+    },
+    {
+      "key": "js8call-working-frequencies",
+      "label": "JS8Call working frequencies",
+      "url": "https://github.com/JS8Call-improved/JS8Call-improved/blob/v3.0.3/JS8_Main/FrequencyList.cpp#L29-L44",
+      "checked": "2026-12-01",
+      "revision": "v3.0.3",
+      "notes": "Publisher's released defaults for JS8Call. These are suggested USB dial frequencies for shared amateur spectrum."
+    },
+    {
+      "key": "varac-calling-frequencies",
+      "label": "VarAC calling frequencies",
+      "url": "https://www.varac-hamradio.com/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "notes": "The publisher lists these HF USB dial values for calling, chat rooms and nets on shared amateur spectrum."
+    },
+    {
+      "key": "qrp-arci-frequencies",
+      "label": "QRP ARCI operating frequencies",
+      "url": "https://qrparci.org/qrp-frequency/",
+      "checked": "2026-12-01",
+      "revision": null,
+      "notes": "QRP ARCI published these CW activity centers on May 20, 2013."
+    }
+  ],
+  "frequencies": [
+    {
+      "key": "arrl-10m-fm-simplex",
+      "label": "10m FM simplex",
+      "source_key": "arrl-band-plan",
+      "frequency_hz": 29600000,
+      "service": "AMATEUR",
+      "band": "10M",
+      "mode": "FM",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Simplex frequency",
+      "notes": "ARRL lists this point as FM simplex."
+    },
+    {
+      "key": "arrl-6m-ssb-calling",
+      "label": "6m SSB calling",
+      "source_key": "arrl-band-plan",
+      "frequency_hz": 50125000,
+      "service": "AMATEUR",
+      "band": "6M",
+      "mode": "USB",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "ARRL lists SSB calling here. USB is the usual VHF SSB convention."
+    },
+    {
+      "key": "arrl-6m-fm-simplex",
+      "label": "6m primary FM simplex",
+      "source_key": "arrl-band-plan",
+      "frequency_hz": 52525000,
+      "service": "AMATEUR",
+      "band": "6M",
+      "mode": "FM",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Simplex frequency",
+      "notes": "ARRL lists this as the primary FM simplex frequency."
+    },
+    {
+      "key": "arrl-2m-ssb-calling",
+      "label": "2m SSB calling",
+      "source_key": "arrl-band-plan",
+      "frequency_hz": 144200000,
+      "service": "AMATEUR",
+      "band": "2M",
+      "mode": "USB",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "ARRL lists national calling here within the weak-signal SSB portion. USB is the usual VHF SSB convention."
+    },
+    {
+      "key": "arrl-2m-fm-calling",
+      "label": "2m national FM calling",
+      "source_key": "arrl-band-plan",
+      "frequency_hz": 146520000,
+      "service": "AMATEUR",
+      "band": "2M",
+      "mode": "FM",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Simplex frequency",
+      "notes": "National FM simplex calling reference."
+    },
+    {
+      "key": "arrl-1-25m-ssb-cw-calling",
+      "label": "1.25m SSB and CW calling",
+      "source_key": "arrl-band-plan",
+      "frequency_hz": 222100000,
+      "service": "AMATEUR",
+      "band": "1.25M",
+      "mode": "SSB/CW",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "ARRL lists both SSB and CW calling at this frequency."
+    },
+    {
+      "key": "arrl-70cm-weak-signal-calling",
+      "label": "70cm weak-signal calling",
+      "source_key": "arrl-band-plan",
+      "frequency_hz": 432100000,
+      "service": "AMATEUR",
+      "band": "70CM",
+      "mode": "SSB",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "ARRL lists calling at the start of a mixed-mode weak-signal segment. SSB is the operating context shown here."
+    },
+    {
+      "key": "arrl-70cm-fm-simplex",
+      "label": "70cm national FM simplex",
+      "source_key": "arrl-band-plan",
+      "frequency_hz": 446000000,
+      "service": "AMATEUR",
+      "band": "70CM",
+      "mode": "FM",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Simplex frequency",
+      "notes": "National FM simplex reference. The surrounding segment has other local uses."
+    },
+    {
+      "key": "js8call-80m-dial",
+      "label": "80m JS8Call activity",
+      "source_key": "js8call-working-frequencies",
+      "frequency_hz": 3578000,
+      "service": "AMATEUR",
+      "band": "80M",
+      "mode": "USB",
+      "application": "JS8Call",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Dial frequency",
+      "notes": "Suggested rendezvous dial. The signal sits above the dial at the app's audio offset."
+    },
+    {
+      "key": "js8call-40m-dial",
+      "label": "40m JS8Call activity",
+      "source_key": "js8call-working-frequencies",
+      "frequency_hz": 7078000,
+      "service": "AMATEUR",
+      "band": "40M",
+      "mode": "USB",
+      "application": "JS8Call",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Dial frequency",
+      "notes": "Suggested rendezvous dial. The signal sits above the dial at the app's audio offset."
+    },
+    {
+      "key": "js8call-30m-dial",
+      "label": "30m JS8Call activity",
+      "source_key": "js8call-working-frequencies",
+      "frequency_hz": 10130000,
+      "service": "AMATEUR",
+      "band": "30M",
+      "mode": "USB",
+      "application": "JS8Call",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Dial frequency",
+      "notes": "Suggested rendezvous dial. The signal sits above the dial at the app's audio offset."
+    },
+    {
+      "key": "js8call-20m-dial",
+      "label": "20m JS8Call activity",
+      "source_key": "js8call-working-frequencies",
+      "frequency_hz": 14078000,
+      "service": "AMATEUR",
+      "band": "20M",
+      "mode": "USB",
+      "application": "JS8Call",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Dial frequency",
+      "notes": "Suggested rendezvous dial. The signal sits above the dial at the app's audio offset."
+    },
+    {
+      "key": "js8call-17m-dial",
+      "label": "17m JS8Call activity",
+      "source_key": "js8call-working-frequencies",
+      "frequency_hz": 18104000,
+      "service": "AMATEUR",
+      "band": "17M",
+      "mode": "USB",
+      "application": "JS8Call",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Dial frequency",
+      "notes": "Suggested rendezvous dial. The signal sits above the dial at the app's audio offset."
+    },
+    {
+      "key": "js8call-15m-dial",
+      "label": "15m JS8Call activity",
+      "source_key": "js8call-working-frequencies",
+      "frequency_hz": 21078000,
+      "service": "AMATEUR",
+      "band": "15M",
+      "mode": "USB",
+      "application": "JS8Call",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Dial frequency",
+      "notes": "Suggested rendezvous dial. The signal sits above the dial at the app's audio offset."
+    },
+    {
+      "key": "js8call-12m-dial",
+      "label": "12m JS8Call activity",
+      "source_key": "js8call-working-frequencies",
+      "frequency_hz": 24922000,
+      "service": "AMATEUR",
+      "band": "12M",
+      "mode": "USB",
+      "application": "JS8Call",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Dial frequency",
+      "notes": "Suggested rendezvous dial. The signal sits above the dial at the app's audio offset."
+    },
+    {
+      "key": "js8call-10m-dial",
+      "label": "10m JS8Call activity",
+      "source_key": "js8call-working-frequencies",
+      "frequency_hz": 28078000,
+      "service": "AMATEUR",
+      "band": "10M",
+      "mode": "USB",
+      "application": "JS8Call",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Dial frequency",
+      "notes": "Suggested rendezvous dial. The signal sits above the dial at the app's audio offset."
+    },
+    {
+      "key": "varac-80m-dial",
+      "label": "80m VarAC calling",
+      "source_key": "varac-calling-frequencies",
+      "frequency_hz": 3595000,
+      "service": "AMATEUR",
+      "band": "80M",
+      "mode": "USB",
+      "application": "VarAC",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "Publisher-suggested calling dial for the VarAC application."
+    },
+    {
+      "key": "varac-40m-dial",
+      "label": "40m VarAC calling",
+      "source_key": "varac-calling-frequencies",
+      "frequency_hz": 7105000,
+      "service": "AMATEUR",
+      "band": "40M",
+      "mode": "USB",
+      "application": "VarAC",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "Publisher-suggested calling dial for the VarAC application."
+    },
+    {
+      "key": "varac-30m-dial",
+      "label": "30m VarAC calling",
+      "source_key": "varac-calling-frequencies",
+      "frequency_hz": 10133000,
+      "service": "AMATEUR",
+      "band": "30M",
+      "mode": "USB",
+      "application": "VarAC",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "Publisher-suggested calling dial for the VarAC application."
+    },
+    {
+      "key": "varac-20m-dial",
+      "label": "20m VarAC calling",
+      "source_key": "varac-calling-frequencies",
+      "frequency_hz": 14105000,
+      "service": "AMATEUR",
+      "band": "20M",
+      "mode": "USB",
+      "application": "VarAC",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "Publisher-suggested calling dial for the VarAC application."
+    },
+    {
+      "key": "varac-17m-dial",
+      "label": "17m VarAC calling",
+      "source_key": "varac-calling-frequencies",
+      "frequency_hz": 18107000,
+      "service": "AMATEUR",
+      "band": "17M",
+      "mode": "USB",
+      "application": "VarAC",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "Publisher-suggested calling dial for the VarAC application."
+    },
+    {
+      "key": "varac-15m-dial",
+      "label": "15m VarAC calling",
+      "source_key": "varac-calling-frequencies",
+      "frequency_hz": 21105000,
+      "service": "AMATEUR",
+      "band": "15M",
+      "mode": "USB",
+      "application": "VarAC",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "Publisher-suggested calling dial for the VarAC application."
+    },
+    {
+      "key": "varac-12m-dial",
+      "label": "12m VarAC calling",
+      "source_key": "varac-calling-frequencies",
+      "frequency_hz": 24927000,
+      "service": "AMATEUR",
+      "band": "12M",
+      "mode": "USB",
+      "application": "VarAC",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "Publisher-suggested calling dial for the VarAC application."
+    },
+    {
+      "key": "varac-10m-dial",
+      "label": "10m VarAC calling",
+      "source_key": "varac-calling-frequencies",
+      "frequency_hz": 28105000,
+      "service": "AMATEUR",
+      "band": "10M",
+      "mode": "USB",
+      "application": "VarAC",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Calling",
+      "meaning": "Dial frequency",
+      "notes": "Publisher-suggested calling dial for the VarAC application."
+    },
+    {
+      "key": "qrp-arci-80m-cw",
+      "label": "80m CW QRP activity",
+      "source_key": "qrp-arci-frequencies",
+      "frequency_hz": 3560000,
+      "service": "AMATEUR",
+      "band": "80M",
+      "mode": "CW",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Activity center",
+      "notes": "Look around this frequency for low-power CW activity."
+    },
+    {
+      "key": "qrp-arci-40m-cw",
+      "label": "40m CW QRP activity",
+      "source_key": "qrp-arci-frequencies",
+      "frequency_hz": 7030000,
+      "service": "AMATEUR",
+      "band": "40M",
+      "mode": "CW",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Activity center",
+      "notes": "Look around this frequency for low-power CW activity."
+    },
+    {
+      "key": "qrp-arci-30m-cw",
+      "label": "30m CW QRP activity",
+      "source_key": "qrp-arci-frequencies",
+      "frequency_hz": 10106000,
+      "service": "AMATEUR",
+      "band": "30M",
+      "mode": "CW",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Activity center",
+      "notes": "Look around this frequency for low-power CW activity."
+    },
+    {
+      "key": "qrp-arci-20m-cw",
+      "label": "20m CW QRP activity",
+      "source_key": "qrp-arci-frequencies",
+      "frequency_hz": 14060000,
+      "service": "AMATEUR",
+      "band": "20M",
+      "mode": "CW",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Activity center",
+      "notes": "Look around this frequency for low-power CW activity."
+    },
+    {
+      "key": "qrp-arci-17m-cw",
+      "label": "17m CW QRP activity",
+      "source_key": "qrp-arci-frequencies",
+      "frequency_hz": 18096000,
+      "service": "AMATEUR",
+      "band": "17M",
+      "mode": "CW",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Activity center",
+      "notes": "Look around this frequency for low-power CW activity."
+    },
+    {
+      "key": "qrp-arci-15m-cw",
+      "label": "15m CW QRP activity",
+      "source_key": "qrp-arci-frequencies",
+      "frequency_hz": 21060000,
+      "service": "AMATEUR",
+      "band": "15M",
+      "mode": "CW",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Activity center",
+      "notes": "Look around this frequency for low-power CW activity."
+    },
+    {
+      "key": "qrp-arci-12m-cw",
+      "label": "12m CW QRP activity",
+      "source_key": "qrp-arci-frequencies",
+      "frequency_hz": 24906000,
+      "service": "AMATEUR",
+      "band": "12M",
+      "mode": "CW",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Activity center",
+      "notes": "Look around this frequency for low-power CW activity."
+    },
+    {
+      "key": "qrp-arci-10m-cw",
+      "label": "10m CW QRP activity",
+      "source_key": "qrp-arci-frequencies",
+      "frequency_hz": 28060000,
+      "service": "AMATEUR",
+      "band": "10M",
+      "mode": "CW",
+      "application": "",
+      "country": "US",
+      "states": [],
+      "collection": "calling",
+      "purpose": "Activity",
+      "meaning": "Activity center",
+      "notes": "Look around this frequency for low-power CW activity."
+    }
+  ],
+  "publisher_references": [
+    {
+      "key": "arrl-national-band-plan",
+      "label": "ARRL Band Plan",
+      "url": "https://www.arrl.org/band-plan",
+      "country": "US",
+      "states": [],
+      "kind": "band_plan",
+      "checked": "2026-12-01",
+      "revision": null,
+      "coverage": "United States",
+      "notes": "Voluntary operating-use guidance for amateur bands."
+    },
+    {
+      "key": "arrl-coordination-overview",
+      "label": "ARRL frequency coordination overview",
+      "url": "https://www.arrl.org/frequency-coordinators",
+      "country": "US",
+      "states": [],
+      "kind": "coordinator_contact",
+      "checked": "2026-12-01",
+      "revision": null,
+      "coverage": "United States overview",
+      "notes": "Explains what local frequency coordinators do and how to find the responsible body."
+    },
+    {
+      "key": "repeaterbook-band-plan-directory",
+      "label": "RepeaterBook band-plan directory",
+      "url": "https://www.repeaterbook.com/wiki/doku.php?id=band_plans",
+      "country": "US",
+      "states": [],
+      "kind": "discovery",
+      "checked": "2026-12-01",
+      "revision": null,
+      "coverage": "Directory of U.S. leads",
+      "notes": "Check original publishers to verify coverage and currency."
+    },
+    {
+      "key": "arrl-net-directory",
+      "label": "ARRL Online Net Directory",
+      "url": "https://www.arrl.org/webroot/resources/nets/",
+      "country": "US",
+      "states": [],
+      "kind": "net_directory",
+      "checked": "2026-12-01",
+      "revision": null,
+      "coverage": "U.S. listings in a wider directory",
+      "notes": "Search registered amateur nets, including ARES and National Traffic System listings. Confirm meeting details with the net organizer."
+    },
+    {
+      "key": "colorado-ares-nets",
+      "label": "Colorado Section ARES nets",
+      "url": "https://coloradoares.org/nets/",
+      "country": "US",
+      "states": [
+        "CO"
+      ],
+      "kind": "net_directory",
+      "checked": "2026-12-01",
+      "revision": "As of 2025-12-15",
+      "coverage": "Colorado ARES section",
+      "notes": "The section publishes an HF SSB net and a linked VHF/UHF net. The linked net uses local system repeaters."
+    },
+    {
+      "key": "varac-weekly-net",
+      "label": "VarAC weekly broadcast net",
+      "url": "https://www.varac-hamradio.com/",
+      "country": "US",
+      "states": [],
+      "kind": "net_directory",
+      "checked": "2026-12-01",
+      "revision": null,
+      "coverage": "Worldwide HF listing",
+      "notes": "See the publisher's weekly broadcast-mode listing for the slot and UTC time."
+    },
+    {
+      "key": "winlink-rms-channels",
+      "label": "Winlink RMS gateways and channels",
+      "url": "https://winlink.org/RMSChannels",
+      "country": "US",
+      "states": [],
+      "kind": "gateway_directory",
+      "checked": "2026-12-01",
+      "revision": null,
+      "coverage": "U.S. gateways in a worldwide directory",
+      "notes": "Look up individual gateways and their channel, mode and service code."
+    },
+    {
+      "key": "lead-arizona-coordinator-index",
+      "label": "Arizona frequency coordination index (unverified lead)",
+      "url": "https://www.azfreqcoord.org/bp/bp.htm",
+      "country": "US",
+      "states": [
+        "AZ"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-arizona-coordinator-2m",
+      "label": "Arizona 2m frequency coordination document (unverified lead)",
+      "url": "https://www.azfreqcoord.org/bp/144bp.pdf",
+      "country": "US",
+      "states": [
+        "AZ"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-arkansas-macc-band-plan",
+      "label": "Mid-America Coordination Council (unverified lead)",
+      "url": "https://iowarepeater.org/mid-america-coordination-council/#Bandplan",
+      "country": "US",
+      "states": [
+        "AR"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-california-tasma-2m",
+      "label": "www.tasma.org — directory lead (unverified lead)",
+      "url": "http://www.tasma.org/TASMA-2m-Band-Plan.pdf",
+      "country": "US",
+      "states": [
+        "CA"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "ccarc-frequency-use-plans",
+      "label": "Colorado Council of Amateur Radio Clubs — frequency use plans",
+      "url": "https://www.ccarc.net/frequency-use-plans/",
+      "country": "US",
+      "states": [
+        "CO"
+      ],
+      "kind": "band_plan",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Colorado",
+      "notes": "Publisher index covers 29, 50, 144, 220, 440, 900 and 1200 MHz. Open the individual band tables."
+    },
+    {
+      "key": "lead-connecticut-ctsma",
+      "label": "CT Spectrum Management Association (CTSMA) (unverified lead)",
+      "url": "https://home.ctspectrum.com/",
+      "country": "US",
+      "states": [
+        "CT"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "tmarc-band-plans",
+      "label": "T-MARC — band plans",
+      "url": "https://www.tmarc.org/docs/bandplan.html",
+      "country": "US",
+      "states": [
+        "DE",
+        "DC",
+        "MD",
+        "VA",
+        "WV"
+      ],
+      "kind": "band_plan",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Delaware, District of Columbia, Maryland, northern Virginia and the eastern panhandle of West Virginia",
+      "notes": "Virginia and West Virginia coverage is partial."
+    },
+    {
+      "key": "sera-district-contacts",
+      "label": "Southeastern Repeater Association — districts and coordinator contacts",
+      "url": "https://sera.org/home/sera-districts/",
+      "country": "US",
+      "states": [
+        "GA",
+        "KY",
+        "MS",
+        "NC",
+        "SC",
+        "TN",
+        "VA",
+        "WV"
+      ],
+      "kind": "coordinator_contact",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "SERA districts in Georgia, Kentucky, Mississippi, North Carolina, South Carolina, Tennessee, Virginia and West Virginia",
+      "notes": "Ask the district coordinator for current frequency-use guidance. Confirm the responsible district for your location."
+    },
+    {
+      "key": "lead-hawaii-coordination",
+      "label": "Hawaii Amateur Radio Repeater Coordination (unverified lead)",
+      "url": "https://www.hawaiirepeaters.net/",
+      "country": "US",
+      "states": [
+        "HI"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-illinois-ira",
+      "label": "Illinois Repeater Association (ILRA) (unverified lead)",
+      "url": "https://www.ilra.net/Band-Plan-2006.html",
+      "country": "US",
+      "states": [
+        "IL"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-indiana-irc",
+      "label": "Indiana Repeater Council (IRC) (unverified lead)",
+      "url": "https://www.ircinc.org/?page_id=390",
+      "country": "US",
+      "states": [
+        "IN"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-iowa-macc",
+      "label": "Mid-America Coordination Council (MACC) (unverified lead)",
+      "url": "http://iowarepeater.org/mid-america-coordination-council/MACC",
+      "country": "US",
+      "states": [
+        "IA"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-iowa-war-band-plan",
+      "label": "Wisconsin Band Plan (unverified lead)",
+      "url": "http://iowarepeater.org/wp-content/uploads/2020/07/WAR-Bandplan-Revised-2019.pdf",
+      "country": "US",
+      "states": [
+        "IA"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-kansas-karc",
+      "label": "Kansas Amateur Repeater Council (KARC) (unverified lead)",
+      "url": "http://www.ksrepeater.com/",
+      "country": "US",
+      "states": [
+        "KS"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-louisiana-laarc",
+      "label": "Louisiana Council of Amateur Radio Clubs (LAARC) (unverified lead)",
+      "url": "http://lacouncil.net/band-plan/",
+      "country": "US",
+      "states": [
+        "LA"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "nesmc-coordination",
+      "label": "New England Spectrum Management Council",
+      "url": "https://www.nesmc.org/",
+      "country": "US",
+      "states": [
+        "ME",
+        "MA",
+        "NH",
+        "RI"
+      ],
+      "kind": "coordinator_contact",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Maine, Massachusetts, New Hampshire and Rhode Island",
+      "notes": "Publisher documents coordination at 29 MHz and higher. Use the publisher navigation to find current band plans."
+    },
+    {
+      "key": "lead-michigan-marc",
+      "label": "The Michigan Area Repeater Council, Inc. (MARC) (unverified lead)",
+      "url": "http://www.miarc.com/bandplan.html",
+      "country": "US",
+      "states": [
+        "MI"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-minnesota-mrc",
+      "label": "Minnesota Repeater Council (MRC) (unverified lead)",
+      "url": "https://www.mrc.gen.mn.us/plans.html",
+      "country": "US",
+      "states": [
+        "MN"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-missouri-mrc",
+      "label": "Missouri Repeater Council (MRC) (unverified lead)",
+      "url": "https://www.missourirepeater.org/band-plans/",
+      "country": "US",
+      "states": [
+        "MO"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-nevada-snrc",
+      "label": "Southern Nevada Repeater Council (SNRC) (unverified lead)",
+      "url": "http://snrc.us/band-plan/",
+      "country": "US",
+      "states": [
+        "NV"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-nevada-carcon",
+      "label": "Combined Amateur Relay Council of Nevada (CARCON) (unverified lead)",
+      "url": "http://carcon.org/",
+      "country": "US",
+      "states": [
+        "NV"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-metrocor",
+      "label": "The Metropolitan Coordination Association, Inc (MetroCor) (unverified lead)",
+      "url": "https://www.metrocor.net/",
+      "country": "US",
+      "states": [
+        "NJ",
+        "NY"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-new-mexico-nmfcc",
+      "label": "New Mexico Frequency Coordinating Committee (NMFCC) (unverified lead)",
+      "url": "https://www.qsl.net/nmfcc/",
+      "country": "US",
+      "states": [
+        "NM"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-ohio-oarc",
+      "label": "Ohio Area Repeater Council (OARC) (unverified lead)",
+      "url": "https://www.oarc.com/",
+      "country": "US",
+      "states": [
+        "OH"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-oklahoma-orsi",
+      "label": "Oklahoma Repeater Society, Inc (ORSI) (unverified lead)",
+      "url": "https://oklahomarepeatersociety.org/node/8",
+      "country": "US",
+      "states": [
+        "OK"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-oregon-orrc",
+      "label": "Oregon Region Relay Council (ORRC) (unverified lead)",
+      "url": "http://www.orrc.org/",
+      "country": "US",
+      "states": [
+        "OR"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-pennsylvania-wprc",
+      "label": "Western Pennsylvania Repeater Council, Inc (WPRC) (unverified lead)",
+      "url": "https://www.wprcinfo.org/spectrum.htm",
+      "country": "US",
+      "states": [
+        "PA"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "texas-vhf-fm-band-plans",
+      "label": "Texas VHF-FM Society — band plans",
+      "url": "https://www.txvhffm.org/coordination/bandplan.php",
+      "country": "US",
+      "states": [
+        "TX"
+      ],
+      "kind": "band_plan",
+      "checked": "2026-11-20",
+      "revision": "Section dates vary: 2007–2012",
+      "coverage": "Texas",
+      "notes": "Several sections date to 2007–2012. Confirm current practice with the coordinator."
+    },
+    {
+      "key": "lead-utah-uvhfs",
+      "label": "Utah VHF Society (UVHFS) (unverified lead)",
+      "url": "http://utahvhfs.org/bandplan1.html",
+      "country": "US",
+      "states": [
+        "UT"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "wwara-band-plans",
+      "label": "Western Washington Amateur Relay Association — band plans",
+      "url": "https://www.wwara.org/documents/band-plan/",
+      "country": "US",
+      "states": [
+        "WA"
+      ],
+      "kind": "band_plan",
+      "checked": "2026-11-20",
+      "revision": "PDF: 2024-11-18; individual web plans may differ",
+      "coverage": "Western Washington only",
+      "notes": "Use the individual 2 m, 70 cm and 33 cm plan pages for current guidance. Eastern Washington has separate coordination."
+    },
+    {
+      "key": "lead-wisconsin-war",
+      "label": "Wisconsin Association of Repeaters (WAR) (unverified lead)",
+      "url": "https://wi-repeaters.org/forms/WAR-Bandplan-Revised-2019.pdf",
+      "country": "US",
+      "states": [
+        "WI"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-wyoming-wrcg",
+      "label": "Wyoming Repeater Coordination Group (WRCG) (unverified lead)",
+      "url": "https://wyoham.com/BandPlans.aspx",
+      "country": "US",
+      "states": [
+        "WY"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    },
+    {
+      "key": "lead-puerto-rico-usvi-coordination",
+      "label": "Puerto Rico and U.S. Virgin Islands frequency coordination (unverified lead)",
+      "url": "https://prvi-vfc.org/web/",
+      "country": "US",
+      "states": [
+        "PR",
+        "VI"
+      ],
+      "kind": "discovery",
+      "checked": "2026-11-20",
+      "revision": null,
+      "coverage": "Coverage unverified",
+      "notes": "Reused from the field guide's RepeaterBook link index. Publisher content, coverage and revision are unverified."
+    }
+  ]
+}

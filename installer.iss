@@ -1,6 +1,9 @@
 ; installer.iss
+#if Ver < EncodeVer(6,7,1,0)
+#error Inno Setup 6.7.1 or newer is required to update supported baseline uninstall code.
+#endif
 #define MyAppName "CommsPlan"
-#define MyAppVersion "2.0.11"
+#define MyAppVersion "2.1.0"
 #define MyAppExeName "CommsPlan.exe"
 
 [Setup]
@@ -17,10 +20,15 @@ UsePreviousAppDir=yes
 ; Refuse active apps instead of silently closing/restarting station control.
 CloseApplications=no
 RestartApplications=no
+SetupMutex=CommsPlanInstallerTransaction
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 OutputBaseFilename=CommsPlan-Setup
+#ifdef QualificationFastBuild
+Compression=none
+#else
 Compression=lzma
+#endif
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -31,8 +39,12 @@ VersionInfoVersion={#MyAppVersion}
 SetupIconFile="assets\CommsPlan.ico"
 
 [Files]
-; Install the built app folder; exclude git/venv/logs/db/config files
-Source: "dist\CommsPlan\*"; DestDir: "{app}"; Flags: recursesubdirs; Excludes: ".git*;*.pdb;*.obj;__pycache__\*;venv\*;.venv\*;*.log;*.db;config\config.json;freqinout\logs\*"
+Source: "dist\windows-payload.sha256"; Flags: dontcopy
+; Install the exact qualified frozen payload. FreqInOut.spec selects bundled
+; reference data; operator settings and databases live outside this tree.
+; Version metadata alone cannot identify an exact Python/Qt build.
+Source: "dist\CommsPlan\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion; Excludes: "CommsPlan.exe"
+Source: "dist\CommsPlan\CommsPlan.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; Same signed build under the historical path keeps old shortcuts/pins working.
 ; Never leave the historical binary paired with a replaced _internal runtime.
 Source: "dist\CommsPlan\CommsPlan.exe"; DestDir: "{app}"; DestName: "FreqInOut.exe"; Flags: ignoreversion
@@ -43,9 +55,17 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent; Check: PayloadVerified
 
 [Code]
+const
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\FreqInOut_is1';
+var
+  RecoveryDir, AppDir, RegistrySnapshot: String;
+  Started, NativeInstallBegun, Verified, OldRuntimeMoved, CanonicalMoved, LegacyMoved: Boolean;
+  HadRegistration, HadMenu, HadDesktop: Boolean;
+
+
 function StationProcessBlockReason: String;
 var
   Locator, Services, Processes: Variant;
@@ -64,22 +84,7 @@ begin
   end;
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
-  Result := StationProcessBlockReason;
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  Reason: String;
-begin
-  if CurStep = ssInstall then
-  begin
-    Reason := StationProcessBlockReason;
-    if Reason <> '' then
-      RaiseException(Reason);
-  end;
-end;
+#include "packaging\windows_runtime_transaction.iss"
 
 function InitializeUninstall: Boolean;
 var

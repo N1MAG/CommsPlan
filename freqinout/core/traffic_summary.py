@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import copy
 import dataclasses
 import datetime as dt
 import hashlib
@@ -36,8 +37,11 @@ class SummaryScope:
     radio_ids: tuple[str, ...] = ()
     states: tuple[str, ...] = ()
     max_records: int = 50000
+    traffic_mode: str = 'normal'
 
     def __post_init__(self):
+        if self.traffic_mode not in {'normal','exercise','all'}:
+            raise ValueError('Choose normal, exercise or all traffic context')
         object.__setattr__(self, "start_ts", float(self.start_ts))
         object.__setattr__(self, "end_ts", float(self.end_ts))
         if not all(math.isfinite(v) for v in (self.start_ts, self.end_ts)) or self.end_ts <= self.start_ts:
@@ -76,6 +80,12 @@ class ReportEntry:
     event_places: tuple[str, ...] = ()
     report_scope: str = ""
     body_complete: bool = False
+    parent_message_id: str = ''
+    item_id: str = ''
+    traffic_context: str = ''
+    context_conflicted: bool = False
+    source_start: int = 0
+    source_end: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -96,6 +106,12 @@ class SummarySnapshot:
     source_coverage: tuple[str, ...] = ()
     schema_version: int = 1
     station_callsign: str = ""
+    context_exclusions: tuple[Exclusion, ...] = ()
+    item_diagnostics: dict = dataclasses.field(default_factory=dict)
+    fact_ledger: dict = dataclasses.field(default_factory=dict)
+    narrative_ledger: dict = dataclasses.field(default_factory=dict)
+    incident_context: dict = dataclasses.field(default_factory=dict)
+    analyst_context: dict = dataclasses.field(default_factory=dict)
 
 
 def _json(value, default):
@@ -215,6 +231,10 @@ def generate_summary(db_path: str | Path, scope: SummaryScope, *,
     try:
         conn.execute("BEGIN")
         where, args = _sql_scope(scope)
+        from freqinout.core.intelligence_receipts import receipt_free_scope
+        where += ' AND ' + receipt_free_scope(conn)
+        from freqinout.core.intelligence_content_scope import text_source_scope
+        where += ' AND ' + text_source_scope(conn)
         cursor = conn.execute("SELECT p.* FROM message_projection p WHERE " + where +
                               " ORDER BY p.received_ts,p.message_id LIMIT ?", (*args, scope.max_records + 1))
         rows = []
@@ -315,7 +335,8 @@ def generate_summary(db_path: str | Path, scope: SummaryScope, *,
             derived = entities.get("derived_report") or intel.get("derived_report")
             if REPORT_MARKER in body or "STATION TRAFFIC SUMMARY" in body.upper() or "WEEKLY_SNAPSHOT" in subject.upper() or derived:
                 reason = "derived_summary"
-            if _is_test(body):
+            indexed_parent = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_intelligence_parents'").fetchone() and conn.execute('SELECT 1 FROM message_intelligence_parents WHERE parent_id=?',(mid,)).fetchone()
+            if not indexed_parent and _is_test(body):
                 reason = "explicit_test_demo"
             known_directions = {_direction(entities.get("direction", intel.get("direction"))), *receipt_directions[mid]} - {"unknown"}
             direction = "mixed" if len(known_directions) > 1 else next(iter(known_directions), "unknown")
@@ -359,10 +380,27 @@ def generate_summary(db_path: str | Path, scope: SummaryScope, *,
             origins = resolve_origins(db_path, entries, reference_root=reference_root, cancelled=cancelled, connection=conn)
             entries = [dataclasses.replace(e, **origins.get(e.message_id, {}),
                         event_places=event_places(e.body_text or e.excerpt)) for e in entries]
+        from freqinout.core.traffic_summary_item_population import expand_summary_entries
+        item_entries, context_exclusions, diagnostics = expand_summary_entries(
+            conn, entries, exercise_mode=scope.traffic_mode == 'exercise',
+            include_excluded=scope.traffic_mode == 'all', cancelled=cancelled)
+        item_format = bool(diagnostics['indexed_parents'] or context_exclusions or scope.traffic_mode != 'normal')
+        if item_format:
+            entries = list(item_entries)
+        from freqinout.core.traffic_summary_status_v1 import freeze_status_diagnostics
+        report_diagnostics = diagnostics if item_format else ({"legacy_context_review_required": True} if station_callsign is not None else {})
+        report_diagnostics = freeze_status_diagnostics(conn, entries, report_diagnostics)
         snapshot = SummarySnapshot(str(uuid.uuid4()), dt.datetime.now(dt.timezone.utc).isoformat(), scope,
                                    tuple(entries), tuple(exclusions), len(rows), source_coverage=tuple(sorted(coverage)),
-                                   schema_version=2 if station_callsign is not None else 1,
-                                   station_callsign=_flat(station_callsign, 32).upper())
+                                   schema_version=5 if (item_format or station_callsign is not None or report_diagnostics.get("station_status_v1")) else 1,
+                                   station_callsign=_flat(station_callsign, 32).upper(),
+                                   context_exclusions=tuple(context_exclusions) if item_format else (),
+                                   item_diagnostics=report_diagnostics)
+        # All database inputs are now frozen in Python. Release the read
+        # transaction before CPU-only extraction/render policy preparation.
+        conn.rollback()
+        if snapshot.schema_version >= 4:
+            snapshot = freeze_reporting_snapshot(snapshot, cancelled=cancelled)
         return dataclasses.replace(snapshot, content_hash=snapshot_digest(snapshot))
     except sqlite3.OperationalError as exc:
         if cancelled and cancelled():
@@ -373,7 +411,34 @@ def generate_summary(db_path: str | Path, scope: SummaryScope, *,
 
 
 def snapshot_dict(snapshot: SummarySnapshot) -> dict:
-    data = dataclasses.asdict(snapshot)
+    # Only these fields contain dataclass instances. Large frozen ledgers are
+    # already plain containers; deepcopy preserves detachment and tuple/list
+    # types without visiting every primitive through dataclasses.asdict.
+    sequences = {'entries', 'exclusions', 'context_exclusions'}
+    data = {}
+    for field in dataclasses.fields(snapshot):
+        value = getattr(snapshot, field.name)
+        if field.name == 'scope':
+            data[field.name] = dataclasses.asdict(value)
+        elif field.name in sequences:
+            data[field.name] = tuple(dataclasses.asdict(item) for item in value)
+        else:
+            data[field.name] = copy.deepcopy(value)
+    if snapshot.schema_version < 7:
+        data.pop('analyst_context', None)
+    if snapshot.schema_version < 6:
+        data.pop('incident_context', None)
+    if snapshot.schema_version < 5:
+        data.pop("narrative_ledger", None)
+    if snapshot.schema_version < 4:
+        data.pop("fact_ledger", None)
+    if snapshot.schema_version < 3:
+        data.pop('context_exclusions', None)
+        data.pop('item_diagnostics', None)
+        data['scope'].pop('traffic_mode', None)
+        for entry in data['entries']:
+            for key in ('parent_message_id','item_id','traffic_context','context_conflicted','source_start','source_end'):
+                entry.pop(key, None)
     if snapshot.schema_version == 1:
         # Preserve the canonical hash and saved revisions of the original format.
         data.pop("station_callsign", None)
@@ -390,6 +455,21 @@ def snapshot_digest(snapshot: SummarySnapshot) -> str:
 
 
 def snapshot_from_dict(data: dict) -> SummarySnapshot:
+    if data.get('schema_version',1)<7 and 'analyst_context' in data:
+        raise ValueError('Historical snapshots cannot contain unprotected analyst products')
+    if data.get('schema_version',1)<6 and 'incident_context' in data:
+        raise ValueError('Historical snapshots cannot contain unprotected incident context')
+    if data.get("schema_version",1)<5 and "narrative_ledger" in data:
+        raise ValueError("Historical snapshots cannot contain unprotected narrative fields")
+    if data.get("schema_version",1)==1 and "station_callsign" in data:
+        raise ValueError("Legacy schema1 callsign is not protected by its snapshot digest")
+    if data.get("schema_version", 1) < 4 and "fact_ledger" in data:
+        raise ValueError("Legacy snapshots cannot contain unprotected fact policy fields")
+    if data.get('schema_version',1) < 3:
+        if 'context_exclusions' in data or 'item_diagnostics' in data or 'traffic_mode' in data['scope']:
+            raise ValueError('Legacy snapshots cannot contain unprotected item policy fields')
+        if any(any(k in v for k in ('parent_message_id','item_id','traffic_context','context_conflicted','source_start','source_end')) for v in data['entries']):
+            raise ValueError('Legacy snapshots cannot contain unprotected item fields')
     scope = SummaryScope(**data["scope"])
     entries = []
     for values in data["entries"]:
@@ -403,10 +483,114 @@ def snapshot_from_dict(data: dict) -> SummarySnapshot:
         entries.append(ReportEntry(**values))
     result = SummarySnapshot(data["report_id"], data["generated_utc"], scope, tuple(entries),
                              tuple(Exclusion(**v) for v in data["exclusions"]), data["raw_count"],
-                             data.get("content_hash", ""), tuple(data.get("source_coverage", ())), data.get("schema_version", 1), data.get("station_callsign", ""))
-    if result.schema_version not in (1, 2) or result.content_hash != snapshot_digest(result):
+                             data.get("content_hash", ""), tuple(data.get("source_coverage", ())), data.get("schema_version", 1), data.get("station_callsign", ""),
+                             tuple(Exclusion(**v) for v in data.get('context_exclusions',())),data.get('item_diagnostics',{}),data.get('fact_ledger',{}),data.get('narrative_ledger',{}),data.get('incident_context',{}),data.get('analyst_context',{}))
+    if result.schema_version not in (1, 2, 3, 4, 5, 6, 7) or result.content_hash != snapshot_digest(result):
         raise ValueError("Report snapshot format or integrity check failed.")
+    if result.schema_version >= 4:
+        from freqinout.core.traffic_summary_selection import fact_ledger_from_dict
+        result=dataclasses.replace(result,fact_ledger=dataclasses.asdict(fact_ledger_from_dict(result.fact_ledger)))
+        validate_frozen_facts(result)
+        if result.schema_version>=5:
+            from freqinout.core.traffic_summary_narrative_v1 import validate_narrative_ledger
+            result=dataclasses.replace(result,narrative_ledger=validate_narrative_ledger(result))
+        if result.schema_version==6:
+            from freqinout.core.traffic_summary_incidents_v1 import validate_incident_context
+            validate_incident_context(result)
+        if result.schema_version==7:
+            from freqinout.core.traffic_summary_products_v1 import validate_product_context
+            validate_product_context(result)
     return result
+
+
+def report_source_digest(snapshot):
+    data = snapshot_dict(snapshot)
+    data.pop("content_hash", None)
+    data.pop("fact_ledger", None)
+    data.pop("narrative_ledger", None)
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def freeze_reporting_snapshot(snapshot, *, cancelled=None):
+    from freqinout.core.traffic_summary_selection import build_fact_ledger
+    source = dataclasses.replace(snapshot, content_hash=report_source_digest(snapshot), fact_ledger={})
+    ledger = dataclasses.asdict(build_fact_ledger(source, cancelled=cancelled))
+    result = dataclasses.replace(snapshot, fact_ledger=ledger, content_hash="")
+    if result.schema_version>=5:
+        from freqinout.core.traffic_summary_narrative_v1 import build_narrative_ledger
+        result=dataclasses.replace(result,narrative_ledger=build_narrative_ledger(result,cancelled=cancelled))
+    if result.schema_version==6:
+        from freqinout.core.traffic_summary_incidents_v1 import validate_incident_context
+        validate_incident_context(result)
+    if result.schema_version==7:
+        from freqinout.core.traffic_summary_products_v1 import validate_product_context
+        validate_product_context(result)
+    return dataclasses.replace(result, content_hash=snapshot_digest(result))
+
+
+def validate_frozen_facts(snapshot):
+    from freqinout.core.traffic_summary_selection import fact_ledger_from_dict
+    ledger = fact_ledger_from_dict(snapshot.fact_ledger)
+    if ledger.snapshot_hash != report_source_digest(snapshot):
+        raise ValueError("Frozen facts do not match this source snapshot")
+    entries = {e.message_id:e for e in snapshot.entries}
+    if set(entries) != set(ledger.entry_ids):
+        raise ValueError("Frozen facts do not cover this snapshot")
+    if dict(ledger.entry_parents) != {e.message_id:e.parent_message_id or e.message_id for e in snapshot.entries}:
+        raise ValueError("Frozen parent lineage differs from source evidence")
+    if dict(ledger.evidence_refs) != {e.message_id:f"R{n:03d}" for n,e in enumerate(snapshot.entries,1)}:
+        raise ValueError("Frozen source references differ from snapshot order")
+    for fact in ledger.facts:
+        source = entries[fact["entry_id"]].body_text or entries[fact["entry_id"]].excerpt
+        if fact["end"]>len(source) or source[fact["start"]:fact["end"]] != fact["original"]:
+            raise ValueError("Frozen fact span differs from retained evidence")
+    expected = []
+    fields_by_entry = collections.defaultdict(set)
+    for key,k,v,topic in ledger.structured_evidence:
+        fields_by_entry[key].add((k,v))
+    for e in snapshot.entries:
+        red = [(k,str(v)) for k,v in e.sector_status if str(v).lower() in {"red","critical","emergency"}]
+        if e.severity.lower() in {"red","critical","emergency"} or red:
+            expected.append(e.message_id)
+        fields = {(k,v) for k,v in red}
+        if not red and e.severity.lower() in {"red","critical","emergency"}:
+            fields.add(("severity",e.severity))
+        actual = fields_by_entry[e.message_id]
+        if actual != fields:
+            raise ValueError("Frozen structured labels differ from source evidence")
+    if set(expected) != set(ledger.critical_entry_ids):
+        raise ValueError("Frozen critical inventory differs from source evidence")
+    if ledger.policy_version!=(2 if snapshot.schema_version>=5 else 1):
+        raise ValueError("Snapshot and frozen fact policy disagree")
+    if ledger.policy_version==2:
+        from freqinout.core.traffic_summary_selection_v2 import build_fact_ledger as frozen_policy
+    else:
+        from freqinout.core.traffic_summary_selection_v1 import build_fact_ledger as frozen_policy
+    expected=frozen_policy(dataclasses.replace(snapshot,content_hash=report_source_digest(snapshot),fact_ledger={}))
+    canonical=lambda value:json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(',',':'))
+    if canonical(dataclasses.asdict(expected))!=canonical(snapshot.fact_ledger):
+        raise ValueError('Frozen editorial facts differ from their versioned source policy')
+    return ledger
+
+
+def reviewed_text_hash(snapshot,text):
+    return hashlib.sha256((snapshot.content_hash+"\0"+text).encode('utf-8')).hexdigest()
+
+
+def upgrade_reporting_snapshot(snapshot, *, station_callsign=None):
+    """Explicit new revision from retained evidence; never alters legacy prose."""
+    snapshot=snapshot_from_dict(snapshot_dict(snapshot))
+    callsign=snapshot.station_callsign if station_callsign is None else _flat(station_callsign,32).upper()
+    if callsign and not re.fullmatch(r"(?=[A-Z0-9/]*[A-Z])(?=[A-Z0-9/]*[0-9])[A-Z0-9/]{3,32}",callsign):
+        raise ValueError("Choose a valid station callsign for the upgraded report")
+    diagnostics = dict(snapshot.item_diagnostics)
+    if snapshot.schema_version < 3 or diagnostics.get("legacy_parents"):
+        diagnostics["legacy_context_review_required"] = True
+    diagnostics["upgraded_from_report_id"] = snapshot.report_id
+    result = dataclasses.replace(snapshot, report_id=str(uuid.uuid4()),
+        generated_utc=dt.datetime.now(dt.timezone.utc).isoformat(), schema_version=5,station_callsign=callsign,
+        content_hash="", item_diagnostics=diagnostics, fact_ledger={},narrative_ledger={})
+    return freeze_reporting_snapshot(result)
 
 
 def _utc(value):
@@ -426,22 +610,47 @@ def protected_counts(text: str) -> str:
 
 
 def estimate_airtime_seconds(text: str) -> float:
-    from freqinout.core.traffic_summary_outputs import estimate_airtime_seconds as estimate
+    from freqinout.core.traffic_airtime import estimate_airtime_seconds as estimate
     return estimate(text)
 
 
 def render_summary(snapshot: SummarySnapshot, *, compact: bool = False, notes: str = "",
-                   excluded_ids=(), report_kind: str = "legacy", target_minutes: int = 3) -> str:
+                   excluded_ids=(), report_kind: str = "legacy", target_minutes: float | None = None,
+                   coverage_mode: str = "complete", rf_style: str = "standard") -> str:
+    from freqinout.core.traffic_summary_concise import validate_rf_style
+    validate_rf_style(snapshot,rf_style)
+    target_minutes = (1.5 if snapshot.schema_version >= 4 else 3) if target_minutes is None else target_minutes
+    if snapshot.schema_version >= 4:
+        from freqinout.core.traffic_summary_brief import render_brief, render_detailed
+        if report_kind == "detailed":
+            return render_detailed(snapshot, notes=notes, excluded_ids=excluded_ids)
+        result = render_brief(snapshot,target_minutes=target_minutes,notes=notes,excluded_ids=excluded_ids,coverage_mode=coverage_mode,rf_style=rf_style)
+        if report_kind in {"legacy","rf"}:
+            return result.text
+        if report_kind.startswith("continuation:"):
+            try:
+                number = int(report_kind.partition(":")[2])
+                if number < 1: raise ValueError()
+                return result.continuations[number-1]
+            except (ValueError,IndexError):
+                raise ValueError("Choose an available report continuation") from None
+        raise ValueError("Choose a report output")
     if report_kind in {"rf", "detailed"}:
-        from freqinout.core.traffic_summary_outputs import render_rf, render_detailed
+        if snapshot.schema_version < 3:
+            from freqinout.core.traffic_summary_outputs_legacy import render_rf, render_detailed
+        else:
+            from freqinout.core.traffic_summary_outputs_v3 import render_rf, render_detailed
         if report_kind == "rf":
             return render_rf(snapshot, target_minutes=target_minutes, notes=notes, excluded_ids=excluded_ids)
         return render_detailed(snapshot, notes=notes, excluded_ids=excluded_ids)
     if report_kind != "legacy":
         raise ValueError("Choose RF Brief or Detailed Report.")
     if snapshot.schema_version == 2:
-        from freqinout.core.traffic_summary_findings import render_consolidated
+        from freqinout.core.traffic_summary_findings_legacy import render_consolidated
         return render_consolidated(snapshot, notes=notes, excluded_ids=excluded_ids)
+    if snapshot.schema_version >= 3:
+        from freqinout.core.traffic_summary_outputs_v3 import render_rf
+        return render_rf(snapshot,target_minutes=target_minutes,notes=notes,excluded_ids=excluded_ids)
     excluded = set(excluded_ids)
     valid = {entry.message_id for entry in snapshot.entries}
     if excluded - valid:

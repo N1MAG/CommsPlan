@@ -18,7 +18,8 @@ import threading
 import xml.dom.minidom
 import time
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Tuple, Optional, Sequence, Set, Mapping
@@ -33,6 +34,7 @@ from PySide6.QtCore import (
     QRect,
     QPoint,
     Signal,
+    Slot,
     QObject,
     QThread,
     QFileSystemWatcher,
@@ -77,6 +79,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStyledItemDelegate,
     QStyleOptionViewItem,
+    QStyleOptionComboBox,
     QStyle,
     QMenu,
     QStackedWidget,
@@ -93,6 +96,8 @@ from PySide6.QtWidgets import (
     QToolTip,
 )
 
+from freqinout.gui.responsive_geometry import WrappingControlLayout
+
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
@@ -104,6 +109,13 @@ MESSAGE_PROJECTION_QUEUE_POLL_SECONDS = 30
 MESSAGE_PROJECTION_VISIBLE_COALESCE_MS = 500
 MESSAGE_PROJECTION_HIDDEN_COALESCE_MS = 2000
 PENDING_RETRIEVAL_PAGE_SIZE = 100
+
+
+class _InboxSearchFlow(WrappingControlLayout):
+    """An inline control row never consumes surplus message-list height."""
+
+    def expandingDirections(self):
+        return Qt.Horizontal
 
 
 class _ResponsiveComposeWorkbenchDialog(QDialog):
@@ -298,6 +310,7 @@ from freqinout.core.message_inbox_filters import (
     row_matches_type_filter as _core_row_matches_type_filter,
     row_matches_workspace_scope as _core_row_matches_workspace_scope,
     row_search_text as _core_row_search_text,
+    row_sitrep_subtype as _core_row_sitrep_subtype,
 )
 from freqinout.core.message_intel_filters import (
     IntelFilterChip,
@@ -307,6 +320,7 @@ from freqinout.core.message_intel_filters import (
     row_matches_intel_filters,
 )
 from freqinout.core.message_summary import (
+    is_local_ncs_report,
     MessageSummary,
     message_summary_from_row,
     normalize_message_source_family,
@@ -332,6 +346,14 @@ from freqinout.core.message_projection_projector import (
 )
 from freqinout.core.message_source_projectors import project_native_file_records
 from freqinout.core.message_projection_payload import ProjectedMessagePayload, projected_payload_from_row
+from freqinout.gui.qt_worker_retirement import manage_worker_lifetime
+from freqinout.core.inbox_content_evidence import content_evidence
+from freqinout.core.message_inbox_query_filter import matches_content_filters
+from freqinout.gui.inbox_content_filters import InboxContentFilters
+from freqinout.core.message_inbox_query_filter import InboxQueryFilter, projected_filter_row, row_matches_map_context, unread_focus_classifier
+from freqinout.core.message_inbox_watches import load_inbox_watch_snapshot
+from freqinout.core.message_status import message_status_label, message_status_values, message_status_choices
+from freqinout.gui.inbox_watch_filter import InboxWatchFilter
 from freqinout.core.message_projection_store import (
     load_projected_external_refs_for_messages,
     load_projected_message_detail,
@@ -483,7 +505,7 @@ from freqinout.core.commstat_sitrep import (
 from freqinout.utils.timezones import get_timezone
 from freqinout.core.varac_bbs_config import bbs_summary_text
 from freqinout.core.varac_bbs_inventory import build_bbs_inventory
-from freqinout.core.varac_bbs_automation import apply_station_bbs_automation
+from freqinout.core.varac_bbs_automation import apply_station_bbs_automation, bbs_published_targets, automation_status
 from freqinout.core.varac_bbs_vault import (
     DEFAULT_LOCATION_ID,
     FlampRelayStore,
@@ -501,8 +523,10 @@ from freqinout.core.varac_bbs_library_store import (
     unpublish_bbs_artifact_path_from_location,
     upsert_bbs_artifact_path,
 )
+from freqinout.core.flamp_relay_decode import MAX_RELAY_BYTES, decode_flamp_relay, looks_like_flamp_relay
 from freqinout.core.gpg_tools import (
     DEFAULT_INLINE_SIGNED_SUFFIXES,
+    extract_clearsigned_text,
     find_detached_signature,
     gpg_key_display_label,
     is_detached_signature_file,
@@ -564,6 +588,7 @@ from freqinout.gui.theme import (
     button_style,
     choice_chip_selector_style,
     control_height_for_font,
+    control_width_for_text,
     fit_child_combo_boxes,
     fit_combo_box_to_contents,
     label_style,
@@ -675,7 +700,7 @@ RECEIVED_FILTER_CHOICES = [
     ("15–30 days", (14 * _DAY_SECONDS, 30 * _DAY_SECONDS)),
     ("31–60 days", (30 * _DAY_SECONDS, 60 * _DAY_SECONDS)),
     ("61–180 days", (60 * _DAY_SECONDS, 180 * _DAY_SECONDS)),
-    ("181 days and older", -180 * _DAY_SECONDS),
+    ("181 days and older", (180 * _DAY_SECONDS, 0)),
     ("Cleanup: 15 days and older", -14 * _DAY_SECONDS),
     ("Cleanup: 31 days and older", -30 * _DAY_SECONDS),
     ("Cleanup: 61 days and older", -60 * _DAY_SECONDS),
@@ -944,6 +969,7 @@ class _FileScanWorker(QObject):
         legacy_bbs_rules: object = (),
         legacy_bbs_locations: object = (),
         legacy_bbs_enabled: bool = False,
+        bbs_settings_snapshot: Optional[Dict] = None,
     ):
         super().__init__()
         self._force = bool(force)
@@ -954,6 +980,7 @@ class _FileScanWorker(QObject):
         self._legacy_bbs_rules = legacy_bbs_rules
         self._legacy_bbs_locations = legacy_bbs_locations
         self._legacy_bbs_enabled = bool(legacy_bbs_enabled)
+        self._bbs_settings_snapshot = deepcopy(bbs_settings_snapshot or {})
         self._scanner = MessageFileScanner(
             watch_dirs,
             force=force,
@@ -1007,18 +1034,39 @@ class _FileScanWorker(QObject):
         # automation handoff even if shutdown arrives between these phases.
         # Before that boundary, cancellation leaves the delta available to retry.
         checkpointed = str(projection.get("state", "")) in {"updated", "cached", "unchanged"}
-        if (not self._cancel_event.is_set() or checkpointed) and self._bbs_db_path and delta.added_or_changed:
+        if (not self._cancel_event.is_set() or checkpointed) and self._bbs_db_path:
+            from freqinout.core.bbs_intake import intake_scope_from_settings
+            try:
+                profiles = MultiRadioStore(self._bbs_db_path).list_device_profiles()
+            except Exception:
+                # Preserve Inbox scan results, but never broaden sweeper intake
+                # when the saved all-radio exclusions cannot be verified.
+                profiles = None
+            intake_scope = intake_scope_from_settings(self._bbs_settings_snapshot, profiles=profiles) if profiles is not None else None
             sweep = apply_station_bbs_automation(
                 self._bbs_db_path,
-                delta.added_or_changed,
+                (record for group in records.values() for record in group),
+                intake_scope=intake_scope,
                 legacy_rules=self._legacy_bbs_rules,
                 legacy_locations=self._legacy_bbs_locations,
                 legacy_enabled=self._legacy_bbs_enabled,
+                cancel_event=self._cancel_event,
             )
+            status = ""
+            try:
+                with connect_sqlite_readonly(self._bbs_db_path, timeout=1.0) as conn:
+                    status = automation_status(conn)
+                    status += f". This check: {sweep.considered} files considered, {sweep.planned} matches, {sweep.linked} linked, {sweep.skipped} skipped."
+            except Exception:
+                pass
             automation = {
+                "status": status,
+                "more_work": sweep.more_work,
                 "considered": sweep.considered,
                 "planned": sweep.planned,
                 "copied": sweep.copied,
+                "linked": sweep.linked,
+                "changed": sweep.changed,
                 "skipped": sweep.skipped,
                 "error": sweep.error,
             }
@@ -1058,6 +1106,8 @@ class _ComposeStageWorker(QObject):
 
     def run(self) -> None:
         try:
+            if self._request.sop_context is not None and self._summary_context is not None:
+                raise ValueError('A staged working copy cannot belong to both SOP work and a traffic-summary review.')
             if self._summary_context is not None:
                 from freqinout.core.traffic_summary_stage import stage_summary_request
                 result = stage_summary_request(self._request, self._summary_context)
@@ -1084,10 +1134,14 @@ class _ComposeJs8SendWorker(QObject):
         generation: int,
         allow_uncertain_target_state: bool,
         ncs_context: dict | None = None,
+        sop_context: dict | None = None,
+        sop_target: str | None = None,
         runtime_manager=None,
     ):
         super().__init__()
         self._ncs_context = ncs_context
+        self._sop_context = sop_context
+        self._sop_target = sop_target
         self._runtime_manager = runtime_manager
         self._endpoint = endpoint
         self._command = command
@@ -1096,6 +1150,13 @@ class _ComposeJs8SendWorker(QObject):
 
     def run(self) -> None:
         try:
+            if self._sop_context is not None:
+                if self._ncs_context is not None:
+                    raise ValueError('A working copy cannot belong to both SOP work and an NCS session.')
+                from freqinout.core.sop_route_review import validate_handoff_context
+                validate_handoff_context(self._sop_context, tool='js8', target=self._sop_target)
+                if self._command.split(maxsplit=1)[0].upper() != str(self._sop_context['target']).upper():
+                    raise ValueError('The queued command differs from the reviewed SOP recipient; return to SOP work before retrying.')
             if self._ncs_context:
                 from freqinout.core.ncs_net_messages import send_ncs_command
                 from freqinout.core.ncs_workbench_store import NcsWorkbenchStore
@@ -1578,6 +1639,7 @@ class _BbsAutoArchiveWorker(QObject):
         reason: str,
         archive_context: str = "live",
         archive_jobs: Optional[List[Dict[str, object]]] = None,
+        bbs_db_path: str = "",
     ):
         super().__init__()
         self._bbs_dir = Path(str(bbs_dir or ""))
@@ -1593,6 +1655,7 @@ class _BbsAutoArchiveWorker(QObject):
         }
         self._reason = str(reason or "").strip() or "timer"
         self._archive_context = str(archive_context or "live").strip() or "live"
+        self._bbs_db_path = str(bbs_db_path or "")
         self._archive_jobs = [dict(job) for job in (archive_jobs or []) if isinstance(job, dict)]
 
     def _archive_destination(self, src: Path, *, source_root: Path, archive_context: str) -> Path:
@@ -1640,6 +1703,14 @@ class _BbsAutoArchiveWorker(QObject):
             }
         ]
 
+    def _managed_catalog_present(self) -> bool:
+        if not self._bbs_db_path:
+            return False  # Intentional standalone legacy API.
+        from contextlib import closing
+        from freqinout.core.bbs_file_management import managed_bbs_catalogue_present
+        with closing(connect_sqlite_readonly(self._bbs_db_path, timeout=1.0)) as conn:
+            return managed_bbs_catalogue_present(conn)
+
     def run(self) -> None:
         started_ts = time.time()
         completed_ts = started_ts
@@ -1651,6 +1722,8 @@ class _BbsAutoArchiveWorker(QObject):
         errors: List[str] = []
         try:
             for job in self._normalized_archive_jobs():
+                if self._managed_catalog_present():
+                    break  # Catalogue retention owns this station, even while paused.
                 source_root = job["bbs_dir"]
                 if not isinstance(source_root, Path) or not source_root.exists() or not source_root.is_dir():
                     continue
@@ -1661,6 +1734,8 @@ class _BbsAutoArchiveWorker(QObject):
                     try:
                         if not src.is_file():
                             continue
+                        if is_fio_bbs_helper_file_name(src.name) or src.name.lower().endswith('.varac_gzip'):
+                            continue
                         scanned_count += 1
                         suffix = src.suffix.lower()
                         if self._allowed_exts and suffix not in self._allowed_exts:
@@ -1668,9 +1743,23 @@ class _BbsAutoArchiveWorker(QObject):
                         st = src.stat()
                         if float(st.st_mtime) > cutoff_ts:
                             continue
-                        dst = self._archive_destination(src, source_root=source_root, archive_context=archive_context)
+                        if self._managed_catalog_present():
+                            break  # Recheck queued work before any filesystem mutation.
+                        if src.is_symlink():
+                            continue
                         eligible_count += 1
-                        shutil.move(str(src), str(dst))
+                        if self._bbs_db_path:
+                            from freqinout.core.bbs_file_management import archive_legacy_bbs_file
+                            result = archive_legacy_bbs_file(self._bbs_db_path, file_path=src,
+                                archive_dir=self._archive_dir, source_root=source_root, archive_context=archive_context)
+                            if result is None:
+                                break
+                            if not result.success:
+                                raise ValueError(result.detail)
+                            dst = Path(result.target_path)
+                        else:
+                            dst = self._archive_destination(src, source_root=source_root, archive_context=archive_context)
+                            shutil.move(str(src), str(dst))
                         moved_count += 1
                         moved_items.append((str(src), str(dst)))
                     except Exception as e:
@@ -1717,6 +1806,39 @@ class _BbsAutoArchiveWorker(QObject):
         )
 
 
+class _InboxContentRowsWorker(QObject):
+    finished = Signal(object)
+
+    def __init__(self, rows, cache, generation, source_fp, settings_snapshot=None):
+        super().__init__()
+        self.rows = [replace(row) for row in rows]
+        self.cache = dict(cache)
+        self.generation, self.source_fp = generation, source_fp
+        self.settings_snapshot = settings_snapshot
+
+    def run(self):
+        from freqinout.core.inbox_legacy_content import legacy_file_content, legacy_message_content
+        error = ''
+        try:
+            from freqinout.core.inbox_form_content import load_form_choices
+            catalog = load_form_choices(self.settings_snapshot)
+            catalog_key = hashlib.sha256(repr(catalog).encode()).hexdigest()
+            for row in self.rows:
+                payload = row.payload
+                if isinstance(payload, FileRecord):
+                    key = (str(payload.origin), str(payload.path), float(payload.mtime or 0), int(payload.size or 0), catalog_key)
+                    if key not in self.cache:
+                        self.cache[key] = legacy_file_content(payload, row.title, catalog)
+                    row.inbox_content_evidence = self.cache[key]
+                else:
+                    row.inbox_content_evidence = legacy_message_content(row, catalog)
+        except Exception as exc:
+            error = str(exc)
+        self.finished.emit(dict(rows=self.rows, content_cache=dict(list(self.cache.items())[-2000:]),
+                                generation=self.generation, source_fp=self.source_fp,
+                                content_only=True, error=error))
+
+
 class _RowsBuildWorker(QObject):
     finished = Signal(object)
 
@@ -1746,6 +1868,8 @@ class _RowsBuildWorker(QObject):
         force: bool,
         generation: int,
         observation_messages: List[Observation] | None = None,
+        prepare_content: bool = False,
+        content_cache=None,
     ):
         super().__init__()
         self._js8_messages = list(js8_messages)
@@ -1778,6 +1902,8 @@ class _RowsBuildWorker(QObject):
         self._sitrep_show_raw_duplicates = bool(sitrep_show_raw_duplicates)
         self._force = bool(force)
         self._generation = int(generation)
+        self._prepare_content = prepare_content
+        self._content_cache = dict(content_cache or {})
 
     def _form_visible_in_messages(self, msg_type: object) -> bool:
         text = str(msg_type or "").strip()
@@ -2416,6 +2542,23 @@ class _RowsBuildWorker(QObject):
                     )
                 )
 
+        if self._prepare_content:
+            from freqinout.core.inbox_form_content import load_form_choices
+            catalog = load_form_choices({'js8_forms_path': self._custom_forms_path})
+            catalog_key = hashlib.sha256(repr(catalog).encode()).hexdigest()
+            for row in rows:
+                payload = row.payload
+                if isinstance(payload, FileRecord):
+                    key = (*self._file_metadata_key(payload), catalog_key)
+                    evidence = self._content_cache.get(key)
+                    if evidence is None:
+                        from freqinout.core.inbox_legacy_content import legacy_file_content
+                        evidence = legacy_file_content(payload, row.title, catalog)
+                        self._content_cache[key] = evidence
+                    row.inbox_content_evidence = evidence
+                else:
+                    from freqinout.core.inbox_legacy_content import legacy_message_content
+                    row.inbox_content_evidence = legacy_message_content(row, catalog)
         rows.sort(key=lambda r: r.rcv_ts, reverse=True)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         self.finished.emit(
@@ -2423,6 +2566,7 @@ class _RowsBuildWorker(QObject):
                 "rows": rows,
                 "elapsed_ms": elapsed_ms,
                 "sender_cache_updates": dict(self._sender_cache_updates),
+                "content_cache": dict(list(self._content_cache.items())[-2000:]),
                 "file_metadata_hits": file_metadata_hits,
                 "file_parse_count": file_parse_count,
                 "generation": self._generation,
@@ -2501,6 +2645,21 @@ class _NativeFileProjectionWorker(QObject):
         )
 
 
+def _query_received_display(ts, utc_str, *, mode, timezone_name="UTC", zone=None):
+    if mode == "UTC" and utc_str:
+        return utc_str
+    try:
+        zone = zone or (datetime.timezone.utc if mode == "UTC" else get_timezone(timezone_name))
+        if ts:
+            return datetime.datetime.fromtimestamp(ts, tz=zone).strftime("%Y-%m-%d %H:%M:%S")
+        if utc_str:
+            value = datetime.datetime.strptime(utc_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+            return value.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, OSError, OverflowError):
+        pass
+    return utc_str or ""
+
+
 class _ProjectedMessageQueryWorker(QObject):
     """Run one bounded, read-only Inbox projection query away from the UI thread."""
 
@@ -2511,20 +2670,24 @@ class _ProjectedMessageQueryWorker(QObject):
         *,
         db_path: str,
         request_id: int,
+        bbs_db_path: str = "",
         scope_key: tuple[object, ...],
         query: Mapping[str, object],
         traffic_context_inputs: tuple[object, ...] | None = None,
         filter_settings: Mapping[str, object] | None = None,
         selected_groups: tuple[str, ...] | None = None,
+        view_filter: InboxQueryFilter | None = None,
     ):
         super().__init__()
         self._db_path = str(db_path or "")
+        self._bbs_db_path = str(bbs_db_path or db_path)
         self._request_id = int(request_id or 0)
         self._scope_key = tuple(scope_key or ())
         self._query = dict(query or {})
         self._traffic_context_inputs = traffic_context_inputs
         self._filter_settings = dict(filter_settings) if filter_settings is not None else None
         self._selected_groups = selected_groups
+        self._view_filter = view_filter
 
     def run(self) -> None:
         started = time.perf_counter()
@@ -2543,10 +2706,14 @@ class _ProjectedMessageQueryWorker(QObject):
         focus_counts: dict[str, int] = {}
         focus_counts_generation = 0
         bbs_published_counts: dict[str, int] = {}
+        published_targets: dict[str, set[str]] = {}
         traffic_context = None
         traffic_summary = None
         commstat_groups = None
         group_families = None
+        watch_options = None
+        watch_error = ""
+        watch_snapshot = None
         try:
             if self._filter_settings is not None:
                 commstat_groups = load_commstat_group_state(self._filter_settings)
@@ -2565,14 +2732,81 @@ class _ProjectedMessageQueryWorker(QObject):
                     configured_local_groups=local_groups,
                 )
             finish_phase("context")
+            count_scope_query = dict(self._query)
+            if self._view_filter is not None and "message_ids" not in self._query:
+                plan = self._view_filter
+                try:
+                    watch_snapshot = load_inbox_watch_snapshot(self._db_path, plan.criteria.now_ts)
+                    watch_options = watch_snapshot.options
+                except Exception:
+                    watch_error = "Watches unavailable; refresh to retry."
+                    if plan.watch_ids is not None:
+                        raise RuntimeError(watch_error)
+                plan = replace(plan, watch_snapshot=watch_snapshot)
+                if plan.keywords:
+                    from freqinout.core.inbox_form_content import load_form_choices
+                    plan = replace(plan, form_choices=load_form_choices(self._filter_settings))
+                formatter = plan.format_received
+                if isinstance(formatter, partial) and formatter.func is _query_received_display:
+                    options = dict(formatter.keywords or {})
+                    zone = (datetime.timezone.utc if options.get("mode") == "UTC"
+                            else get_timezone(options.get("timezone_name", "UTC")))
+                    plan = replace(plan, format_received=partial(_query_received_display, **options, zone=zone))
+                if self._query.get("group_names"):
+                    plan = replace(plan, selected_groups=frozenset(self._query["group_names"]))
+                if traffic_context is not None:
+                    plan = replace(plan, traffic_context=traffic_context)
+                self._view_filter = plan
+                # Only complete indexed prefilters may precede the shared
+                # matcher. Search/type/group/source aliases are semantic and
+                # must not discard candidates before exact eligibility.
+                low, high = _core_age_filter_bounds(plan.criteria.age_filter_seconds)
+                before = plan.criteria.now_ts - low if low else 0.0
+                if before and isinstance(plan.criteria.age_filter_seconds, (tuple, list)):
+                    before = math.nextafter(before, -math.inf)
+                self._query = {
+                    "received_after_ts": plan.criteria.now_ts - high if high else 0.0,
+                    "received_before_ts": before,
+                    "row_predicate": plan.matches,
+                    "predicate_requires_external_refs": plan.requires_external_refs,
+                }
+                count_scope_query.update({key: self._query[key] for key in ("received_after_ts", "received_before_ts")})
             page = query_projected_message_page(
                 self._db_path,
                 page_size=200,
                 include_total=True,
                 strict_errors=True,
+                include_content=True,
+                predicate_requires_content=bool(self._view_filter and self._view_filter.content_active
+                                                and "message_ids" not in self._query),
                 **self._query,
             )
             rows = [dict(row) for row in page.rows]
+            for mapping in rows:
+                payload = projected_payload_from_row(mapping, for_content=True)
+                if self._view_filter and self._view_filter.form_choices:
+                    from freqinout.core.inbox_form_content import augment_form_values
+                    payload = augment_form_values(payload, self._view_filter.form_choices)
+                prepared = content_evidence(payload)
+                # Only matched terms and condition evidence cross into the
+                # GUI; full retained bodies stay in the worker read lane.
+                from freqinout.core.message_inbox_query_filter import normalize_content_term
+                matching = tuple(k for k in (self._view_filter.keywords if self._view_filter else ()) if any(
+                    normalize_content_term(k) in normalize_content_term(piece) for piece in prepared.pieces))
+                mapping["_inbox_content_evidence"] = (replace(prepared, pieces=matching)
+                    if prepared.conditions or prepared.evidence
+                    or self._view_filter and self._view_filter.content_active else None)
+                from freqinout.core.condition_summary import condition_summary
+                mapping["_inbox_display_summary"] = condition_summary(
+                    str(mapping.get("summary") or mapping.get("subject") or ""), prepared)
+                mapping.pop('_inbox_source_text', None)
+                mapping.pop('_inbox_native_entities', None)
+            if watch_snapshot is not None:
+                for mapping in rows:
+                    candidate = projected_filter_row(mapping)
+                    matches = watch_snapshot.matching(candidate)
+                    mapping['_watch_match_ids'] = tuple(i for i, _ in matches)
+                    mapping['_watch_match_names'] = tuple(name for _, name in matches)
             if "message_ids" in self._query:
                 traffic_summary = build_traffic_action_summary(rows, traffic_context or OperatorTrafficContext())
             total_count = int(page.total_count or 0)
@@ -2592,52 +2826,28 @@ class _ProjectedMessageQueryWorker(QObject):
                     if str(ref.get("external_path") or "").strip()
                 }
             )
+            published_targets = {}
             if external_paths:
                 try:
-                    conn = connect_sqlite_readonly(self._db_path, timeout=1.0)
+                    conn = connect_sqlite_readonly(self._bbs_db_path, timeout=1.0)
                     try:
-                        has_artifacts = conn.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bbs_artifacts'"
-                        ).fetchone()
-                        has_memberships = conn.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bbs_location_artifacts'"
-                        ).fetchone()
-                        if has_artifacts and has_memberships:
-                            for start in range(0, len(external_paths), 200):
-                                chunk = external_paths[start : start + 200]
-                                placeholders = ",".join("?" for _ in chunk)
-                                published_rows = conn.execute(
-                                    f"""
-                                    SELECT a.source_path, COUNT(*)
-                                      FROM bbs_artifacts a
-                                      JOIN bbs_location_artifacts la ON la.artifact_id=a.artifact_id
-                                     WHERE la.publish_enabled=1
-                                       AND a.source_path IN ({placeholders})
-                                     GROUP BY a.source_path
-                                    """,
-                                    tuple(chunk),
-                                ).fetchall()
-                                for source_path, count in published_rows:
-                                    key = os.path.normcase(
-                                        os.path.normpath(os.path.abspath(str(source_path or "")))
-                                    )
-                                    if key:
-                                        bbs_published_counts[key] = max(0, int(count or 0))
+                        published_targets = bbs_published_targets(conn, external_paths)
+                        bbs_published_counts = {os.path.normcase(os.path.normpath(path)): len(ids)
+                                                for path, ids in published_targets.items()}
                     finally:
                         conn.close()
                 except Exception:
-                    # Managed BBS is optional.  Its readiness snapshot must
-                    # never make the primary Inbox projection fail.
+                    # Optional BBS state never makes the primary Inbox query fail.
                     bbs_published_counts = {}
             count_query = {
-                key: self._query[key]
+                key: count_scope_query[key]
                 for key in (
                     "group_name",
                     "group_names",
                     "received_after_ts",
                     "received_before_ts",
                 )
-                if key in self._query
+                if key in count_scope_query
             }
             finish_phase("refs_and_actions")
             if "message_ids" not in self._query:
@@ -2645,6 +2855,9 @@ class _ProjectedMessageQueryWorker(QObject):
                     self._db_path,
                     strict_errors=True,
                     **count_query,
+                    **({"focus_classifier": unread_focus_classifier(self._view_filter),
+                        "classifier_requires_external_refs": bool(self._view_filter.bbs_roots)}
+                       if self._view_filter is not None else {}),
                 )
                 focus_counts = {
                     str(key): max(0, int(value or 0))
@@ -2667,10 +2880,14 @@ class _ProjectedMessageQueryWorker(QObject):
                 "focus_counts": focus_counts,
                 "focus_counts_generation": focus_counts_generation,
                 "bbs_published_counts": bbs_published_counts,
+                "bbs_published_targets": published_targets,
                 "traffic_summary": traffic_summary,
                 "traffic_context": traffic_context,
                 "traffic_context_inputs": self._traffic_context_inputs,
                 "filter_settings": self._filter_settings,
+                "view_filter": self._view_filter,
+                "watch_options": watch_options,
+                "watch_error": watch_error,
                 "commstat_groups": commstat_groups,
                 "group_families": group_families,
                 "elapsed_ms": (time.perf_counter() - started) * 1000.0,
@@ -2978,6 +3195,9 @@ class UnifiedMessage:
     report_ts: float = 0.0
     age_ts_source: str = ""
     summary: MessageSummary | None = None
+    watch_match_ids: Tuple[int, ...] = ()
+    watch_match_names: Tuple[str, ...] = ()
+    inbox_content_evidence: object = field(default=None, metadata={"searchable": False})
 
 
 def unified_file_message_from_candidate(
@@ -3175,6 +3395,9 @@ class MessageTableModel(QAbstractTableModel):
             if auth in {"invalid", "error"}:
                 return style.standardIcon(QStyle.SP_MessageBoxWarning)
             return None
+        if role == Qt.DecorationRole and col == 6 and self._display_profile == 'triage' and getattr(row, 'watch_match_names', ()):
+            app = QApplication.instance()
+            return app.style().standardIcon(QStyle.SP_FileDialogContentsView) if app else None
         if role == Qt.ToolTipRole:
             age_column = 6 if self._display_profile in {"field_report", "field_summary", "intel_report", "form_message"} else 5
             if col == age_column:
@@ -3191,11 +3414,15 @@ class MessageTableModel(QAbstractTableModel):
                 str(getattr(row, "auth_detail", "") or "").strip(),
                 str(getattr(row, "expect_detail", "") or "").strip(),
             ]
+            names = tuple(getattr(row, "watch_match_names", ()))
+            if names:
+                details.append("Watch matches:\n" + "\n".join(names[:8])
+                               + (f"\n+{len(names)-8} more" if len(names) > 8 else ""))
             detail = "\n".join(part for part in details if part)
             if detail:
                 return detail
-        if role == Qt.ForegroundRole and col == 2:
-            if row.status == "NEW":
+        if role == Qt.ForegroundRole and col == (3 if self._display_profile == "form_message" else 2):
+            if row.status.upper() in {"NEW", "UNREAD"}:
                 return QColor(Qt.red)
             payload = row.payload
             if isinstance(payload, ProjectedMessagePayload):
@@ -3335,7 +3562,7 @@ class MessageTableModel(QAbstractTableModel):
                 return row.display_type or row.msg_type
             return row.msg_type
         if field == "status":
-            return row.status
+            return message_status_label(row.status)
         if field == "from":
             return row.from_call
         if field == "to":
@@ -3520,9 +3747,11 @@ class MessageActionDelegate(QStyledItemDelegate):
     def __init__(self, parent):
         super().__init__(parent)
         self._hovered_action: tuple[int, str] | None = None
+        self._pressed_action: tuple[int, str] | None = None
         self._view = getattr(parent, "messages_table", None)
         if isinstance(self._view, QTableView):
             self._view.setMouseTracking(True)
+            self._view.installEventFilter(self)
             self._view.viewport().installEventFilter(self)
 
     @staticmethod
@@ -3589,7 +3818,7 @@ class MessageActionDelegate(QStyledItemDelegate):
             )
 
         if not live_bbs_row and not archived_bbs_row and isinstance(rec, FileRecord):
-            if origin == "flamp" and str(rec.path.suffix or "").lower() in {".b2s", ".k2s"}:
+            if origin == "flamp":
                 relay_present = bool(
                     hasattr(parent_widget, "_cached_row_in_flamp_relay")
                     and parent_widget._cached_row_in_flamp_relay(row)
@@ -3631,7 +3860,7 @@ class MessageActionDelegate(QStyledItemDelegate):
                 SitrepMessage,
                 CommStatArtifact,
             ),
-        ):
+        ) and message_delete_capability(row.payload, origin=row.origin, msg_type=row.msg_type).deletable:
             items.append(
                 MessageRowAction(
                     "delete",
@@ -3683,6 +3912,9 @@ class MessageActionDelegate(QStyledItemDelegate):
         background = QStyleOptionViewItem(option)
         self.initStyleOption(background, index)
         background.text = ""
+        # Chips own pointer feedback; retain the native keyboard focus outline
+        # without making the complete action strip look like one hover button.
+        background.state &= ~(QStyle.State_MouseOver | QStyle.State_Selected)
         style = option.widget.style() if option.widget is not None else QApplication.style()
         style.drawControl(QStyle.CE_ItemViewItem, background, painter, option.widget)
         row = index.data(Qt.UserRole)
@@ -3791,9 +4023,19 @@ class MessageActionDelegate(QStyledItemDelegate):
             painter.drawLine(body.right() - side // 7, body.top() + side // 6, body.right() - side // 7, body.bottom() - side // 8)
 
     def eventFilter(self, watched, event):
+        if event.type() in (QEvent.MouseButtonPress, QEvent.Leave, QEvent.FocusOut, QEvent.Hide, QEvent.WindowDeactivate):
+            self._pressed_action = None
+        if event.type() == QEvent.MouseButtonRelease:
+            view = self._view
+            if isinstance(view, QTableView) and watched is view.viewport():
+                position = event.position().toPoint() if hasattr(event, "position") else event.pos()
+                index = view.indexAt(position)
+                if not index.isValid() or index.column() != 7:
+                    self._pressed_action = None
+            return super().eventFilter(watched, event)
         # The filter outlives parts of the table during native destruction.
         # Never query its viewport (or request another paint) for teardown,
-        # layout or paint events; only hover events belong to this filter.
+        # layout or paint events; only pointer events may inspect the viewport.
         if event.type() not in (QEvent.MouseMove, QEvent.Leave):
             return super().eventFilter(watched, event)
         view = self._view
@@ -3884,18 +4126,29 @@ class MessageActionDelegate(QStyledItemDelegate):
 
     def editorEvent(self, event, model, option, index):
         if index.column() != 7:
+            if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+                self._pressed_action = None
             return False
-        if event.type() != QEvent.MouseButtonRelease:
+        if event.type() not in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
             return False
         if hasattr(event, "button") and event.button() != Qt.LeftButton:
+            self._pressed_action = None
             return False
         row = index.data(Qt.UserRole)
         if row is None:
+            self._pressed_action = None
             return False
         position = event.position().toPoint() if hasattr(event, "position") else event.pos()
         for action, rect in self._chip_rects(option, self._action_items(row)):
             if action.enabled and rect.contains(position):
-                return self._trigger_action(action.key, row)
+                identity = (id(row), action.key)
+                if event.type() == QEvent.MouseButtonPress:
+                    self._pressed_action = identity
+                    return True
+                pressed = self._pressed_action
+                self._pressed_action = None
+                return self._trigger_action(action.key, row) if pressed == identity else False
+        self._pressed_action = None
         return False
 
 
@@ -3994,6 +4247,8 @@ class MessageHeaderWithCheckbox(QHeaderView):
 
 class MessageViewerTab(QWidget):
     busyStateChanged = Signal(bool)
+    localNcsReportRequested = Signal(int)
+    bbsAutomationProgress = Signal(object)
     meshSendRequested = Signal(object)
     # The endpoint worker is primary-owned.  The Compose UI only emits a
     # snapshot request and accepts a matching completed result; it never makes
@@ -4027,7 +4282,7 @@ class MessageViewerTab(QWidget):
             cfg.get("excluded_msg_types", [])
         )
         self._inbox_focus: str = str(cfg.get("inbox_focus", "all") or "all").strip().lower()
-        if self._inbox_focus not in {"all", "new", "forms", "spotter", "commstat", "js8call", "mesh", "varac", "bbs"}:
+        if self._inbox_focus not in {"all", "new", "forms", "spotter", "commstat", "js8call", "mesh", "varac", "bbs", "local_ncs"}:
             self._inbox_focus = "all"
         self._advanced_filters_visible: bool = bool(cfg.get("advanced_filters_visible", False))
         self._inbox_tools_visible: bool = bool(cfg.get("inbox_tools_visible", True))
@@ -4343,6 +4598,7 @@ class MessageViewerTab(QWidget):
         self._signature_verify_deferred_until_active: bool = False
         self._bbs_copied_session_keys: set[tuple[str, float, int, str]] = set()
         self._relay_copied_session_keys: set[tuple[str, float, int]] = set()
+        self._relay_copy_receipts: dict = {}
         self._flamp_relay_validation_cache: Dict[tuple[str, float, int], bool] = {}
         self._flamp_relay_parse_cache: Dict[tuple[str, float, int], Optional[Dict[str, object]]] = {}
         self._bbs_copy_target_session_id: str = ""
@@ -5542,12 +5798,9 @@ class MessageViewerTab(QWidget):
         self._signature_policy_thread = QThread(self)
         self._signature_policy_worker = _SignaturePolicyWorker(self.settings.db_path, self._signature_policy_request_id)
         self._signature_policy_worker.moveToThread(self._signature_policy_thread)
-        self._signature_policy_thread.started.connect(self._signature_policy_worker.run)
-        self._signature_policy_worker.finished.connect(self._on_signature_policy_loaded)
-        self._signature_policy_worker.finished.connect(self._signature_policy_thread.quit)
-        self._signature_policy_worker.finished.connect(self._signature_policy_worker.deleteLater)
+        manage_worker_lifetime(self._signature_policy_thread, self._signature_policy_worker)
+        self._signature_policy_worker.finished.connect(self._on_signature_policy_loaded, Qt.QueuedConnection)
         self._signature_policy_thread.finished.connect(self._on_signature_policy_thread_finished)
-        self._signature_policy_thread.finished.connect(self._signature_policy_thread.deleteLater)
         self._signature_policy_thread.start()
         self._emit_message_refresh_busy()
 
@@ -5624,12 +5877,9 @@ class MessageViewerTab(QWidget):
             policy_token=snapshot.token,
         )
         self._signature_verify_worker.moveToThread(self._signature_verify_thread)
-        self._signature_verify_thread.started.connect(self._signature_verify_worker.run)
-        self._signature_verify_worker.finished.connect(self._on_signature_verify_finished)
-        self._signature_verify_worker.finished.connect(self._signature_verify_thread.quit)
-        self._signature_verify_worker.finished.connect(self._signature_verify_worker.deleteLater)
+        manage_worker_lifetime(self._signature_verify_thread, self._signature_verify_worker)
+        self._signature_verify_worker.finished.connect(self._on_signature_verify_finished, Qt.QueuedConnection)
         self._signature_verify_thread.finished.connect(self._on_signature_verify_thread_finished)
-        self._signature_verify_thread.finished.connect(self._signature_verify_thread.deleteLater)
         self._signature_verify_thread.start()
         self._emit_message_refresh_busy()
 
@@ -5719,10 +5969,10 @@ class MessageViewerTab(QWidget):
         if not updates:
             return
         for row in self._message_rows:
-            payload = getattr(row, "payload", None)
-            if not isinstance(payload, FileRecord) or not self._is_auth_verifiable_file(payload):
+            record = self._file_record_for_message_row(row)
+            if record is None or not self._is_auth_verifiable_file(record):
                 continue
-            key = self._signature_cache_key(payload)
+            key = self._signature_cache_key(record)
             state = updates.get(key)
             if not state:
                 continue
@@ -5737,10 +5987,10 @@ class MessageViewerTab(QWidget):
             return
         changed_indices: List[int] = []
         for idx, row in enumerate(rows):
-            payload = getattr(row, "payload", None)
-            if not isinstance(payload, FileRecord) or not self._is_auth_verifiable_file(payload):
+            record = self._file_record_for_message_row(row)
+            if record is None or not self._is_auth_verifiable_file(record):
                 continue
-            key = self._signature_cache_key(payload)
+            key = self._signature_cache_key(record)
             state = updates.get(key)
             if not state:
                 continue
@@ -5883,6 +6133,9 @@ class MessageViewerTab(QWidget):
         self.messages_title_label = QLabel("<h3>Message Inbox</h3>")
         header.addWidget(self.messages_title_label)
         header.addStretch()
+        self.inbox_result_count_label = QLabel()
+        self.inbox_result_count_label.setAccessibleName("Inbox matching messages")
+        header.addWidget(self.inbox_result_count_label)
         self.inbox_tools_toggle_btn = QPushButton("Hide Inbox Tools")
         self.inbox_tools_toggle_btn.setCheckable(True)
         self.inbox_tools_toggle_btn.blockSignals(True)
@@ -5926,6 +6179,10 @@ class MessageViewerTab(QWidget):
         loading_row.addWidget(self._loading_progress)
         loading_row.addStretch()
         layout.addLayout(loading_row)
+        self._messages_header_layout = header
+        self._messages_loading_layout = loading_row
+        self._messages_root_layout = layout
+        self._intelligence_loading_in_header = False
         self.messages_help_btn = QPushButton("Inbox Help")
         self.messages_help_btn.setToolTip("Open focused help for the current Messages mode.")
         self.messages_help_btn.clicked.connect(self._open_messages_help)
@@ -5971,6 +6228,7 @@ class MessageViewerTab(QWidget):
         fit_combo_box_to_contents(self.message_check_combo)
 
         self.received_filter = QComboBox()
+        self.received_filter.setProperty("fio_no_auto_fit", True)
         for label, seconds in RECEIVED_FILTER_CHOICES:
             self.received_filter.addItem(label, seconds)
         # Separate recent review windows, non-overlapping historical bands,
@@ -5987,6 +6245,7 @@ class MessageViewerTab(QWidget):
             "Filter by message age. Day ranges do not overlap. Cleanup choices include the named age and "
             "everything older, making them suitable for Select all and Delete."
         )
+        self.received_filter.currentIndexChanged.connect(self._fit_inbox_age_control)
         self.received_filter.currentIndexChanged.connect(self._on_filter_changed)
         fit_combo_box_to_contents(self.received_filter)
 
@@ -6025,8 +6284,6 @@ class MessageViewerTab(QWidget):
 
         self.more_actions_btn = QPushButton("More Actions")
         self.more_actions_menu = QMenu(self.more_actions_btn)
-        self.more_traffic_summary_action = self.more_actions_menu.addAction("Create Traffic Summary…")
-        self.more_traffic_summary_action.triggered.connect(self._open_traffic_summary)
         self.more_forward_activity_action = self.more_actions_menu.addAction("Forwarding activity…")
         self.more_forward_activity_action.triggered.connect(self._open_forward_activity)
         self.more_actions_menu.addSeparator()
@@ -6434,6 +6691,14 @@ class MessageViewerTab(QWidget):
         reader_context_actions.addWidget(self.reader_reply_btn)
         reader_context_actions.addWidget(self.reader_forward_btn)
         reader_context_actions.addWidget(self.reader_watch_btn)
+        self.reader_local_ncs_btn = QPushButton("Open NCS report")
+        self.reader_local_ncs_btn.clicked.connect(self._open_local_ncs_source)
+        self.reader_local_ncs_btn.setVisible(False)
+        reader_context_actions.addWidget(self.reader_local_ncs_btn)
+        self.reader_local_intel_btn = QPushButton("Open Message Intelligence")
+        self.reader_local_intel_btn.clicked.connect(self._open_local_ncs_intelligence)
+        self.reader_local_intel_btn.setVisible(False)
+        reader_context_actions.addWidget(self.reader_local_intel_btn)
         reader_context_actions.addStretch(1)
         self.reader_context_actions_widget.setVisible(False)
         reader_layout.addWidget(self.reader_context_actions_widget)
@@ -6467,6 +6732,11 @@ class MessageViewerTab(QWidget):
         self.open_external_btn.setVisible(False)
         info_row.addWidget(self.open_external_btn)
         viewer_layout.addLayout(info_row)
+        self.reader_condition_label = QLabel()
+        self.reader_condition_label.setWordWrap(True)
+        self.reader_condition_label.setTextFormat(Qt.PlainText)
+        self.reader_condition_label.setVisible(False)
+        viewer_layout.addWidget(self.reader_condition_label)
         self.viewer = QTextEdit()
         self.viewer.setReadOnly(True)
         self.viewer.setAcceptRichText(False)
@@ -6491,17 +6761,23 @@ class MessageViewerTab(QWidget):
         self.rcv_search.setClearButtonEnabled(True)
         self.rcv_search.setPlaceholderText("Search messages: callsign, group, MCF/F! code, topic, state/grid, keyword...")
         self.rcv_search.setToolTip(
-            "Search visible message text and decoded metadata. Try a callsign, @group, MCF/F! form code, "
+            "Search messages in the selected scope, including decoded text and metadata. Try a callsign, @group, MCF/F! form code, "
             "topic such as wildfire or power, state, grid, or any keyword."
         )
         self.rcv_search.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        search_row = QHBoxLayout()
+        search_row = _InboxSearchFlow(alignment=Qt.AlignLeft, constrain_width=True)
+        self._inbox_search_layout = search_row
         search_row.setContentsMargins(0, 0, 0, 4)
         search_row.setSpacing(8)
         self.message_search_label = QLabel("Search")
-        self.message_search_label.setStyleSheet(label_style("text", resolve_theme(self.settings), weight=700))
+        self.message_search_label.setStyleSheet(label_style("text", resolve_theme(self.settings)))
         search_row.addWidget(self.message_search_label)
-        search_row.addWidget(self.rcv_search, 1)
+        search_row.addWidget(self.rcv_search)
+        self.watch_filter = InboxWatchFilter(self)
+        self.watch_filter.selectionChanged.connect(self._on_filter_changed)
+        self.watch_filter.manageRequested.connect(self._open_inbox_watch_manager)
+        from freqinout.gui.inbox_saved_searches import InboxSavedSearches
+        self.saved_searches = InboxSavedSearches(self)
         messages_layout.insertLayout(1, search_row)
         self.clear_filters_btn = QPushButton("Clear Filters")
         self.clear_filters_btn.setMinimumWidth(130)
@@ -6511,7 +6787,7 @@ class MessageViewerTab(QWidget):
         self.clear_filters_btn.setStyleSheet(button_style("muted", resolve_theme(self.settings)))
         self.message_funnel_widget = QWidget()
         self.message_funnel_widget.setObjectName("messageInboxFunnelBar")
-        funnel_layout = QHBoxLayout(self.message_funnel_widget)
+        funnel_layout = WrappingControlLayout(self.message_funnel_widget, alignment=Qt.AlignLeft, constrain_width=True)
         funnel_layout.setContentsMargins(0, 0, 0, 4)
         funnel_layout.setSpacing(8)
         self.message_group_filter_label = QLabel("Groups")
@@ -6521,7 +6797,7 @@ class MessageViewerTab(QWidget):
         self.message_source_filter_label.setStyleSheet(label_style("text", resolve_theme(self.settings), weight=700))
         self.message_source_filter_label.setVisible(False)
         self.message_age_filter_label = QLabel("Age")
-        self.message_age_filter_label.setStyleSheet(label_style("text", resolve_theme(self.settings), weight=700))
+        self.message_age_filter_label.setStyleSheet(label_style("text", resolve_theme(self.settings)))
         self.operating_group_filter.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Fixed)
         self.operating_group_filter.setMinimumWidth(160)
         self.show_all_message_groups_chk.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
@@ -6529,26 +6805,33 @@ class MessageViewerTab(QWidget):
         self.source_filter.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Fixed)
         self.source_filter.setMinimumWidth(160)
         self.received_filter.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
-        self.received_filter.setMaximumWidth(360)
+        self.received_filter.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self._fit_inbox_age_control()
         self.clear_filters_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self.clear_filters_btn.setFixedWidth(120)
+        self.clear_filters_btn.setMinimumWidth(0)
+        self.clear_filters_btn.setMaximumWidth(16777215)
         self.advanced_filters_btn = QPushButton("Advanced Filters")
         self.advanced_filters_btn.setCheckable(True)
         self.advanced_filters_btn.setChecked(bool(self._advanced_filters_visible))
-        self.advanced_filters_btn.setToolTip("Show detailed filters for time, type, status, sender, group, and source.")
+        self.advanced_filters_btn.setToolTip("Show message type, status, sender and recipient filters.")
         self.advanced_filters_btn.clicked.connect(self._toggle_advanced_filters)
         self.advanced_filters_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self.advanced_filters_btn.setFixedWidth(125)
+        self.advanced_filters_btn.setMinimumWidth(0)
         self.message_funnel_widget.setMinimumWidth(MESSAGE_INBOX_FUNNEL_MIN_WIDTH)
         self.message_funnel_widget.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Fixed)
         funnel_layout.addWidget(self.message_age_filter_label)
         funnel_layout.addWidget(self.received_filter)
         funnel_layout.addWidget(self.message_group_filter_label)
-        funnel_layout.addWidget(self.operating_group_filter, 2)
+        funnel_layout.addWidget(self.operating_group_filter)
         funnel_layout.addWidget(self.message_source_filter_label)
-        funnel_layout.addWidget(self.source_filter, 2)
-        funnel_layout.addWidget(self.clear_filters_btn)
-        funnel_layout.addWidget(self.advanced_filters_btn)
+        funnel_layout.addWidget(self.source_filter)
+        funnel_layout.addWidget(self.watch_filter)
+        # Individual actions participate in the scope row's wrap together.
+        self.saved_searches.layout().removeWidget(self.saved_searches.saved_button)
+        self.saved_searches.layout().removeWidget(self.saved_searches.save_button)
+        funnel_layout.addWidget(self.saved_searches.saved_button)
+        funnel_layout.addWidget(self.saved_searches.save_button)
+        self.saved_searches.hide()
         self.message_intel_filter_widget = QWidget()
         self.message_intel_filter_widget.setObjectName("messageIntelFilterBar")
         self.message_intel_filter_widget.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Fixed)
@@ -6565,10 +6848,12 @@ class MessageViewerTab(QWidget):
         self.message_scope_label = QLabel("")
         self.message_scope_label.setObjectName("messageAppliedScopeLabel")
         self.message_scope_label.setWordWrap(True)
+        self.message_scope_label.setTextFormat(Qt.PlainText)
         self.message_scope_label.setStyleSheet(label_style("muted", resolve_theme(self.settings), weight=600))
         self.map_context_filter_label = QLabel("")
         self.map_context_filter_label.setObjectName("messageMapContextFilterLabel")
         self.map_context_filter_label.setWordWrap(True)
+        self.map_context_filter_label.setTextFormat(Qt.PlainText)
         self.map_context_filter_label.setVisible(False)
         self.map_context_filter_label.setStyleSheet(label_style("info", resolve_theme(self.settings), weight=700))
         self.exclude_types_btn = QPushButton("Hide Types")
@@ -6590,7 +6875,7 @@ class MessageViewerTab(QWidget):
         self._filter_timer.timeout.connect(self._on_filter_changed)
         self.rcv_search.textChanged.connect(lambda _: self._filter_timer.start(200))
         self.inbox_focus_widget = QWidget()
-        focus_layout = QHBoxLayout(self.inbox_focus_widget)
+        focus_layout = WrappingControlLayout(self.inbox_focus_widget, alignment=Qt.AlignLeft, constrain_width=True)
         focus_layout.setContentsMargins(0, 0, 0, 4)
         focus_layout.setSpacing(6)
         self.inbox_focus_label = QLabel("Focus")
@@ -6609,8 +6894,7 @@ class MessageViewerTab(QWidget):
                 pass
             self._inbox_focus_buttons[key] = btn
             focus_layout.addWidget(btn)
-        focus_layout.addStretch()
-        self.inbox_focus_widget.setMinimumWidth(MESSAGE_INBOX_FOCUS_MIN_WIDTH)
+        self.inbox_focus_widget.setMinimumWidth(0)
         self.inbox_focus_widget.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Fixed)
         messages_layout.insertWidget(1, self.inbox_focus_widget)
         messages_layout.insertWidget(2, self.message_funnel_widget)
@@ -6621,6 +6905,64 @@ class MessageViewerTab(QWidget):
         messages_layout.insertWidget(7, self.map_context_filter_label)
         messages_layout.insertWidget(8, self.bulk_selection_bar)
 
+        self.inbox_advanced_filters_widget = QWidget()
+        self.inbox_advanced_filters_widget.setObjectName("messageInboxAdvancedFilters")
+        advanced_policy = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        advanced_policy.setHeightForWidth(True)
+        self.inbox_advanced_filters_widget.setSizePolicy(advanced_policy)
+        self._inbox_advanced_filters_layout = _InboxSearchFlow(
+            self.inbox_advanced_filters_widget, alignment=Qt.AlignLeft, constrain_width=True)
+        self._inbox_advanced_filters_layout.setContentsMargins(0, 0, 0, 4)
+        self._inbox_advanced_filters_layout.setSpacing(8)
+        for label, control in ((self.inbox_message_type_label, self.type_filter),
+                               (self.inbox_status_label, self.status_filter),
+                               (self.inbox_from_label, self.from_filter),
+                               (self.inbox_to_label, self.to_filter)):
+            group = QWidget(self.inbox_advanced_filters_widget)
+            group_layout = QHBoxLayout(group)
+            group_layout.setContentsMargins(0, 0, 0, 0)
+            group_layout.setSpacing(6)
+            group_layout.addWidget(label)
+            group_layout.addWidget(control)
+            control.setProperty("fio_no_auto_fit", True)
+            control.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            control.currentTextChanged.connect(self._arrange_inbox_advanced_filters)
+            if control is self.type_filter:
+                self.exclude_types_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                group_layout.addWidget(self.exclude_types_btn)
+            self._inbox_advanced_filters_layout.addWidget(group)
+        self.content_filters = InboxContentFilters(self)
+        retained_content = self.settings.get('inbox_content_filters_v1', {}) or {}
+        if isinstance(retained_content, dict):
+            self.content_filters.set_filters(
+                conditions=retained_content.get('conditions', ()),
+                keywords=retained_content.get('keywords', ()),
+                mode=retained_content.get('mode', 'any'),
+                pending=retained_content.get('pending', ''))
+        self.content_result_hint = QLabel()
+        self.content_result_hint.setWordWrap(True)
+        self.content_result_hint.setTextFormat(Qt.PlainText)
+        self.content_result_hint.setVisible(False)
+        self.content_filters.filterChanged.connect(self._on_content_filter_changed)
+        self.content_filters.layout().removeWidget(self.content_filters.condition_host)
+        search_row.addWidget(self.content_filters.condition_host)
+        self.content_filters.entry_flow.addWidget(self.clear_filters_btn)
+        self.content_filters.entry_flow.addWidget(self.advanced_filters_btn)
+        # Keep Search + Condition ahead of the compact keyword row.
+        messages_layout.removeItem(search_row)
+        messages_layout.insertLayout(messages_layout.indexOf(self.message_scope_label), search_row)
+        messages_layout.insertWidget(messages_layout.indexOf(self.message_scope_label), self.saved_searches.editor_host)
+        messages_layout.insertWidget(messages_layout.indexOf(self.message_scope_label), self.content_filters)
+        messages_layout.insertWidget(messages_layout.indexOf(self.message_scope_label), self.inbox_advanced_filters_widget)
+        messages_layout.insertWidget(messages_layout.indexOf(self.message_scope_label)+1, self.content_result_hint)
+        # Controls wrap; only data tables own horizontal overflow. The body may
+        # scroll vertically when Large Text or additional filters need space.
+        self.inbox_body.setMinimumWidth(0)
+        self.inbox_body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.inbox_body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        from freqinout.gui.inbox_search_controller import InboxSearchController
+        self._saved_search_controller = InboxSearchController(self, self.saved_searches)
+        self._arrange_inbox_advanced_filters()
         self._arrange_inbox_action_controls(compact=False)
         self._sync_inbox_focus_buttons()
         self._update_visible_message_scope_label()
@@ -6642,6 +6984,8 @@ class MessageViewerTab(QWidget):
         super().resizeEvent(event)
         self._update_messages_responsive_layout()
         self._reflow_reader_context_actions()
+        self._reflow_inbox_search()
+        self._arrange_inbox_advanced_filters()
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -6650,6 +6994,76 @@ class MessageViewerTab(QWidget):
             self._queue_message_table_column_fit()
             self._refresh_compose_layout_geometry_if_needed(force=True)
             self._reflow_reader_context_actions()
+            self._reflow_inbox_search()
+            self._queue_inbox_advanced_filter_geometry()
+
+    def _queue_inbox_advanced_filter_geometry(self):
+        # Parent appearance events arrive before child controls are repolished.
+        # Coalesce one receiver-bound pass after their fonts/styles settle.
+        if getattr(self, "_inbox_advanced_geometry_pending", False):
+            return
+        self._inbox_advanced_geometry_pending = True
+        QTimer.singleShot(0, self, self._finish_inbox_advanced_filter_geometry)
+
+    def _finish_inbox_advanced_filter_geometry(self):
+        self._inbox_advanced_geometry_pending = False
+        if not getattr(self, "_is_shutting_down", False):
+            self._arrange_inbox_advanced_filters()
+
+    def _arrange_inbox_advanced_filters(self, *_args):
+        layout = getattr(self, "_inbox_advanced_filters_layout", None)
+        if layout is None:
+            return
+        # Retain groups/controls/focus. Width is a font-derived editing budget,
+        # independent of catalog size and keystrokes; long values remain fully
+        # editable and available in their separately fitted popup/tooltip.
+        for control in (self.type_filter, self.status_filter, self.from_filter, self.to_filter):
+            width = control_width_for_text(control, "Callsign or group")
+            if control.minimumWidth() != width or control.maximumWidth() != width:
+                control.setFixedWidth(width)
+                self._fit_filter_combo_popup(control)
+            edit = control.lineEdit()
+            control.setToolTip(control.currentText() or (edit.placeholderText() if edit is not None else ""))
+
+    def _fit_inbox_age_control(self, *_args):
+        control = getattr(self, "received_filter", None)
+        if control is None:
+            return
+        option = QStyleOptionComboBox()
+        control.initStyleOption(option)
+        metrics = control.fontMetrics()
+        size = control.style().sizeFromContents(
+            QStyle.CT_ComboBox, option,
+            QSize(metrics.horizontalAdvance(control.currentText()) + 12, metrics.height()), control)
+        width = max(metrics.horizontalAdvance("Any time") + 32, size.width())
+        if control.minimumWidth() != width or control.maximumWidth() != width:
+            control.setFixedWidth(width)
+        # The popup remains wide enough for the full cleanup/history labels.
+        popup_width = max((metrics.horizontalAdvance(control.itemText(i)) for i in range(control.count())), default=0) + 48
+        control.view().setMinimumWidth(popup_width)
+
+    def _reflow_inbox_search(self):
+        layout = getattr(self, "_inbox_search_layout", None)
+        if layout is None:
+            return
+        self._fit_inbox_age_control()
+        available = getattr(self, "inbox_body", self).width()
+        scroll = getattr(self, "inbox_body_scroll", None)
+        if scroll is not None:
+            available = min(available, scroll.viewport().width())
+        field = getattr(self, "rcv_search", None)
+        if field is not None:
+            floor = max(160, field.fontMetrics().averageCharWidth() * 20)
+            hint_width = field.fontMetrics().horizontalAdvance(field.placeholderText()) + 28
+            # Cap to the hint, leaving Condition inline when space permits.
+            others = [layout.itemAt(i).widget() for i in range(layout.count())
+                      if layout.itemAt(i).widget() is not None and layout.itemAt(i).widget() is not field]
+            other_width = sum(w.sizeHint().width() for w in others)
+            gaps = max(0, layout.count()-1) * layout.spacing()
+            target = min(hint_width, max(floor, available - 24 - other_width - gaps))
+            if field.minimumWidth() != target or field.maximumWidth() != target:
+                field.setFixedWidth(target)
+        layout.invalidate()
 
     def _messages_responsive_mode_for_width(self, width: int) -> str:
         try:
@@ -6736,11 +7150,6 @@ class MessageViewerTab(QWidget):
             self.inbox_bbs_summary_label,
             self.time_toggle_btn,
             self.message_check_combo,
-            self.type_filter,
-            self.status_filter,
-            self.from_filter,
-            self.to_filter,
-            self.exclude_types_btn,
         ):
             widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             try:
@@ -6753,15 +7162,6 @@ class MessageViewerTab(QWidget):
             (self.message_check_combo, 1, 1),
             (self.view_spotter_map_btn, 2, 0, 1, 2),
             (self.more_actions_btn, 3, 0, 1, 2),
-            (self.inbox_message_type_label, 4, 0),
-            (self.type_filter, 4, 1),
-            (self.inbox_status_label, 5, 0),
-            (self.status_filter, 5, 1),
-            (self.inbox_from_label, 6, 0),
-            (self.from_filter, 6, 1),
-            (self.inbox_to_label, 7, 0),
-            (self.to_filter, 7, 1),
-            (self.exclude_types_btn, 8, 0, 1, 2),
             (self.time_toggle_btn, 9, 0, 1, 2),
             (self.inbox_bbs_heading, 10, 0, 1, 2),
             (self.bbs_status_btn, 11, 0, 1, 2),
@@ -6793,7 +7193,7 @@ class MessageViewerTab(QWidget):
         scroll = getattr(self, "inbox_controls_scroll", None)
         toggle = getattr(self, "inbox_tools_toggle_btn", None)
         visible = bool(getattr(self, "_inbox_tools_visible", True))
-        compose_active = str(getattr(self, "_messages_mode", "Inbox") or "Inbox") == "Compose"
+        compose_active = str(getattr(self, "_messages_mode", "Inbox") or "Inbox") != "Inbox"
         if scroll is not None:
             scroll.setVisible(visible and not compose_active)
             if visible:
@@ -6817,17 +7217,19 @@ class MessageViewerTab(QWidget):
     def _inbox_focus_options() -> List[Tuple[str, str, str]]:
         return [
             ("all", "All", "Show all message traffic."),
-            ("new", "New", "Show unread or alerting traffic."),
+            ("new", "Unread", "Show unread or alerting traffic."),
             ("forms", "FLMSG/FLAMP", "Show Fast Light forms and FLAmp files."),
             ("spotter", "Spotter", "Show CommsPlan Spotter MCF forms."),
             ("commstat", "CommStat", "Show CommStat-derived messages and reports."),
             ("js8call", "JS8Call", "Show raw JS8Call messages that are not Spotter MCF forms."),
             ("mesh", "Mesh", "Show MeshCore and Meshtastic local mesh traffic."),
             ("varac", "VarAC", "Show VarAC messages."),
+            ("local_ncs", "Local NCS", "Show saved reports captured in Local NCS."),
             ("bbs", "BBS", "Manage live BBS, managed library, incoming, outgoing, and archived BBS files."),
         ]
 
     def _set_inbox_focus(self, focus: str) -> None:
+        self._saved_search_sources = None
         left_ops_scope = self._leave_ops_traffic_scope()
         focus = str(focus or "all").strip().lower()
         valid = {key for key, _label, _tip in self._inbox_focus_options()}
@@ -6864,6 +7266,9 @@ class MessageViewerTab(QWidget):
             active = key == self._inbox_focus
             count = int(getattr(self, "_inbox_focus_unread_counts", {}).get(key, 0))
             button_text = f"{labels.get(key, key.title())} {count}"
+            if key == 'local_ncs':
+                button_text = labels.get(key, 'Local NCS')
+                btn.setToolTip('Show saved Local NCS reports, including read reports. The matching count appears above the list.')
             if btn.text() != button_text:
                 btn.setText(button_text)
             try:
@@ -6920,9 +7325,36 @@ class MessageViewerTab(QWidget):
         self._inbox_focus_unread_counts = counts
         self._sync_inbox_focus_buttons()
 
+    def _update_inbox_match_count(self):
+        label = getattr(self, "inbox_result_count_label", None)
+        model = getattr(self, "_messages_model", None)
+        if label is None or model is None:
+            return
+        visible = len(model.rows())
+        if (getattr(self, "_projection_primary_enabled", False) and
+                getattr(self, "_ops_traffic_message_ids", None) is None):
+            if self._projected_scope_key() != getattr(self, "_projected_scope_load_key", None):
+                label.setText("Updating…")
+                return
+            total = int(getattr(self, "_projected_total_count", visible))
+        else:
+            total = visible
+        label.setText(f"{total:,} match" + ("" if total == 1 else "es") +
+                      (f" · {visible:,} shown" if total > visible else ""))
+
     def _update_visible_message_scope_label(self) -> None:
+        self._update_inbox_match_count()
+        controller = getattr(self, "_saved_search_controller", None)
+        if controller is not None:
+            controller.decorate_constraints()
+            controller.refresh_state()
         label = getattr(self, "message_scope_label", None)
         if label is None:
+            return
+        if (getattr(self, '_inbox_focus', '') == 'local_ncs'
+                and not getattr(self, '_projection_primary_enabled', True)):
+            label.setText('Local NCS reports require indexed Inbox mode. Review saved reports in Operators → Local Reports.')
+            label.setVisible(True)
             return
         if getattr(self, "_ops_traffic_message_ids", None) is not None:
             summary = getattr(self, "_ops_traffic_summary", None)
@@ -6935,6 +7367,7 @@ class MessageViewerTab(QWidget):
             expected = getattr(self, "_ops_traffic_count_at_click", 0)
             if count is not None and bucket == getattr(self, "_ops_traffic_clicked_bucket", "") and count != expected:
                 text += f" ({expected} at click; traffic changed)"
+            label.setVisible(True)
             label.setText(text + " · Inbox filters suspended; change a filter to leave this view.")
             return
         age = str(self.received_filter.currentText() or "All time").strip()
@@ -6942,7 +7375,29 @@ class MessageViewerTab(QWidget):
         focus = focus_labels.get(getattr(self, "_inbox_focus", "all"), "All")
         groups = str(self.operating_group_filter.text() or "Groups: Configured").strip()
         sources = str(self.source_filter.text() or "Sources: All").strip()
-        label.setText(f"Showing: {age} · Focus {focus} · {groups} · {sources}")
+        watch = getattr(self, 'watch_filter', None)
+        watch_text = f" · {watch.text()}" if watch is not None and watch.selection() is not None else ''
+        content = MessageViewerTab._content_scope_summary(self)
+        if content:
+            watch_text += ' · ' + content
+        label.setText(f"Showing: {age} · Focus {focus} · {groups} · {sources}{watch_text}")
+        # Visible controls already express ordinary scope. Reserve the extra
+        # summary row for constraints hidden in Advanced or contextual views.
+        hidden = (self.type_filter.currentText() not in ("", "MSG Type...") or
+                  self.status_filter.currentText() not in ("", "Status...") or
+                  bool(self.from_filter.currentText() or self.to_filter.currentText()) or
+                  bool(getattr(self, "_excluded_msg_types", ())) or
+                  bool(getattr(self, "_map_context_filter", {})) or
+                  bool(getattr(self, "_intel_status_filter", "") or getattr(self, "_intel_topic_filter", "") or
+                       getattr(self, "_traffic_action_filter", "")))
+        if hidden:
+            detail = self._active_message_scope_summary()
+            excluded = getattr(self, "_excluded_msg_types", ())
+            if excluded:
+                detail += " · Hidden types: " + ", ".join(sorted(excluded))
+            label.setText(detail)
+        label.setVisible(hidden)
+
         try:
             theme = resolve_theme(self.settings)
             label.setStyleSheet(f"font-weight: 600; color: {theme.get('text_muted', '#5b6875')};")
@@ -6987,6 +7442,8 @@ class MessageViewerTab(QWidget):
                 continue
             if source in {"mesh", "meshcore", "meshtastic"}:
                 expanded.update({"mesh", "meshcore", "meshtastic"})
+            elif source in {"local_ncs", "local_report", "local"}:
+                expanded.add("local_report")
             elif source == "bbs":
                 expanded.update({"bbs", "bbs_archive"})
             elif source in {"spotter", "commstat"}:
@@ -7015,7 +7472,7 @@ class MessageViewerTab(QWidget):
         age_bounds = _core_age_filter_bounds(
             self.received_filter.currentData() if hasattr(self, "received_filter") else 0
         )
-        status = self.status_filter.currentText() if hasattr(self, "status_filter") else ""
+        status = (self.status_filter.currentText() if hasattr(self, "status_filter") else "") or "Status..."
         groups = self._expanded_selected_message_groups()
         return (
             str(getattr(self, "_inbox_focus", "all") or "all").strip().lower(),
@@ -7023,10 +7480,19 @@ class MessageViewerTab(QWidget):
             age_bounds,
             (self.rcv_search.text() if hasattr(self, "rcv_search") else "").strip().lower(),
             status,
-            tuple(sorted(groups or ())),
-            self.type_filter.currentText() if hasattr(self, "type_filter") else "",
+            tuple(sorted(groups)) if groups is not None else None,
+            (self.type_filter.currentText() if hasattr(self, "type_filter") else "") or "MSG Type...",
             self.from_filter.currentText() if hasattr(self, "from_filter") else "",
             self.to_filter.currentText() if hasattr(self, "to_filter") else "",
+            tuple(sorted(getattr(self, "_excluded_msg_types", ()) or ())),
+            tuple(sorted((str(k), str(v)) for k, v in (getattr(self, "_map_context_filter", {}) or {}).items())),
+            str(getattr(self, "_intel_status_filter", "") or ""),
+            str(getattr(self, "_intel_topic_filter", "") or ""),
+            str(getattr(self, "_traffic_action_filter", "") or ""),
+            isinstance(self.received_filter.currentData(), (tuple, list)) if hasattr(self, "received_filter") else False,
+            (tuple(sorted(selected)) if (selected := getattr(self, "_selected_message_sources", lambda: None)()) is not None else None),
+            MessageViewerTab._content_filter_values(self),
+            getattr(self, "_selected_inbox_watches", lambda: None)(),
         )
 
     def _toggle_advanced_filters(self) -> None:
@@ -7036,7 +7502,9 @@ class MessageViewerTab(QWidget):
 
     def _sync_advanced_filter_visibility(self) -> None:
         visible = bool(getattr(self, "_advanced_filters_visible", False))
-        container = getattr(self, "message_funnel_widget", None)
+        container = getattr(self, "inbox_advanced_filters_widget", None)
+        if container is not None:
+            container.setVisible(visible)
         if container is not None:
             container.setUpdatesEnabled(False)
         try:
@@ -7046,9 +7514,9 @@ class MessageViewerTab(QWidget):
                 self.advanced_filters_btn.blockSignals(False)
                 self.advanced_filters_btn.setText("Advanced Filters")
                 tooltip = (
-                    "Hide detailed filters for time, type, status, sender, group, and source."
+                    "Hide message type, status, sender and recipient filters."
                     if visible
-                    else "Show detailed filters for time, type, status, sender, group, and source."
+                    else "Show message type, status, sender and recipient filters."
                 )
                 self.advanced_filters_btn.setToolTip(tooltip)
                 self.advanced_filters_btn.setStyleSheet(
@@ -7163,6 +7631,13 @@ class MessageViewerTab(QWidget):
             if text == "Refresh JS8Call target":
                 self.compose_refresh_target_action = action
         self.compose_tools_btn.setMenu(tools_menu)
+        from freqinout.gui import sop_compose_handoff as sop_handoff
+        self._sop_retained_menu=tools_menu.addMenu('SOP report drafts — this session')
+        self._sop_retained_menu.setToolTipsVisible(True)
+        self._sop_retained_menu_slots={}
+        self._sop_retained_menu.aboutToShow.connect(lambda:sop_handoff.populate_retained_menu(self))
+        tools_menu.aboutToShow.connect(lambda:sop_handoff.refresh_retained_menu(self))
+        sop_handoff.refresh_retained_menu(self)
         summary_row.addWidget(self.compose_tools_btn)
         root.addLayout(summary_row)
 
@@ -7266,7 +7741,8 @@ class MessageViewerTab(QWidget):
         context_row = QHBoxLayout(self.compose_context_row_widget)
         context_row.setContentsMargins(0, 0, 0, 0)
         context_row.setSpacing(8)
-        self.compose_context_label = QLabel("")
+        from freqinout.gui.responsive_geometry import NaturalWrapLabel
+        self.compose_context_label = NaturalWrapLabel("")
         self.compose_context_label.setWordWrap(False)
         self.compose_context_label.setMaximumHeight(single_line_label_height(self.compose_context_label, vertical_padding=8, floor=28))
         self.compose_context_label.setStyleSheet(
@@ -8397,7 +8873,7 @@ class MessageViewerTab(QWidget):
             layout.setDirection(
                 QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight
             )
-            if compact:
+            if compact or bool(widget.property('composeWrapContext')):
                 widget.setMaximumHeight(16777215)
             else:
                 widget.setMaximumHeight(
@@ -8744,6 +9220,11 @@ class MessageViewerTab(QWidget):
             getattr(self, "_compose_active_form_key", ""),
             self.compose_output_options_btn.isChecked(),
             self.compose_spotter_source_hint.text(),
+            # Context wording can change without a mode or viewport change.
+            # Its wrapped height belongs to this same coalesced geometry cache.
+            self.compose_context_label.text(),
+            not self.compose_context_row_widget.isHidden(),
+            bool(self.compose_context_row_widget.property('composeWrapContext')),
             getattr(self, "_compose_js8_selected_target_state", "unknown"),
             bool(getattr(getattr(self, "compose_commstat_brevity_chk", None), "isChecked", lambda: False)()),
             bool(getattr(getattr(self, "compose_sign_flamp_chk", None), "isChecked", lambda: False)()),
@@ -9225,7 +9706,7 @@ class MessageViewerTab(QWidget):
             callback(dict(self._ncs_reader_context))
 
     def _compose_rf_target_text(self, value: object) -> str:
-        if dict(getattr(self, '_compose_intent', {}) or {}).get('source') == 'js8_ncs':
+        if dict(getattr(self, '_compose_intent', {}) or {}).get('source') in {'js8_ncs', 'sop_work'}:
             return str(value or '').strip().upper()
         return str(value or "").strip().upper().lstrip("@")
 
@@ -9816,6 +10297,10 @@ class MessageViewerTab(QWidget):
             self._restore_compose_mode_draft(self._compose_mode)
         finally:
             self._compose_restoring_mode_draft = False
+        if self._compose_mode == "nbems":
+            self._refresh_compose_destination_plans()
+            if self._compose_sign_flamp_selected():
+                self._refresh_compose_signing_keys()
         self._update_compose_preview()
         self._queue_compose_spotter_scroll_reset()
         self._refresh_compose_js8_selected_target_cue()
@@ -9827,6 +10312,8 @@ class MessageViewerTab(QWidget):
 
     def _refresh_compose_mesh_targets(self, *, force: bool = False) -> None:
         """Single-flight discovery; keep the coherent previous model while loading."""
+        if self._is_shutting_down:
+            return
         self._compose_mesh_generation = int(getattr(self, "_compose_mesh_generation", 0)) + 1
         thread = getattr(self, "_compose_mesh_thread", None)
         if thread is not None and self._qt_thread_running(thread):
@@ -11027,6 +11514,8 @@ class MessageViewerTab(QWidget):
 
     def _on_compose_rf_target_changed(self, *_args) -> None:
         """Keep payload preview immediate and coalesce target-scoped lookup work."""
+        if self._is_shutting_down:
+            return
         self._update_compose_preview()
         self._refresh_compose_js8_selected_target_cue()
         if getattr(self, "_compose_target_discovery_pending", False):
@@ -11036,9 +11525,16 @@ class MessageViewerTab(QWidget):
 
     def _run_pending_compose_target_discovery(self) -> None:
         self._compose_target_discovery_pending = False
+        if self._is_shutting_down:
+            return
         self._start_compose_target_guidance_worker()
 
     def _start_compose_target_guidance_worker(self) -> None:
+        # A delayed target change or finished-worker restart may already be
+        # queued when shutdown drains the current workers. Never create a new
+        # child thread after that boundary.
+        if self._is_shutting_down:
+            return
         mode = str(getattr(self, "_compose_mode", "nbems") or "nbems")
         if mode not in {"js8", "spotter", "commstat_rf"}:
             self._compose_send_recommendation = ComposeSendRecommendation()
@@ -11222,6 +11718,8 @@ class MessageViewerTab(QWidget):
         return text
 
     def _refresh_compose_forms(self) -> None:
+        if self._is_shutting_down:
+            return
         if not hasattr(self, "compose_family_combo"):
             return
         if self._compose_mode not in {"nbems", "spotter"}:
@@ -12759,8 +13257,56 @@ class MessageViewerTab(QWidget):
         return None
 
     def _refresh_compose_context_label(self) -> None:
+        from freqinout.gui.sop_compose_handoff import refresh_retained_menu
+        refresh_retained_menu(self)
         intent = dict(getattr(self, "_compose_intent", {}) or {})
         source = str(intent.get("source", "") or "").strip().lower()
+        wraps = source == 'sop_work' or (hasattr(self, '_sop_previous_compose_draft') and source != 'js8_ncs')
+        self.compose_context_row_widget.setProperty('composeWrapContext', wraps)
+        self.compose_context_label.setWordWrap(wraps)
+        self.compose_context_label.setTextFormat(Qt.RichText if wraps else Qt.AutoText)
+        self.compose_context_label.setAccessibleDescription('')
+        self.compose_context_label.setToolTip('')
+        self.compose_context_label.setMaximumHeight(16777215 if wraps else
+            single_line_label_height(self.compose_context_label, vertical_padding=8, floor=28))
+        policy = QSizePolicy(QSizePolicy.Ignored if wraps else QSizePolicy.Preferred,
+                             QSizePolicy.Minimum if wraps else QSizePolicy.Preferred)
+        policy.setHeightForWidth(wraps)
+        self.compose_context_label.setSizePolicy(policy)
+        self.compose_context_row_widget.setSizePolicy(QSizePolicy.Expanding,
+            QSizePolicy.Minimum if wraps else QSizePolicy.Fixed)
+        if hasattr(self, 'compose_clear_context_btn'):
+            self.compose_clear_context_btn.setMenu(None)
+        if source == 'sop_work':
+            context = intent.get('sop_context', {})
+            text = 'SOP work: ' + str(intent.get('title') or '') + ' · Reviewed destination: ' + str(context.get('target') or '') + ' · Draft only'
+            from freqinout.gui.responsive_geometry import soft_wrap_display_text
+            # Break opportunities affect display only. Canonical recipient and
+            # complete accessible context retain their exact original values.
+            self.compose_context_label.setText(html.escape(soft_wrap_display_text(text)))
+            self.compose_context_label.setToolTip(text)
+            self.compose_context_label.setAccessibleDescription(text)
+            self.compose_context_row_widget.setVisible(True)
+            self.compose_return_reader_btn.setText('Return to SOP work'); self.compose_return_reader_btn.setVisible(True)
+            self.compose_return_expect_btn.setVisible(False); self.compose_edit_expect_copy_btn.setVisible(False)
+            if not hasattr(self, '_sop_working_copy_menu'):
+                self._sop_working_copy_menu = QMenu(self)
+                self._sop_restore_action = self._sop_working_copy_menu.addAction('Restore previous draft')
+                self._sop_restore_action.triggered.connect(self._restore_previous_sop_compose)
+                self._sop_working_copy_menu.addMenu(self._sop_retained_menu)
+                self._sop_working_copy_menu.aboutToShow.connect(lambda:refresh_retained_menu(self))
+                self._sop_working_copy_menu.addAction('Discard copy and return…').triggered.connect(self._discard_sop_compose)
+            self._sop_restore_action.setEnabled(hasattr(self, '_sop_previous_compose_draft'))
+            self.compose_clear_context_btn.setText('Working copy…')
+            self.compose_clear_context_btn.setMenu(self._sop_working_copy_menu)
+            self.compose_clear_context_btn.setVisible(True)
+            return
+        if hasattr(self, '_sop_previous_compose_draft') and source != 'js8_ncs':
+            self.compose_context_label.setText('An earlier Compose draft is retained from SOP work.')
+            self.compose_context_row_widget.setVisible(True)
+            self.compose_return_reader_btn.setVisible(False); self.compose_return_expect_btn.setVisible(False)
+            self.compose_clear_context_btn.setText('Restore previous draft'); self.compose_clear_context_btn.setVisible(True)
+            return
         expect_context = source in {
             "fio_spotter_expect",
             "fio_spotter_expect_view",
@@ -12876,6 +13422,9 @@ class MessageViewerTab(QWidget):
             self._refresh_compose_context_label()
 
     def _return_to_reply_source(self) -> None:
+        from freqinout.gui.sop_compose_handoff import return_to_work
+        if return_to_work(self):
+            return
         from freqinout.gui.ncs_compose_handoff import is_ncs_intent, retain
         current = dict(getattr(self, '_compose_intent', {}) or {})
         if is_ncs_intent(current):
@@ -12920,12 +13469,72 @@ class MessageViewerTab(QWidget):
         )
 
     def _clear_compose_intent(self) -> None:
+        from freqinout.gui.sop_compose_handoff import is_sop_intent, restore_previous as restore_sop
+        if hasattr(self, '_sop_previous_compose_draft') and dict(getattr(self, '_compose_intent', {}) or {}).get('source') != 'js8_ncs':
+            if not is_sop_intent(dict(getattr(self, '_compose_intent', {}) or {})):
+                answer = QMessageBox.question(self, 'Restore previous draft?',
+                    'This replaces the current Compose working copy with the retained previous draft. Save any current work first.',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if answer != QMessageBox.Yes:
+                    return
+            restore_sop(self)
+            return
         from freqinout.gui.ncs_compose_handoff import is_ncs_intent, restore_previous
         if is_ncs_intent(dict(getattr(self, '_compose_intent', {}) or {})):
             restore_previous(self)
             return
         self._compose_intent = {}
         self._update_compose_preview()
+
+    def _restore_previous_sop_compose(self) -> None:
+        from freqinout.gui.sop_compose_handoff import restore_previous
+        try:
+            restore_previous(self)
+        except (ValueError,KeyError,RuntimeError) as exc:
+            self._set_compose_status(str(exc),role='warning')
+
+    def _restore_retained_sop_copy(self,key) -> None:
+        from freqinout.gui.sop_compose_handoff import restore_retained
+        try:
+            restore_retained(self,key)
+        except (ValueError,KeyError,RuntimeError) as exc:
+            self._set_compose_status(str(exc),role='warning')
+
+    def _discard_retained_sop_copy(self,key) -> None:
+        from freqinout.gui.sop_compose_handoff import discard_retained,retained_description,is_sop_intent,draft_key
+        from freqinout.gui.responsive_geometry import soft_wrap_display_text
+        snapshot=getattr(self,'_sop_compose_drafts',{}).get(key)
+        if snapshot is None:
+            self._set_compose_status('That retained SOP draft is no longer available. Your editor is unchanged.',role='warning')
+            return
+        message=QMessageBox(self);message.setWindowTitle('Discard retained SOP draft?')
+        message.setIcon(QMessageBox.Question);message.setTextFormat(Qt.PlainText)
+        message.setText('Discard this retained SOP report draft?')
+        intent = dict(getattr(self, '_compose_intent', {}) or {})
+        description = retained_description(snapshot, current=is_sop_intent(intent) and draft_key(intent) == key)
+        message.setInformativeText(soft_wrap_display_text(description)+'\n\nSaved and staged reports remain unchanged.')
+        message.setDetailedText(description)
+        message.setStandardButtons(QMessageBox.Yes | QMessageBox.No);message.setDefaultButton(QMessageBox.No)
+        try:
+            answer=message.exec()
+        finally:
+            message.deleteLater()
+        if answer==QMessageBox.Yes:
+            try:
+                discard_retained(self,key)
+            except (ValueError,KeyError,RuntimeError) as exc:
+                self._set_compose_status(str(exc),role='warning')
+
+    def _discard_sop_compose(self) -> None:
+        answer = QMessageBox.question(self, 'Discard SOP working copy?',
+            'Discard this retained SOP Compose copy and return to its task? Saved or staged reports will remain unchanged.',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            from freqinout.gui.sop_compose_handoff import discard_current
+            try:
+                discard_current(self)
+            except (ValueError,KeyError,RuntimeError) as exc:
+                self._set_compose_status(str(exc),role='warning')
 
     def _compose_send_guidance_summary(
         self, recommendation: ComposeSendRecommendation, *, target: str = ""
@@ -13066,18 +13675,41 @@ class MessageViewerTab(QWidget):
         """Apply a navigation handoff as one recoverable Compose transaction."""
 
         from freqinout.gui.ncs_compose_handoff import is_ncs_intent, begin_handoff, restore
-        retained = begin_handoff(self, dict(intent)) if is_ncs_intent(dict(intent)) else None
+        from freqinout.gui import sop_compose_handoff as sop_handoff
+        incoming_sop = sop_handoff.is_sop_intent(dict(intent))
+        accepts = getattr(self.window(), 'accepts_sop_compose_handoff', None) if incoming_sop else None
+        if incoming_sop and callable(accepts) and not accepts(dict(intent)):
+            raise ValueError('The SOP navigation request was cancelled or replaced. Existing drafts are unchanged.')
+        if incoming_sop or sop_handoff.is_sop_intent(dict(getattr(self,'_compose_intent',{}) or {})):
+            sop_handoff.require_idle(self)
+        transaction = sop_handoff.capture_transaction(self) if (incoming_sop or
+            sop_handoff.is_sop_intent(dict(getattr(self, '_compose_intent', {}) or {}))) else None
         MessageViewerTab._begin_compose_update(self)
         completed = False
         try:
-            if retained:
+            sop_handoff.retain(self)
+            retained = (sop_handoff.begin_handoff(self, dict(intent)) if incoming_sop else
+                        begin_handoff(self, dict(intent)) if is_ncs_intent(dict(intent)) else None)
+            if retained and incoming_sop:
+                sop_handoff.restore(self, retained, intent=dict(intent))
+            elif retained:
                 restore(self, retained)
             else:
                 self._apply_prefill_compose_intent(intent)
+                if incoming_sop:
+                    sop_handoff.prepare_new(self, dict(intent))
             completed = True
+        except Exception:
+            if transaction is not None:
+                sop_handoff.rollback_transaction(self, transaction)
+            raise
         finally:
             self._compose_spotter_source_loading = False
             MessageViewerTab._end_compose_update(self, flush=completed)
+        if completed and incoming_sop:
+            callback = getattr(self.window(), 'complete_sop_compose_handoff', None)
+            if callable(callback):
+                callback(dict(self._compose_intent))
 
     def _apply_prefill_compose_intent(self, intent: Mapping[str, object]) -> None:
         data = compose_intent_from_mapping(intent).as_dict()
@@ -13417,6 +14049,7 @@ class MessageViewerTab(QWidget):
     def _refresh_compose_destination_plans(self) -> List[ComposeDestinationPlan]:
         """Probe destination readiness after an explicit setup/action change."""
 
+        self._ensure_compose_flamp_target_for_signing()
         radio_target = self._selected_compose_radio_target()
         msg_paths = self._compose_radio_message_paths(radio_target)
         target_group = self._compose_fastlight_target_group()
@@ -13483,18 +14116,48 @@ class MessageViewerTab(QWidget):
 
     def _set_messages_mode(self, mode: str, *, save: bool = False, reset_compose: bool = False) -> None:
         mode_txt = str(mode or "Inbox").strip().title()
-        if mode_txt not in {"Inbox", "Compose"}:
+        if mode_txt not in {"Inbox", "Compose", "Intelligence"}:
             mode_txt = "Inbox"
         if mode_txt == "Compose" and bool(getattr(self, "_defer_compose", False)):
             if getattr(self, "_is_shutting_down", False):
                 return
             self._ensure_compose_page()
+        if mode_txt == "Intelligence":
+            if getattr(self, "_is_shutting_down", False):
+                return
+            self._ensure_intelligence_page()
         self._messages_mode = mode_txt
         self._update_messages_mode_ui()
         if mode_txt == "Compose" and reset_compose:
             self._reset_compose_draft(status_text="Compose is ready.")
         if save:
             self._save_settings()
+
+    def _ensure_intelligence_page(self) -> None:
+        if getattr(self, "intelligence_page", None) is not None:
+            self.intelligence_page.set_station_callsign(self._compose_operator_callsign())
+            return
+        from freqinout.gui.operator_report_workspace import IntelligenceReportWorkspace
+        page = IntelligenceReportWorkspace(self._db_path(), self, station_callsign=self._compose_operator_callsign())
+        self.intelligence_page = page
+        self.messages_mode_stack.addWidget(page)
+        page.reportRequested.connect(lambda collection, notes: self._dispatch_intelligence_action("_open_collection_report", collection, notes))
+        page.preparedReportRequested.connect(lambda prepared: self._dispatch_intelligence_action("_open_prepared_intelligence_report", prepared))
+        page.incidentRequested.connect(lambda action, collection: self._dispatch_intelligence_action("_open_collection_incident", action, collection))
+        page.analystRequested.connect(lambda source: self._dispatch_intelligence_action("_open_collection_analyst", source))
+        page.timeReportRequested.connect(self._open_traffic_summary)
+        page.feedbackRequested.connect(self._open_topic_feedback)
+        page.incidentsRequested.connect(self._open_intelligence_incidents)
+        page.analystEntriesRequested.connect(self._open_intelligence_analyst)
+        page.itemCorrectionsRequested.connect(self._open_intelligence_items)
+
+    def _dispatch_intelligence_action(self, name: str, *args) -> None:
+        action = getattr(self, name, None)
+        if callable(action):
+            action(*args)
+
+    def show_intelligence_from_navigation(self) -> None:
+        self._set_messages_mode("Intelligence", save=False)
 
     def _leave_ops_traffic_scope(self) -> bool:
         active = getattr(self, "_ops_traffic_message_ids", None) is not None
@@ -13560,8 +14223,9 @@ class MessageViewerTab(QWidget):
             self._load_projected_messages_into_table()
             return
         try:
-            age_seconds = int(age_filter_seconds or 0)
-        except Exception:
+            age_seconds = (tuple(age_filter_seconds) if isinstance(age_filter_seconds, (tuple, list))
+                           else int(age_filter_seconds or 0))
+        except (ValueError, TypeError):
             age_seconds = 0
         concern_active = str(concern_only or "").strip().lower() in {"1", "true", "yes", "y", "on"} or bool(
             concern_only is True
@@ -13641,11 +14305,11 @@ class MessageViewerTab(QWidget):
                 self._apply_message_filters()
         self._update_map_context_filter_label()
 
-    def _select_context_age_filter(self, age_seconds: int) -> None:
+    def _select_context_age_filter(self, age_seconds: object) -> None:
         if not hasattr(self, "received_filter"):
             return
-        seconds = int(age_seconds or 0)
-        if seconds <= 0:
+        seconds = tuple(age_seconds) if isinstance(age_seconds, (tuple, list)) else int(age_seconds or 0)
+        if seconds == 0:
             idx = self.received_filter.findData(0)
             if idx >= 0:
                 try:
@@ -13668,7 +14332,16 @@ class MessageViewerTab(QWidget):
         }
         idx = self.received_filter.findData(seconds)
         if idx < 0:
-            self.received_filter.addItem(label_map.get(seconds, f"Last {seconds // 3600} hours"), seconds)
+            if isinstance(seconds, tuple):
+                low, high = _core_age_filter_bounds(seconds)
+                label = next((label for label, value in RECEIVED_FILTER_CHOICES
+                              if isinstance(value, tuple) and _core_age_filter_bounds(value) == (low, high)),
+                             f"Review age: {low // _DAY_SECONDS}–{high // _DAY_SECONDS} days")
+            elif seconds < 0:
+                label = f"Cleanup: {abs(seconds) // _DAY_SECONDS} days and older"
+            else:
+                label = label_map.get(seconds, f"Last {seconds // 3600} hours")
+            self.received_filter.addItem(label, seconds)
             idx = self.received_filter.findData(seconds)
         if idx >= 0:
             try:
@@ -13782,6 +14455,108 @@ class MessageViewerTab(QWidget):
     def show_compose_from_navigation(self) -> None:
         self._set_messages_mode("Compose", save=False)
 
+    def _open_topic_feedback(self) -> None:
+        from freqinout.gui.intelligence_topic_feedback_dialog import IntelligenceTopicFeedbackDialog
+        path = self._db_path()
+        if path is None:
+            QMessageBox.warning(self, "Review Topic Feedback", "The station traffic database is not configured.")
+            return
+        dialog = getattr(self, "_topic_feedback_dialog", None)
+        if dialog is None or getattr(dialog, "_closed", False):
+            dialog = IntelligenceTopicFeedbackDialog(str(path), self, actor=self._compose_operator_callsign())
+            self._topic_feedback_dialog = dialog
+        dialog.show(); dialog.raise_(); dialog.activateWindow()
+
+    def _open_collection_incident(self, action, collection) -> None:
+        from freqinout.gui.intelligence_collection_actions import CollectionIncidentDialog
+        dialog = CollectionIncidentDialog(str(self._db_path()), collection, action, self,
+                                         actor=self._compose_operator_callsign())
+        self._collection_incident_dialog = dialog
+        page = getattr(self, 'intelligence_page', None)
+        if page is not None:
+            dialog.saved.connect(page.incident_action_saved)
+            dialog.finished.connect(page.incident_action_closed)
+        dialog.show(); dialog.raise_(); dialog.activateWindow()
+
+    def _open_collection_analyst(self, source) -> None:
+        self._open_intelligence_analyst()
+        dialog = getattr(self, '_intelligence_analyst_dialog', None)
+        if dialog is not None:
+            dialog.prefill_received_source(source)
+
+    def _open_collection_report(self, collection, notes='') -> None:
+        from freqinout.gui.traffic_summary_dialog import TrafficSummaryDialog
+        path = self._db_path()
+        dialog = TrafficSummaryDialog(str(path), path.parent.parent / 'reports' / 'traffic-summaries', self,
+                                     station_callsign=self._compose_operator_callsign())
+        dialog.configure_collection(collection, notes)
+        dialog.stageRequested.connect(self._receive_traffic_summary)
+        self._collection_report_dialog = dialog
+        dialog.show(); dialog.raise_(); dialog.activateWindow()
+        dialog.generate()
+
+    def _open_prepared_intelligence_report(self, prepared) -> None:
+        """Direct handoff of the exact worker-verified report to Compose."""
+        from freqinout.core.traffic_summary_stage import SummaryStageContext
+        path = self._db_path()
+        if path is None:
+            return
+        context = SummaryStageContext(prepared['snapshot'], prepared['rf'], (),
+            str(path.parent.parent / 'reports' / 'traffic-summaries'), report_kind='rf',
+            companion_text=prepared['detailed'], target_minutes=prepared['target_minutes'],
+            continuations=prepared['continuations'], rf_text=prepared['rf'],
+            editorial_review_hash=prepared['editorial_review_hash'],
+            operator_notes=prepared['operator_notes'], rf_style=prepared['rf_style'],
+            intelligence_db_path=str(path))
+        self._prefill_reviewed_summary(context)
+
+    def _open_intelligence_analyst(self) -> None:
+        from freqinout.gui.intelligence_analyst_dialog import IntelligenceAnalystDialog
+        path = self._db_path()
+        if path is None:
+            QMessageBox.warning(self, "Review Analyst Entries", "The station traffic database is not configured.")
+            return
+        dialog = getattr(self, "_intelligence_analyst_dialog", None)
+        if dialog is None or getattr(dialog, "_closed", False):
+            dialog = IntelligenceAnalystDialog(str(path), self, actor=self._compose_operator_callsign())
+            self._intelligence_analyst_dialog = dialog
+        dialog.show(); dialog.raise_(); dialog.activateWindow()
+
+    def _open_intelligence_incidents(self) -> None:
+        from freqinout.gui.intelligence_incidents_dialog import IntelligenceIncidentsDialog
+        path = self._db_path()
+        if path is None:
+            QMessageBox.warning(self, "Review Incidents", "The station traffic database is not configured.")
+            return
+        dialog = getattr(self, "_intelligence_incidents_dialog", None)
+        if dialog is None or getattr(dialog, "_closed", False):
+            dialog = IntelligenceIncidentsDialog(str(path), self, actor=self._compose_operator_callsign())
+            self._intelligence_incidents_dialog = dialog
+        else:
+            dialog.reload()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _open_intelligence_items(self, *, parent_id: str = "") -> None:
+        from freqinout.gui.intelligence_items_dialog import IntelligenceItemsDialog
+        path = self._db_path()
+        if path is None:
+            QMessageBox.warning(self, "Review Intelligence Items", "The station traffic database is not configured.")
+            return
+        # This action belongs to Intelligence. A hidden Inbox selection must
+        # never constrain the corrections view; callers may pass an explicit
+        # traffic parent when they have one.
+        dialog = getattr(self, "_intelligence_items_dialog", None)
+        if dialog is None or getattr(dialog, "_closed", False):
+            dialog = IntelligenceItemsDialog(str(path), self, actor=self._compose_operator_callsign(), parent_id=parent_id)
+            self._intelligence_items_dialog = dialog
+        else:
+            dialog.reload(parent_id=parent_id)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     def _open_traffic_summary(self) -> None:
         from freqinout.gui.traffic_summary_dialog import TrafficSummaryDialog
         path = self._db_path()
@@ -13812,23 +14587,61 @@ class MessageViewerTab(QWidget):
         self.compose_family_combo.setCurrentIndex(self.compose_family_combo.count() - 1)
 
     def _receive_traffic_summary(self, snapshot, text: str) -> None:
-        """Prefill only; existing Compose retains explicit destination/stage choices."""
+        """Legacy dialog adapter; explicit context owns the Compose prefill."""
         from freqinout.core.traffic_summary_stage import SummaryStageContext
+        dialog = self.sender()
+        if dialog is None:
+            dialog = getattr(self, '_traffic_summary_dialog', None)
+        excluded = tuple(getattr(dialog, 'excluded_ids', ()))
+        path = self._db_path()
+        if path is None:
+            return
+        context = SummaryStageContext(snapshot, text, excluded,
+            str(path.parent.parent / "reports" / "traffic-summaries"),
+            report_kind=getattr(dialog, "report_kind", "legacy"),
+            companion_text=getattr(dialog, "companion_text", ""),
+            target_minutes=getattr(dialog, "target_minutes", 3),
+            legacy_context_review_hash=getattr(dialog, "legacy_context_review_hash", ""),
+            coverage_mode=getattr(dialog, "coverage_mode", "complete"),
+            continuations=getattr(dialog, "continuations", ()),
+            rf_text=getattr(dialog, "rf_text", ""),
+            editorial_review_hash=getattr(dialog, "editorial_review_hash", ""),
+            operator_notes=getattr(dialog, "operator_notes", ""),
+            rf_style=getattr(dialog, "rf_style", "standard"),
+            intelligence_db_path=str(path))
+        if self._prefill_reviewed_summary(context) and dialog is not None:
+            dialog.hide()
+
+    def _prefill_reviewed_summary(self, context) -> bool:
+        """Prefill only; existing Compose owns destination, format and staging."""
+        from freqinout.gui.sop_compose_handoff import is_sop_intent,retain,require_idle
+        if is_sop_intent(dict(getattr(self,'_compose_intent',{}) or {})):
+            try:
+                require_idle(self)
+            except ValueError as exc:
+                self._set_compose_status(str(exc),role='warning')
+                return False
+        text = context.edited_text
         current = self._compose_field_values().get("MESSAGE", "").strip()
         if current and current != text.strip():
             answer = QMessageBox.question(self, "Replace Compose draft?",
                 "Replace the current Compose message with the reviewed traffic summary?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
-                return
-        dialog = self.sender()
-        if dialog is None:
-            dialog = getattr(self, "_traffic_summary_dialog", None)
-        excluded = tuple(getattr(dialog, "excluded_ids", ()))
-        path = self._db_path()
-        if path is None:
-            return
-        self.show_compose_from_navigation()
+                return False
+        if is_sop_intent(dict(getattr(self, '_compose_intent', {}) or {})):
+            try:
+                require_idle(self)
+            except ValueError as exc:
+                self._set_compose_status(str(exc),role='warning')
+                return False
+            retain(self)
+            self._compose_intent = {}
+        host = self.window()
+        if hasattr(host, 'open_messages_section'):
+            host.open_messages_section('compose')
+        else:
+            self.show_compose_from_navigation()
         if self._compose_mode != "nbems":
             self._apply_compose_mode_tab_changed(0)
         entries = list(self._compose_family_entries_cache)
@@ -13846,25 +14659,36 @@ class MessageViewerTab(QWidget):
         self._compose_set_widget_value("SUBJECT", "Station Traffic Summary")
         self._compose_set_widget_value("MESSAGE", text)
         self.compose_report_title_edit.setText("Station_Traffic_Summary")
-        self._compose_summary_context = SummaryStageContext(snapshot, text, excluded,
-            str(path.parent.parent / "reports" / "traffic-summaries"),
-            report_kind=getattr(dialog, "report_kind", "legacy"),
-            companion_text=getattr(dialog, "companion_text", ""),
-            target_minutes=getattr(dialog, "target_minutes", 3))
+        self._compose_summary_context = context
         self._store_compose_form_draft()
         self._update_compose_preview()
         self._set_compose_status("Reviewed summary loaded. Choose file format, radio, signing and optional BBS locations, then Stage Files. No transmission is automatic.", role="info")
-        if dialog is not None:
-            dialog.hide()
+        return True
 
     def _update_messages_mode_ui(self) -> None:
         if not hasattr(self, "messages_mode_stack"):
             return
         compose_active = self._messages_mode == "Compose"
+        inbox_active = self._messages_mode == "Inbox"
+        intelligence_active = self._messages_mode == "Intelligence"
         theme = resolve_theme(self.settings)
-        self.messages_mode_stack.setCurrentIndex(1 if compose_active else 0)
+        page = self.intelligence_page if intelligence_active else self.compose_page if compose_active else self.inbox_page
+        if page is not None:
+            self.messages_mode_stack.setCurrentWidget(page)
+        if hasattr(self, "_messages_loading_layout") and intelligence_active != self._intelligence_loading_in_header:
+            if intelligence_active:
+                self._messages_root_layout.removeItem(self._messages_loading_layout)
+                self._messages_header_layout.insertWidget(1, self.loading_label)
+                self._messages_header_layout.insertWidget(2, self._loading_progress)
+            else:
+                self._messages_loading_layout.insertWidget(0, self.loading_label)
+                self._messages_loading_layout.insertWidget(1, self._loading_progress)
+                self._messages_root_layout.insertLayout(1, self._messages_loading_layout)
+            self._intelligence_loading_in_header = intelligence_active
         if hasattr(self, "messages_title_label"):
-            self.messages_title_label.setText("<h3>Message Compose</h3>" if compose_active else "<h3>Message Inbox</h3>")
+            self.messages_title_label.setText("<h3>Message Intelligence</h3>" if intelligence_active else "<h3>Message Compose</h3>" if compose_active else "<h3>Message Inbox</h3>")
+        if hasattr(self, "inbox_result_count_label"):
+            self.inbox_result_count_label.setVisible(not intelligence_active and not compose_active)
         if hasattr(self, "messages_help_btn"):
             self.messages_help_btn.setText("Compose Help" if compose_active else "Inbox Help")
             self.messages_help_btn.setStyleSheet(button_style("secondary", theme))
@@ -13885,40 +14709,44 @@ class MessageViewerTab(QWidget):
             self.refresh_btn,
             self.more_actions_btn,
         ):
-            widget.setVisible(not compose_active)
+            widget.setVisible(inbox_active)
         if hasattr(self, "mark_all_read_btn"):
             self.mark_all_read_btn.setVisible(False)
         for widget in (self.scan_combo, self.export_btn, self.export_selected_btn, self.delete_selected_btn):
             widget.setVisible(False)
         if hasattr(self, "_inbox_actions_row"):
-            self._inbox_actions_row.setVisible(not compose_active)
+            self._inbox_actions_row.setVisible(inbox_active)
         self._apply_inbox_tools_visibility()
         if hasattr(self, "inbox_focus_widget"):
-            self.inbox_focus_widget.setVisible(not compose_active)
+            self.inbox_focus_widget.setVisible(inbox_active)
         if hasattr(self, "message_funnel_widget"):
-            self.message_funnel_widget.setVisible(not compose_active)
+            self.message_funnel_widget.setVisible(inbox_active)
+        if hasattr(self, "watch_filter"):
+            self.watch_filter.setVisible(inbox_active and getattr(self, "_projection_primary_enabled", False))
         if hasattr(self, "pending_retrieval_widget"):
             self._sync_pending_retrieval_disclosure(
                 int(getattr(self, "_pending_total_count", 0) or 0)
             )
         if hasattr(self, "traffic_action_summary"):
-            self.traffic_action_summary.setVisible(not compose_active)
+            self.traffic_action_summary.setVisible(inbox_active)
         self._update_map_context_filter_label()
         if hasattr(self, "messages_help_btn"):
-            self.messages_help_btn.setVisible(not compose_active)
+            self.messages_help_btn.setVisible(inbox_active)
         if hasattr(self, "bbs_status_btn"):
-            self.bbs_status_btn.setVisible(not compose_active)
-            self._refresh_varac_bbs_status_label()
+            self.bbs_status_btn.setVisible(inbox_active)
+            if inbox_active:
+                self._refresh_varac_bbs_status_label()
         if hasattr(self, "bbs_manage_btn"):
-            self.bbs_manage_btn.setVisible(not compose_active)
+            self.bbs_manage_btn.setVisible(inbox_active)
         if hasattr(self, "inbox_bbs_summary_label"):
-            self.inbox_bbs_summary_label.setVisible(not compose_active)
+            self.inbox_bbs_summary_label.setVisible(inbox_active)
         self._sync_message_check_timer()
         if compose_active:
             self._refresh_compose_layout_geometry_if_needed(force=True)
             QTimer.singleShot(0, self, lambda: self._refresh_compose_layout_geometry_if_needed(force=True))
             QTimer.singleShot(80, self, lambda: self._refresh_compose_layout_geometry_if_needed(force=True))
-        self._update_compose_preview()
+        if compose_active:
+            self._update_compose_preview()
         if compose_active and str(getattr(self, "_compose_mode", "nbems") or "nbems") == "spotter":
             self._queue_compose_spotter_scroll_reset()
 
@@ -14032,6 +14860,18 @@ class MessageViewerTab(QWidget):
         if idx < 0:
             return
         self._unfreeze_table()
+        if getattr(self, "_projection_primary_enabled", False):
+            # Selecting a cleanup scope starts an asynchronous query. Never
+            # select the previous page while that query is still pending.
+            self._clear_message_selection()
+            blocked = self.received_filter.blockSignals(True)
+            try:
+                self.received_filter.setCurrentIndex(idx)
+            finally:
+                self.received_filter.blockSignals(blocked)
+            self._load_projected_messages_into_table(force=True)
+            self._cleanup_selection_request_id = self._projected_query_request_id
+            return
         self.received_filter.setCurrentIndex(idx)
         self._apply_message_filters()
         self._select_visible_messages()
@@ -14837,6 +15677,8 @@ class MessageViewerTab(QWidget):
         return short or "(unnamed key)"
 
     def _refresh_compose_signing_keys(self, *, force: bool = False) -> None:
+        if self._is_shutting_down:
+            return
         if not hasattr(self, "compose_signing_key_combo"):
             return
         if self._compose_signing_keys_loaded and not force:
@@ -14902,8 +15744,12 @@ class MessageViewerTab(QWidget):
                 )
                 if preferred and fingerprint == preferred:
                     selected_index = self.compose_signing_key_combo.count() - 1
-            if count == 1 and selected_index == 0:
+            missing_preferred = bool(preferred and selected_index == 0)
+            if missing_preferred:
+                self.compose_signing_key_combo.setItemText(0, "Saved signing key unavailable — select a key")
+            elif count == 1 and selected_index == 0:
                 selected_index = 1
+            self._compose_signing_key_missing_preferred = missing_preferred
             self.compose_signing_key_combo.setCurrentIndex(selected_index)
             self._compose_signing_key_count = count
             self._compose_signing_keys_loaded = True
@@ -14920,8 +15766,12 @@ class MessageViewerTab(QWidget):
     def _on_compose_signing_key_changed(self) -> None:
         if self._compose_signing_keys_loading:
             return
+        fingerprint = self._selected_compose_signing_fingerprint()
+        if fingerprint and getattr(self, "_compose_signing_key_missing_preferred", False):
+            self._compose_signing_key_missing_preferred = False
+            self.compose_signing_key_combo.setItemText(0, "Select signing key...")
         try:
-            self.settings.set("gpg_compose_signing_key_fingerprint", self._selected_compose_signing_fingerprint())
+            self.settings.set("gpg_compose_signing_key_fingerprint", fingerprint)
         except Exception:
             pass
         self._update_compose_preview()
@@ -15407,6 +16257,8 @@ class MessageViewerTab(QWidget):
                 )
             elif self._compose_signing_key_error:
                 metadata.append(f"<div><b>Signing Key:</b> {html.escape(self._compose_signing_key_error)}</div>")
+            elif getattr(self, "_compose_signing_key_missing_preferred", False):
+                metadata.append("<div><b>Signing Key:</b> Saved key unavailable. Select an available private signing key.</div>")
             elif self._compose_signing_key_count == 0:
                 metadata.append("<div><b>Signing Key:</b> No private signing keys found.</div>")
             else:
@@ -15662,6 +16514,10 @@ class MessageViewerTab(QWidget):
                 return
             self._update_compose_preview()
         ncs_context = dict(getattr(self, '_compose_intent', {}) or {}).get('ncs_context')
+        sop_context = dict(getattr(self, '_compose_intent', {}) or {}).get('sop_context')
+        if sop_context and str(getattr(self, '_compose_mode', '')) != 'js8':
+            self._set_compose_status('Return to SOP work to review this tool before sending. Your working copy is retained.', role='warning')
+            return
         if ncs_context:
             if int(ncs_context.get('radio_id') or 0) != int(radio_target.radio_id):
                 self._set_compose_status('Select the radio pinned to this JS8 net; the draft is retained.', role='warning')
@@ -15702,11 +16558,14 @@ class MessageViewerTab(QWidget):
         self._compose_send_thread = QThread(self)
         ncs = dict(getattr(self, '_compose_intent', {}) or {}).get('ncs_context')
         extra = {}
+        sop = dict(getattr(self, '_compose_intent', {}) or {}).get('sop_context')
+        if sop:
+            extra.update(sop_context=deepcopy(sop), sop_target=self._compose_intent_target())
         if ncs:
             import uuid
-            extra = {'ncs_context': {**ncs, 'intent_id': uuid.uuid4().hex, 'kind': 'saved_expect',
+            extra.update({'ncs_context': {**ncs, 'intent_id': uuid.uuid4().hex, 'kind': 'saved_expect',
                                       'destination': self._compose_intent_target()},
-                     'runtime_manager': getattr(self.window(), 'station_runtime_manager', None)}
+                     'runtime_manager': getattr(self.window(), 'station_runtime_manager', None)})
         self._compose_send_worker = _ComposeJs8SendWorker(
             **extra,
             endpoint=endpoint,
@@ -15925,6 +16784,13 @@ class MessageViewerTab(QWidget):
             trusted = tuple(value.strip() for value in trusted_raw.split(",") if value.strip())
         else:
             trusted = tuple(str(value or "").strip() for value in trusted_raw if str(value or "").strip())
+        sop_context = deepcopy(dict(getattr(self, '_compose_intent', {}) or {}).get('sop_context'))
+        if sop_context and str(getattr(self, '_compose_mode', '')) != 'nbems':
+            self._set_compose_status('Return to SOP work to review this Compose tool. Your draft is retained.', role='warning')
+            return None
+        sop_metadata = tuple((key, str(sop_context[name])) for key, name in (
+            ('sop_occurrence', 'occurrence_id'), ('sop_attempt', 'attempt_id'),
+            ('sop_reviewed_destination', 'target'), ('sop_reviewed_namespace', 'scope'))) if sop_context else ()
         return ComposeStageRequest(
             payload=self._compose_current_payload(),
             unsigned_name=self._compose_base_filename(),
@@ -15943,8 +16809,10 @@ class MessageViewerTab(QWidget):
             metadata=(
                 ("form", str(self.compose_form_combo.currentText() if hasattr(self, "compose_form_combo") else "")),
                 ("group", self._compose_fastlight_target_group()),
-            ),
+            ) + sop_metadata,
             generation=self._compose_action_generation,
+            sop_context=sop_context,
+            sop_recipient=self._compose_field_values().get('TO') if sop_context else None,
         )
 
     def _stage_compose_files(self) -> None:
@@ -15954,7 +16822,7 @@ class MessageViewerTab(QWidget):
         from freqinout.core.traffic_summary import REPORT_MARKER
         if (getattr(self, "_compose_summary_context", None) is None
                 and REPORT_MARKER in self._compose_field_values().get("MESSAGE", "")):
-            self._set_compose_status("Load this saved report through Create Traffic Summary before staging, so its evidence, counts and retry identity can be verified.", role="warning")
+            self._set_compose_status("Load this saved report through Intelligence → Build report → Report a time period/topic before staging, so its evidence, counts and retry identity can be verified.", role="warning")
             return
         request = self._compose_stage_request_snapshot()
         if request is None:
@@ -16462,6 +17330,10 @@ class MessageViewerTab(QWidget):
 
     def _on_refresh_now(self) -> None:
         self._unfreeze_table()
+        # Watch edits and expiry are independent of source fingerprints.
+        if (getattr(self, "_projection_primary_enabled", False)
+                and getattr(self, "_ops_traffic_message_ids", None) is None):
+            self._request_projected_message_query(force=True, delay_ms=0)
         if self._message_scan_or_build_active():
             self._refresh_files_pending = True
             self._refresh_files_pending_force = True
@@ -16632,6 +17504,10 @@ class MessageViewerTab(QWidget):
         self._populate_messages_table(force=False)
 
     def on_tab_activated(self) -> None:
+        # Watch edits/expiry do not change projection generations. Re-read the
+        # bounded rule snapshot when returning from the shared watch manager.
+        if hasattr(self, 'watch_filter') and getattr(self, '_projection_primary_enabled', False):
+            self._request_projected_message_query(force=True, delay_ms=0)
         with perf_span(
             "messages.on_tab_activated",
             settings=self.settings,
@@ -16731,6 +17607,9 @@ class MessageViewerTab(QWidget):
 
     def set_tab_active(self, active: bool) -> None:
         self._has_active_view = bool(active)
+        controller = getattr(self, "_saved_search_controller", None)
+        if active and controller is not None:
+            controller.ensure_loaded()
         if not active:
             self._pause_inbox_filter_feedback()
             self._invalidate_compose_mesh_contact()
@@ -16804,6 +17683,10 @@ class MessageViewerTab(QWidget):
     # ---------- BBS Auto-Archive ----------
 
     def _bbs_auto_archive_settings_snapshot(self) -> Optional[Dict[str, object]]:
+        if self._is_truthy(self.settings.get("varac_bbs_vault_enabled", False), False):
+            # Managed retention expires catalogue membership. Never move the
+            # original or a currently served copy using legacy folder ageing.
+            return None
         if not MessageViewerTab._is_truthy(self.settings.get("varac_bbs_enabled", False), False):
             log.debug("MessageViewer: BBS auto-archive skipped (BBS disabled)")
             return None
@@ -16927,6 +17810,7 @@ class MessageViewerTab(QWidget):
         self._bbs_auto_archive_inflight = True
         self._bbs_auto_archive_thread = QThread(self)
         self._bbs_auto_archive_worker = _BbsAutoArchiveWorker(
+            bbs_db_path=str(bbs_library_db_path_from_settings(self.settings)),
             bbs_dir=str(snapshot.get("bbs_dir", "") or ""),
             archive_dir=str(snapshot.get("archive_dir", "") or ""),
             days=int(snapshot.get("days", 14) or 14),
@@ -17274,6 +18158,20 @@ class MessageViewerTab(QWidget):
         out.append("</div>")
         return "".join(out)
 
+    def request_bbs_automation_scan(self) -> None:
+        """Use the existing worker queue without changing the visible workspace."""
+        if self._is_shutting_down:
+            return
+        self._bbs_automation_requested = True
+        self.bbsAutomationProgress.emit({"running": True, "status": "Checking received files for saved Automation rules…"})
+        self._refresh_files(force=False)
+
+    def on_station_bbs_catalog_changed(self) -> None:
+        self._invalidate_bbs_action_cache()
+        self._reader_bbs_known_counts = {}
+        self._deferred_refresh = True
+        self._request_projected_message_query(force=True)
+
     def _refresh_files(self, force: bool = False):
         if self._is_shutting_down:
             return
@@ -17281,15 +18179,10 @@ class MessageViewerTab(QWidget):
             self._refresh_files_pending = True
             self._refresh_files_pending_force = bool(self._refresh_files_pending_force or force)
             return
-        if self._file_scan_thread:
-            try:
-                if self._file_scan_thread.isRunning():
-                    self._refresh_files_pending = True
-                    self._refresh_files_pending_force = bool(self._refresh_files_pending_force or force)
-                    return
-            except RuntimeError:
-                self._file_scan_thread = None
-                self._file_scan_worker = None
+        if self._file_scan_thread is not None:
+            self._refresh_files_pending = True
+            self._refresh_files_pending_force = bool(self._refresh_files_pending_force or force)
+            return
         self._refresh_files_inflight = True
         self._emit_message_refresh_busy()
         self._file_scan_start_ts = time.time()
@@ -17308,6 +18201,7 @@ class MessageViewerTab(QWidget):
             db_path=str(db_path) if db_path else "",
             watch_signature=watch_signature,
             bbs_db_path=str(bbs_library_db_path_from_settings(self.settings)),
+            bbs_settings_snapshot=self.settings.all(),
             legacy_bbs_rules=self.settings.get("varac_bbs_sweeper_rules_v1", []),
             legacy_bbs_locations=self.settings.get("varac_bbs_vault_locations_v1", []),
             legacy_bbs_enabled=self._is_truthy(
@@ -17315,12 +18209,9 @@ class MessageViewerTab(QWidget):
             ),
         )
         self._file_scan_worker.moveToThread(self._file_scan_thread)
-        self._file_scan_thread.started.connect(self._file_scan_worker.run)
-        self._file_scan_worker.finished.connect(self._on_file_scan_finished)
-        self._file_scan_worker.finished.connect(self._file_scan_thread.quit)
-        self._file_scan_worker.finished.connect(self._file_scan_worker.deleteLater)
+        manage_worker_lifetime(self._file_scan_thread, self._file_scan_worker)
+        self._file_scan_worker.finished.connect(self._on_file_scan_finished, Qt.QueuedConnection)
         self._file_scan_thread.finished.connect(self._on_file_scan_thread_finished)
-        self._file_scan_thread.finished.connect(self._file_scan_thread.deleteLater)
         self._file_scan_thread.start()
 
     def _on_file_scan_thread_finished(self) -> None:
@@ -17383,6 +18274,7 @@ class MessageViewerTab(QWidget):
         projection_state = str(projection.get("state", "") or "")
         projection_error = str(projection.get("error", "") or "")
         projection_complete = not projection_error and projection_state in {"", "updated", "cached", "unchanged"}
+        bbs_progress_reported = False
         try:
             with perf_span(
                 "messages.file_scan_finished_handler",
@@ -17404,6 +18296,13 @@ class MessageViewerTab(QWidget):
                     self._scan_dir_mtime_cache = dir_mtimes
                     self._scan_cache_loaded = True
                     self._files_snapshot_fp = None
+                    if (
+                        getattr(self, "_projection_primary_enabled", False)
+                        and getattr(self, "_has_active_view", False)
+                        and any(records.get(origin) for origin in AUTH_VERIFIABLE_ORIGINS)
+                    ):
+                        # The projected Inbox bypasses the legacy row-build verification trigger.
+                        QTimer.singleShot(0, partial(self._start_signature_verification, force=force))
                 if not projection_complete:
                     # Discovery is not an acknowledgement of durable projection.
                     # Retain the comparison baseline so the next scan includes
@@ -17420,17 +18319,37 @@ class MessageViewerTab(QWidget):
                     self._message_check_status_text = "No new messages"
                 self._update_message_check_status()
                 automation_error = str(automation.get("error", "") or "")
-                automation_copied = int(automation.get("copied", 0) or 0)
+                automation_copied = int(automation.get("linked", automation.get("copied", 0)) or 0)
+                if bool(automation.get("more_work", False)):
+                    self._refresh_files_pending = True
+                if bool(getattr(self, "_bbs_automation_requested", False)):
+                    scan_error = automation_error or (projection_error or "Received file update was deferred." if not projection_complete else "")
+                    running = bool(self._refresh_files_pending)
+                    self._bbs_automation_requested = running
+                    bbs_progress_reported = True
+                    self.bbsAutomationProgress.emit({
+                        "running": running,
+                        "status": str(automation.get("status", "") or "Received files checked."),
+                        "error": "" if running else scan_error,
+                    })
+                if int(automation.get("changed", 0) or 0):
+                    self._invalidate_bbs_action_cache()
+                    self._deferred_refresh = True
                 if automation_error:
                     log.warning("MessageViewer: BBS automation failed: %s", automation_error)
                 elif automation_copied:
+                    self._invalidate_bbs_action_cache()
+                    self._deferred_refresh = True
                     log.info(
-                        "MessageViewer: BBS automation copied=%s skipped=%s planned=%s",
+                        "MessageViewer: BBS automation linked=%s skipped=%s planned=%s",
                         automation_copied,
                         int(automation.get("skipped", 0) or 0),
                         int(automation.get("planned", 0) or 0),
                     )
         finally:
+            if bool(getattr(self, "_bbs_automation_requested", False)) and not bbs_progress_reported:
+                self._bbs_automation_requested = False
+                self.bbsAutomationProgress.emit({"running": False, "error": "Could not complete the received file check. Retry when ready."})
             self._refresh_files_inflight = False
             self._last_file_refresh_ts = time.time() if projection_complete else 0.0
             self._emit_message_refresh_busy()
@@ -18324,6 +19243,12 @@ class MessageViewerTab(QWidget):
             self.messages_table.setFocus(Qt.OtherFocusReason)
 
     def apply_theme(self) -> None:
+        if hasattr(self, "watch_filter"):
+            self.watch_filter.apply_theme()
+        if hasattr(self, "saved_searches"):
+            self.saved_searches.apply_theme()
+        if hasattr(self, "content_filters"):
+            self.content_filters.apply_theme()
         theme = resolve_theme(self.settings)
         grid = theme["border"]
         table_style = (
@@ -18376,6 +19301,8 @@ class MessageViewerTab(QWidget):
             int(getattr(self, "_pending_total_count", 0) or 0)
         )
         self._update_messages_mode_ui()
+        if getattr(self, 'intelligence_page', None) is not None:
+            self.intelligence_page.apply_theme(theme)
         if hasattr(self, "compose_setup_help_btn"):
             self.compose_setup_help_btn.setStyleSheet(button_style("secondary", theme))
         if hasattr(self, "compose_status_label"):
@@ -18396,7 +19323,23 @@ class MessageViewerTab(QWidget):
                 context_button.setStyleSheet(button_style("secondary", theme))
 
     def shutdown(self) -> None:
+        # Checkpoint only this view's state at the lifecycle boundary. Never
+        # save the Settings form or unrelated cached configuration here.
+        if not getattr(self, '_is_shutting_down', False) and hasattr(self, 'content_filters'):
+            try:
+                conditions, keywords, mode = self._content_filter_values()
+                self.settings.set('inbox_content_filters_v1', dict(
+                    conditions=list(conditions), keywords=list(keywords), mode=mode,
+                    pending=self.content_filters.pending_text()))
+            except Exception as exc:
+                log.warning('Inbox filter view state could not be retained: %s', exc)
         self._is_shutting_down = True
+        saved_searches = getattr(self, "_saved_search_controller", None)
+        if saved_searches is not None:
+            saved_searches.shutdown()
+        workspace = getattr(self, "intelligence_page", None)
+        if workspace is not None:
+            workspace.shutdown()
         retention_timer = getattr(self, '_ncs_compose_retention_timer', None)
         if retention_timer is not None:
             retention_timer.stop()
@@ -19268,6 +20211,76 @@ class MessageViewerTab(QWidget):
         self._request_projected_message_query(force=force)
         return True
 
+    def _content_filter_values(self):
+        control = getattr(self, 'content_filters', None)
+        return (control.conditions(), control.keywords(), control.keyword_mode()) if control is not None else ((), (), 'any')
+
+    def _on_content_filter_changed(self):
+        if not getattr(self, '_projection_primary_enabled', False):
+            self._leave_ops_traffic_scope()
+            self._close_message_reader_for_scope_change()
+            active = any(MessageViewerTab._content_filter_values(self)[:2])
+            if active and any(getattr(row, 'inbox_content_evidence', None) is None for row in self._message_rows):
+                self._inbox_content_rebuild_pending = True
+                if self._rows_build_thread is not None:
+                    return
+                self._inbox_content_rebuild_pending = False
+                self._rows_build_generation += 1
+                self._rows_build_thread = QThread(self)
+                self._rows_build_worker = _InboxContentRowsWorker(
+                    list(self._message_rows), getattr(self, '_legacy_content_cache', {}),
+                    self._rows_build_generation, self._message_sources_fingerprint(),
+                    dict(self.settings.all()) if hasattr(self.settings, "all") else {})
+                self._rows_build_worker.moveToThread(self._rows_build_thread)
+                manage_worker_lifetime(self._rows_build_thread, self._rows_build_worker)
+                self._rows_build_worker.finished.connect(self._on_rows_build_finished, Qt.QueuedConnection)
+                self._rows_build_thread.finished.connect(self._on_rows_build_thread_finished)
+                self._rows_build_thread.start()
+                return
+        self._inbox_content_rebuild_pending = False
+        self._on_filter_changed()
+
+    def _content_scope_summary(self):
+        conditions, keywords, mode = self._content_filter_values()
+        parts = []
+        if conditions:
+            names = {'red':'Red', 'yellow':'Yellow', 'green':'Green', 'unknown':'Not reported'}
+            parts.append('Reported condition: ' + ' or '.join(names[c] for c in conditions))
+        if keywords:
+            parts.append(('All keywords: ' if mode == 'all' else 'Any keyword: ') + ', '.join(keywords))
+        return ' · '.join(parts)
+
+    def _selected_inbox_watches(self):
+        control = getattr(self, 'watch_filter', None)
+        return control.selection() if control is not None and getattr(self, '_projection_primary_enabled', False) else None
+
+    def _open_inbox_watch_manager(self):
+        callback = getattr(self.window(), 'open_fio_spotter_watch_manager', None)
+        if callable(callback):
+            callback()
+
+    def _current_inbox_query_filter(self, *, now_ts=None) -> InboxQueryFilter:
+        mode = self._current_time_mode() if hasattr(self, "_current_time_mode") else "UTC"
+        timezone_name = str(self.settings.get("timezone", "UTC") or "UTC") if self.settings else "UTC"
+        roots = tuple(str(row.get("path") or "") for row in bbs_file_management_roots(self.settings))
+        return InboxQueryFilter(
+            criteria=self._current_inbox_filter_criteria(now_ts=now_ts if now_ts is not None else time.time()),
+            selected_sources=self._selected_message_sources(),
+            selected_groups=self._expanded_selected_message_groups(),
+            configured_groups=frozenset(self._configured_message_group_names()),
+            bbs_roots=roots,
+            map_context=dict(getattr(self, "_map_context_filter", {}) or {}),
+            intel_status=str(getattr(self, "_intel_status_filter", "") or ""),
+            intel_topic=str(getattr(self, "_intel_topic_filter", "") or ""),
+            traffic_bucket=str(getattr(self, "_traffic_action_filter", "") or ""),
+            traffic_context=getattr(self, "_projected_traffic_context", OperatorTrafficContext()),
+            watch_ids=getattr(self, "_selected_inbox_watches", lambda: None)(),
+            conditions=MessageViewerTab._content_filter_values(self)[0],
+            keywords=MessageViewerTab._content_filter_values(self)[1],
+            keyword_mode=MessageViewerTab._content_filter_values(self)[2],
+            format_received=partial(_query_received_display, mode=mode, timezone_name=timezone_name),
+        )
+
     def _projected_query_parameters(self) -> Dict[str, object]:
         ids = getattr(self, "_ops_traffic_message_ids", None)
         if ids is not None:
@@ -19289,9 +20302,9 @@ class MessageViewerTab(QWidget):
         status = self.status_filter.currentText() if hasattr(self, "status_filter") else ""
         if status not in {"", "Status...", "Action Needed"}:
             if focus == "new":
-                params["statuses"] = (status,) if status.upper() in {"NEW", "UNREAD"} else ("__NONE__",)
+                params["statuses"] = message_status_values(status) if status.upper() in {"NEW", "UNREAD"} else ("__NONE__",)
             else:
-                params["status"] = status
+                params["statuses"] = message_status_values(status)
         # Parent/family selection must be expanded before the bounded indexed
         # query.  Expanding only in the later in-memory predicate loses child
         # group rows before they can be evaluated.
@@ -19326,6 +20339,7 @@ class MessageViewerTab(QWidget):
         if getattr(self, "_is_shutting_down", False) or not self._projection_primary_enabled:
             return
         self._projected_query_request_id += 1
+        self._cleanup_selection_request_id = None
         if bool(getattr(self, "_traffic_navigation_pending", False)):
             self._traffic_loading_request_id = self._projected_query_request_id
         if not self._has_active_view or not self._app_active:
@@ -19337,7 +20351,7 @@ class MessageViewerTab(QWidget):
             self._deferred_refresh = True
             return
         self._begin_inbox_filter_feedback()
-        if self._qt_thread_running(self._projected_query_thread):
+        if self._projected_query_thread is not None:
             self._projected_query_pending = True
             self._projected_query_pending_force = bool(self._projected_query_pending_force or force)
             return
@@ -19357,7 +20371,7 @@ class MessageViewerTab(QWidget):
             self._projected_query_pending = True
             self._deferred_refresh = True
             return
-        if self._qt_thread_running(self._projected_query_thread):
+        if self._projected_query_thread is not None:
             self._projected_query_pending = True
             return
         db_path = self._db_path()
@@ -19376,17 +20390,17 @@ class MessageViewerTab(QWidget):
             request_id=request_id,
             scope_key=scope_key,
             query=self._projected_query_parameters(),
+            bbs_db_path=str(bbs_library_db_path_from_settings(self.settings)),
             traffic_context_inputs=self._traffic_context_inputs(),
             filter_settings=self._projection_filter_settings(),
             selected_groups=tuple(sorted(selected_groups)) if selected_groups is not None else None,
+            view_filter=(self._current_inbox_query_filter()
+                         if getattr(self, "_ops_traffic_message_ids", None) is None else None),
         )
         self._projected_query_worker.moveToThread(self._projected_query_thread)
-        self._projected_query_thread.started.connect(self._projected_query_worker.run)
-        self._projected_query_worker.finished.connect(self._on_projected_message_query_finished)
-        self._projected_query_worker.finished.connect(self._projected_query_thread.quit)
-        self._projected_query_worker.finished.connect(self._projected_query_worker.deleteLater)
+        manage_worker_lifetime(self._projected_query_thread, self._projected_query_worker)
+        self._projected_query_worker.finished.connect(self._on_projected_message_query_finished, Qt.QueuedConnection)
         self._projected_query_thread.finished.connect(self._on_projected_message_query_thread_finished)
-        self._projected_query_thread.finished.connect(self._projected_query_thread.deleteLater)
         self._projected_query_thread.start()
 
     def _on_projected_message_query_finished(self, payload: object) -> None:
@@ -19397,6 +20411,9 @@ class MessageViewerTab(QWidget):
             return
         error = str(data.get("error", "") or "")
         if error:
+            if (data.get("watch_error") and hasattr(self, "watch_filter")
+                    and tuple(data.get("scope_key", ())) == self._projected_scope_key()):
+                self.watch_filter.set_error(data["watch_error"])
             log.warning("MessageViewer: projection query failed: %s", error)
             self._finish_inbox_filter_feedback("Could not apply filters. Previous results retained. Refresh to retry.")
             self._finish_traffic_navigation("Could not load traffic. Refresh to retry.")
@@ -19433,8 +20450,16 @@ class MessageViewerTab(QWidget):
             if isinstance(context, OperatorTrafficContext):
                 self._projected_traffic_context = context
                 self._projected_traffic_context_inputs = data.get("traffic_context_inputs")
+            if data.get('watch_options') is not None and hasattr(self, 'watch_filter'):
+                self.watch_filter.set_options(data['watch_options'], data.get('watch_error', ''))
+            elif data.get('watch_error') and hasattr(self, 'watch_filter'):
+                self.watch_filter.set_options((), data['watch_error'])
             db_rows = data.get("rows", [])
             refs = data.get("refs", {})
+            self._bbs_published_index_cache = {
+                os.path.normcase(os.path.normpath(path)): {f"location:{target}" for target in ids}
+                for path, ids in data.get("bbs_published_targets", {}).items()
+            }
             rows = self._projected_rows_from_mappings(
                 db_rows if isinstance(db_rows, list) else [],
                 refs if isinstance(refs, dict) else {},
@@ -19479,9 +20504,13 @@ class MessageViewerTab(QWidget):
                 self._projected_scope_load_key = tuple(data.get("scope_key", ()) or ())
                 self._projected_total_count = int(data.get("total_count", len(rows)) or 0)
                 self._active_projection_generation = generation
+                self._accepted_inbox_query_filter = data.get("view_filter")
                 self._message_rows = rows
                 with perf_span("messages.apply_filters.projected", settings=self.settings, min_ms=5.0):
                     self._apply_message_filters(refresh_options=False, recover_empty_stale_scope=True)
+                if getattr(self, "_cleanup_selection_request_id", None) == request_id:
+                    self._cleanup_selection_request_id = None
+                    self._select_visible_messages()
             finally:
                 self._projected_table_loading = False
             elapsed_ms = float(data.get("elapsed_ms", 0.0) or 0.0)
@@ -19571,6 +20600,7 @@ class MessageViewerTab(QWidget):
         rows: List[UnifiedMessage] = []
         for db_row in list(db_rows)[:200]:
             try:
+                db_row = dict(db_row)
                 message_id = str(db_row["message_id"] or "")
                 payload = projected_payload_from_row(
                     db_row,
@@ -19586,14 +20616,22 @@ class MessageViewerTab(QWidget):
                     to_call=str(db_row["to_call"] or ""),
                     rcv_ts=received_ts,
                     rcv_display=self._format_rcv_display(received_ts, event_utc),
-                    title=str(db_row["summary"] or db_row["subject"] or payload.body_preview or ""),
+                    title=str(payload.display_summary or db_row["summary"] or db_row["subject"] or payload.body_preview or ""),
                     origin=str(db_row["source_family"] or payload.source_family or "message"),
                     payload=payload,
                     search_text=str(db_row["search_text"] or ""),
                     topics=payload.topics,
                     actionable=bool(db_row["actionable"] or db_row["operator_attention"]),
                     display_type=str(db_row["display_type"] or payload.display_type or ""),
+                    watch_match_ids=tuple(db_row.get("_watch_match_ids") or ()),
+                    watch_match_names=tuple(db_row.get("_watch_match_names") or ()),
+                    inbox_content_evidence=db_row.get("_inbox_content_evidence"),
                 )
+                if payload.source_family in AUTH_VERIFIABLE_ORIGINS:
+                    record = self._file_record_for_message_row(row)
+                    if record is not None and self._is_auth_verifiable_file(record):
+                        state = self._signature_state_for_record(record)
+                        row.auth_state, row.auth_detail, row.auth_trusted = self._derive_auth_ui(state)
                 row.summary = message_summary_from_row(row)
                 rows.append(row)
             except Exception as exc:
@@ -19865,16 +20903,11 @@ class MessageViewerTab(QWidget):
         if self._is_shutting_down:
             return
         source_fp = self._message_sources_fingerprint()
-        if self._rows_build_thread:
-            try:
-                if self._rows_build_thread.isRunning():
-                    if source_fp != getattr(self, "_rows_build_active_fp", None):
-                        self._rows_build_pending = True
-                        self._rows_build_pending_force = bool(self._rows_build_pending_force or force)
-                    return
-            except RuntimeError:
-                self._rows_build_thread = None
-                self._rows_build_worker = None
+        if self._rows_build_thread is not None:
+            if source_fp != getattr(self, "_rows_build_active_fp", None):
+                self._rows_build_pending = True
+                self._rows_build_pending_force = bool(self._rows_build_pending_force or force)
+            return
         snapshot = self._snapshot_for_rows_build()
         self._rows_build_generation += 1
         generation = int(self._rows_build_generation)
@@ -19906,14 +20939,13 @@ class MessageViewerTab(QWidget):
             sitrep_show_raw_duplicates=bool(snapshot.get("sitrep_show_raw_duplicates", False)),
             force=bool(force),
             generation=generation,
+            prepare_content=any(MessageViewerTab._content_filter_values(self)[:2]),
+            content_cache=getattr(self, "_legacy_content_cache", {}),
         )
         self._rows_build_worker.moveToThread(self._rows_build_thread)
-        self._rows_build_thread.started.connect(self._rows_build_worker.run)
-        self._rows_build_worker.finished.connect(self._on_rows_build_finished)
-        self._rows_build_worker.finished.connect(self._rows_build_thread.quit)
-        self._rows_build_worker.finished.connect(self._rows_build_worker.deleteLater)
+        manage_worker_lifetime(self._rows_build_thread, self._rows_build_worker)
+        self._rows_build_worker.finished.connect(self._on_rows_build_finished, Qt.QueuedConnection)
         self._rows_build_thread.finished.connect(self._on_rows_build_thread_finished)
-        self._rows_build_thread.finished.connect(self._rows_build_thread.deleteLater)
         self._rows_build_thread.start()
         self._emit_message_refresh_busy()
 
@@ -19928,6 +20960,8 @@ class MessageViewerTab(QWidget):
             self._rows_build_pending = False
             self._rows_build_pending_force = False
             QTimer.singleShot(250, lambda force=pending_force: self._start_rows_build(force=force))
+        elif getattr(self, '_inbox_content_rebuild_pending', False) and not self._is_shutting_down:
+            QTimer.singleShot(0, self._on_content_filter_changed)
 
     def _on_rows_build_finished(self, payload: object) -> None:
         if self._is_shutting_down:
@@ -19938,6 +20972,17 @@ class MessageViewerTab(QWidget):
         except Exception:
             generation = 0
         if generation and generation != self._rows_build_generation:
+            return
+        self._legacy_content_cache = dict(data.get("content_cache") or {})
+        if data.get('content_only'):
+            if data.get('source_fp') != self._message_sources_fingerprint():
+                self._inbox_content_rebuild_pending = True
+                return
+            if data.get('error'):
+                self.message_scope_label.setText('Content filters could not finish. Refresh to retry; previous results retained.')
+                return
+            self._message_rows = list(data.get('rows') or [])
+            self._apply_message_filters(refresh_options=False)
             return
         rows = data.get("rows", [])
         if not isinstance(rows, list):
@@ -19994,6 +21039,10 @@ class MessageViewerTab(QWidget):
         if self._freeze_messages_table and not bool(data.get("force", False)):
             self._deferred_refresh = True
             return
+        if (not self._projection_primary_enabled and any(MessageViewerTab._content_filter_values(self)[:2])
+                and any(getattr(row, 'inbox_content_evidence', None) is None for row in rows)):
+            self._inbox_content_rebuild_pending = True
+            return
         with perf_span("messages.refresh_filters", settings=self.settings, min_ms=5.0):
             self._refresh_message_filters(rows)
         with perf_span("messages.apply_filters", settings=self.settings, min_ms=5.0):
@@ -20007,7 +21056,7 @@ class MessageViewerTab(QWidget):
         db_path = self._db_path()
         if db_path is None or not rows:
             return
-        if self._qt_thread_running(getattr(self, "_projection_write_thread", None)):
+        if getattr(self, "_projection_write_thread", None) is not None:
             self._projection_write_pending_rows = list(rows)
             return
         self._projection_write_generation += 1
@@ -20021,12 +21070,9 @@ class MessageViewerTab(QWidget):
             force=force,
         )
         self._projection_write_worker.moveToThread(self._projection_write_thread)
-        self._projection_write_thread.started.connect(self._projection_write_worker.run)
-        self._projection_write_worker.finished.connect(self._on_message_projection_write_finished)
-        self._projection_write_worker.finished.connect(self._projection_write_thread.quit)
-        self._projection_write_worker.finished.connect(self._projection_write_worker.deleteLater)
+        manage_worker_lifetime(self._projection_write_thread, self._projection_write_worker)
+        self._projection_write_worker.finished.connect(self._on_message_projection_write_finished, Qt.QueuedConnection)
         self._projection_write_thread.finished.connect(self._on_message_projection_write_thread_finished)
-        self._projection_write_thread.finished.connect(self._projection_write_thread.deleteLater)
         self._projection_write_thread.start()
 
     def _on_message_projection_write_finished(self, payload: object) -> None:
@@ -20099,7 +21145,7 @@ class MessageViewerTab(QWidget):
         db_path = self._db_path()
         if db_path is None:
             return
-        if self._qt_thread_running(getattr(self, "_native_file_projection_thread", None)):
+        if getattr(self, "_native_file_projection_thread", None) is not None:
             self._native_file_projection_pending_records = {str(k or ""): list(v or []) for k, v in (records or {}).items()}
             self._native_file_projection_pending_force = bool(self._native_file_projection_pending_force or force)
             return
@@ -20115,12 +21161,9 @@ class MessageViewerTab(QWidget):
             force=force,
         )
         self._native_file_projection_worker.moveToThread(self._native_file_projection_thread)
-        self._native_file_projection_thread.started.connect(self._native_file_projection_worker.run)
-        self._native_file_projection_worker.finished.connect(self._on_native_file_projection_finished)
-        self._native_file_projection_worker.finished.connect(self._native_file_projection_thread.quit)
-        self._native_file_projection_worker.finished.connect(self._native_file_projection_worker.deleteLater)
+        manage_worker_lifetime(self._native_file_projection_thread, self._native_file_projection_worker)
+        self._native_file_projection_worker.finished.connect(self._on_native_file_projection_finished, Qt.QueuedConnection)
         self._native_file_projection_thread.finished.connect(self._on_native_file_projection_thread_finished)
-        self._native_file_projection_thread.finished.connect(self._native_file_projection_thread.deleteLater)
         self._native_file_projection_thread.start()
 
     def _on_native_file_projection_finished(self, payload: object) -> None:
@@ -20188,11 +21231,11 @@ class MessageViewerTab(QWidget):
 
     def _refresh_message_filters(self, rows: List[UnifiedMessage]) -> None:
         type_vals = sorted({r.msg_type for r in rows if r.msg_type} | {"Subspace file"})
-        status_vals = sorted({r.status for r in rows if r.status})
+        status_vals = list(message_status_choices(r.status for r in rows))
         from_vals = sorted({r.from_call for r in rows if r.from_call})
         to_vals = sorted({r.to_call for r in rows if r.to_call})
         spotter_forms = sorted({t for t in type_vals if normalize_form_code(t)})
-        has_commstat = any((r.origin or "").strip().lower() == "commstat" for r in rows)
+        has_commstat = any(_core_row_matches_type_filter(r, "CommStat") for r in rows)
         has_js8call = any((r.origin or "").strip().lower() == "js8" for r in rows)
         form_types = {
             str(r.msg_type or "").strip()
@@ -20208,14 +21251,9 @@ class MessageViewerTab(QWidget):
         if has_forms:
             grouped_types.update(form_types)
         base_types = sorted([t for t in type_vals if t not in grouped_types])
-        sitrep_subtypes = sorted(
-            {
-                str(getattr(r.payload, "subtype", "") or "").strip().upper()
-                for r in rows
-                if r.msg_type == "SitRep"
-            }
-        )
-        sitrep_subtypes = [s for s in sitrep_subtypes if s]
+        sitrep_subtypes = {
+            subtype for row in rows if (subtype := _core_row_sitrep_subtype(row)) is not None
+        }
         if spotter_forms:
             type_vals = base_types + ["Spotter"]
         else:
@@ -20227,32 +21265,16 @@ class MessageViewerTab(QWidget):
         if has_js8call and "JS8Call" not in type_vals:
             type_vals.append("JS8Call")
         if sitrep_subtypes:
-            if "SitRep" in type_vals:
-                idx = type_vals.index("SitRep") + 1
-            else:
+            if "SitRep" not in type_vals:
                 type_vals.append("SitRep")
-                idx = len(type_vals)
-            sitrep_filters = [subtype_filter_label(s) for s in sitrep_subtypes]
-            type_vals[idx:idx] = sitrep_filters
+            sitrep_filters = {subtype_filter_label(subtype) for subtype in sitrep_subtypes if subtype}
+            type_vals.extend(sitrep_filters.difference(type_vals))
         preferred_order = ["FLMSG/FLAMP", "Spotter", "CommStat", "JS8Call", "VarAC", "SitRep"]
         type_vals = sorted(type_vals, key=lambda value: (preferred_order.index(value) if value in preferred_order else 99, value))
         if any(getattr(r.payload, "flag_state", 0) == 1 or bool(getattr(r, "actionable", False)) for r in rows):
             if "Action Needed" not in status_vals:
                 status_vals.append("Action Needed")
         self._rebuild_excluded_types_menu(type_vals)
-
-        current_type = self.type_filter.currentText() if hasattr(self, "type_filter") else "ALL"
-        current_status = self.status_filter.currentText() if hasattr(self, "status_filter") else "ALL"
-        current_from = self.from_filter.currentText() if hasattr(self, "from_filter") else ""
-        current_to = self.to_filter.currentText() if hasattr(self, "to_filter") else ""
-        if not current_type:
-            current_type = "ALL"
-        if not current_status:
-            current_status = "ALL"
-        if not current_from:
-            current_from = ""
-        if not current_to:
-            current_to = ""
 
         def _sync_combo_options(combo: QComboBox, options: Sequence[str], selected: str) -> bool:
             desired = tuple(str(value) for value in options)
@@ -20273,20 +21295,17 @@ class MessageViewerTab(QWidget):
                 combo.blockSignals(False)
             return True
 
-        type_options = ("MSG Type...", *type_vals)
-        status_options = ("Status...", *status_vals)
-        selected_type = (
-            "MSG Type..."
-            if not self._filters_initialized
-            else current_type if current_type in type_options else type_options[0]
-        )
-        selected_status = (
-            "Status..."
-            if not self._filters_initialized
-            else current_status if current_status in status_options else status_options[0]
-        )
-        selected_from = current_from if current_from in from_vals else ""
-        selected_to = current_to if current_to in to_vals else ""
+        # A filtered or capped page can omit the value that got us there.
+        selected_type = self.type_filter.currentText() or "MSG Type..."
+        selected_status = message_status_label(self.status_filter.currentText()) or "Status..."
+        selected_from = self.from_filter.currentText()
+        selected_to = self.to_filter.currentText()
+        type_options = tuple(dict.fromkeys(("MSG Type...", *type_vals, selected_type)))
+        status_options = tuple(dict.fromkeys(("Status...", *status_vals, selected_status)))
+        if selected_from and selected_from not in from_vals:
+            from_vals.append(selected_from)
+        if selected_to and selected_to not in to_vals:
+            to_vals.append(selected_to)
         changed = _sync_combo_options(self.type_filter, type_options, selected_type)
         changed = _sync_combo_options(self.status_filter, status_options, selected_status) or changed
         changed = _sync_combo_options(self.from_filter, from_vals, selected_from) or changed
@@ -20312,6 +21331,7 @@ class MessageViewerTab(QWidget):
                 self._fit_filter_combo_popup(combo)
                 fit_combo_box_to_contents(combo)
             self._message_filter_fit_signature = fit_signature
+        self._arrange_inbox_advanced_filters()
         self._refresh_workspace_filter_options(rows)
         self._update_excluded_types_button_state()
 
@@ -20521,6 +21541,9 @@ class MessageViewerTab(QWidget):
     def _row_matches_inbox_criteria(self, row: UnifiedMessage, criteria: InboxFilterCriteria) -> bool:
         if criteria.search_query:
             self._ensure_row_search_text(row)
+        if criteria.focus == "bbs" and isinstance(getattr(row, "payload", None), ProjectedMessagePayload):
+            plan = self._current_inbox_query_filter(now_ts=criteria.now_ts)
+            return replace(plan, criteria=criteria).matches_row(row)
         if criteria.focus == "bbs":
             payload = getattr(row, "payload", None)
             if not isinstance(payload, FileRecord) or not self._bbs_file_management_context_for_record(payload):
@@ -20550,13 +21573,17 @@ class MessageViewerTab(QWidget):
             self._update_clear_filters_style()
             self._update_mark_all_read_style()
             return
-        now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        accepted = getattr(self, "_accepted_inbox_query_filter", None)
+        now_ts = (accepted.criteria.now_ts if isinstance(accepted, InboxQueryFilter)
+                  and self._projected_scope_key() == getattr(self, "_projected_scope_load_key", None)
+                  else datetime.datetime.now(datetime.timezone.utc).timestamp())
         criteria = self._current_inbox_filter_criteria(now_ts=now_ts)
         type_sel = criteria.type_sel
         selected_sources = self._selected_message_sources()
         selected_groups = self._expanded_selected_message_groups()
         configured_groups = self._configured_message_group_names()
 
+        selected_watches = getattr(self, "_selected_inbox_watches", lambda: None)()
         filtered = []
         intel_base_rows = []
         traffic_base_rows = []
@@ -20564,10 +21591,25 @@ class MessageViewerTab(QWidget):
         criteria_pass_count = 0
         map_context_pass_count = 0
         intel_pass_count = 0
+        content_conditions, content_keywords, content_mode = MessageViewerTab._content_filter_values(self)
         for row in rows:
+            evidence = getattr(row, 'inbox_content_evidence', None) or getattr(row.payload, 'inbox_content_evidence', None)
+            if not matches_content_filters(evidence, content_conditions, content_keywords, content_mode):
+                continue
+            if selected_watches is not None:
+                ids = getattr(row, 'watch_match_ids', ())
+                if not ids or (selected_watches and set(selected_watches).isdisjoint(ids)):
+                    continue
+            # The BBS source chip also covers managed VarAC receive/send files.
+            # Their transport identity stays VarAC; cached-root eligibility is
+            # checked by the shared criteria below, before displaying the row.
+            row_sources = selected_sources
+            if (criteria.focus == "bbs" and isinstance(getattr(row, "payload", None), ProjectedMessagePayload)
+                    and row_sources is not None and "bbs" in row_sources):
+                row_sources = None
             if not _core_row_matches_workspace_scope(
                 row,
-                selected_sources=selected_sources,
+                selected_sources=row_sources,
                 selected_groups=selected_groups,
                 configured_groups=configured_groups,
             ):
@@ -20587,47 +21629,6 @@ class MessageViewerTab(QWidget):
             if not self._row_matches_traffic_action_filter(row):
                 continue
             filtered.append(row)
-        if (
-            recover_empty_stale_scope
-            and not filtered
-            and rows
-            and self._recover_empty_message_filter_state(rows, criteria, selected_sources, selected_groups)
-        ):
-            refresh_options = True  # Recovery changed the selections/options.
-            criteria = self._current_inbox_filter_criteria(now_ts=now_ts)
-            type_sel = criteria.type_sel
-            selected_sources = self._selected_message_sources()
-            selected_groups = self._expanded_selected_message_groups()
-            configured_groups = self._configured_message_group_names()
-            workspace_pass_count = 0
-            criteria_pass_count = 0
-            map_context_pass_count = 0
-            intel_pass_count = 0
-            intel_base_rows = []
-            traffic_base_rows = []
-            for row in rows:
-                if not _core_row_matches_workspace_scope(
-                    row,
-                    selected_sources=selected_sources,
-                    selected_groups=selected_groups,
-                    configured_groups=configured_groups,
-                ):
-                    continue
-                workspace_pass_count += 1
-                if not self._row_matches_inbox_criteria(row, criteria):
-                    continue
-                criteria_pass_count += 1
-                if not self._row_matches_map_context_filter(row):
-                    continue
-                map_context_pass_count += 1
-                intel_base_rows.append(row)
-                if not self._row_matches_intel_filter(row):
-                    continue
-                intel_pass_count += 1
-                traffic_base_rows.append(row)
-                if not self._row_matches_traffic_action_filter(row):
-                    continue
-                filtered.append(row)
         self._set_message_table_display_profile(self._message_display_profile_for_current_view(type_sel))
         if (
             type_sel == "BBS"
@@ -20642,6 +21643,11 @@ class MessageViewerTab(QWidget):
         else:
             self._refresh_inbox_focus_unread_counts(rows, now_ts=now_ts)
         self._render_messages_table(filtered)
+        hint = getattr(self, 'content_result_hint', None)
+        if hint is not None:
+            active = bool(content_conditions or content_keywords)
+            hint.setText('No matches. Try Any keyword, remove a keyword, or broaden a filter. Your selections are retained.')
+            hint.setVisible(active and not filtered)
         self._refresh_intel_filter_bar(intel_base_rows)
         self._refresh_traffic_action_summary(traffic_base_rows)
         self._update_clear_filters_style()
@@ -20687,73 +21693,6 @@ class MessageViewerTab(QWidget):
             criteria.search_query or "ALL",
             getattr(self, "_map_context_filter", {}) or {},
         )
-
-    def _recover_empty_message_filter_state(
-        self,
-        rows: List[UnifiedMessage],
-        criteria: InboxFilterCriteria,
-        selected_sources: Optional[Set[str]],
-        selected_groups: Optional[Set[str]],
-    ) -> bool:
-        if not rows:
-            return False
-        configured_groups = self._configured_message_group_names()
-
-        def matches_without_source(row: UnifiedMessage) -> bool:
-            if selected_groups is not None and (
-                _core_message_group_value(row, configured_groups=configured_groups) not in selected_groups
-            ):
-                return False
-            if not self._row_matches_inbox_criteria(row, criteria):
-                return False
-            return self._row_matches_map_context_filter(row)
-
-        def matches_without_group(row: UnifiedMessage) -> bool:
-            if not _core_row_matches_source_filter(row, selected_sources):
-                return False
-            if not self._row_matches_inbox_criteria(row, criteria):
-                return False
-            return self._row_matches_map_context_filter(row)
-
-        stale_source_filter = selected_sources is not None and not any(
-            _core_row_matches_source_filter(row, selected_sources) for row in rows
-        )
-        stale_group_filter = selected_groups is not None and not any(
-            _core_message_group_value(row, configured_groups=configured_groups) in selected_groups
-            for row in rows
-        )
-        blocking_source_filter = selected_sources is not None and any(matches_without_source(row) for row in rows)
-        blocking_group_filter = selected_groups is not None and any(matches_without_group(row) for row in rows)
-        stale_source_filter = bool(stale_source_filter or blocking_source_filter)
-        stale_group_filter = bool(stale_group_filter or blocking_group_filter)
-        if not stale_source_filter and not stale_group_filter:
-            return False
-        if stale_source_filter and hasattr(self, "source_filter"):
-            self._select_all_dropdown_values(self.source_filter)
-        if stale_group_filter and hasattr(self, "operating_group_filter"):
-            self._select_all_dropdown_values(self.operating_group_filter)
-        log.warning(
-            "MESSAGES|recovered_empty_filter_state loaded=%d focus=%s stale_sources=%s stale_groups=%s",
-            len(rows),
-            criteria.focus,
-            bool(stale_source_filter),
-            bool(stale_group_filter),
-        )
-        return True
-
-    @staticmethod
-    def _select_all_dropdown_values(widget: object) -> None:
-        values = [value for value, _label in getattr(widget, "_options", []) or [] if str(value or "").strip()]
-        if not values:
-            return
-        try:
-            widget.blockSignals(True)
-            widget.set_selected_values(values)
-        finally:
-            try:
-                widget.blockSignals(False)
-            except Exception:
-                pass
 
     def _rows_for_group_filter_options(self, rows: List[UnifiedMessage]) -> List[UnifiedMessage]:
         now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
@@ -20993,19 +21932,29 @@ class MessageViewerTab(QWidget):
         if self._show_all_message_groups_enabled() and not group_option_rows and self._message_rows:
             group_option_rows = self._message_rows
         if hasattr(self, "operating_group_filter"):
-            commstat_state = self._commstat_group_state()
-            group_sources = self._message_group_source_map(group_option_rows)
-            selected_groups, select_all_when_empty = _core_message_group_rebuild_selection(
-                group_sources,
-                current_selected=self.operating_group_filter.selected_values(),
-                current_all_selected=self.operating_group_filter.all_selected(),
-                fio_configured_groups=self._configured_message_group_names(),
-                commstat_active_groups=self._message_group_candidate_set(commstat_state.active_groups),
-                commstat_configured_groups=self._message_group_candidate_set(commstat_state.configured_groups),
-                show_all_groups=self._show_all_message_groups_enabled(),
-            )
-            sections = self._message_group_option_sections_from_sources(group_sources)
             group_filter = self.operating_group_filter
+            group_sources = self._message_group_source_map(group_option_rows)
+            sections = self._message_group_option_sections_from_sources(group_sources)
+            current_group_options = tuple((str(value), str(label)) for value, label in group_filter._options)
+            current_group_sections = tuple(
+                (str(section or ""), tuple(str(value) for value in values))
+                for section, values in getattr(group_filter, "_sections", [])
+            )
+            exact_groups = getattr(self, "_saved_search_groups", None)
+            selected_groups = (sorted(exact_groups) if exact_groups is not None else
+                               None if group_filter.all_selected() else sorted(group_filter.selected_values()))
+            if selected_groups is not None:
+                # Retain both checked and unchecked options. A page containing
+                # only checked groups would otherwise turn the selection into All.
+                section_options = {section: list(options) for section, options in sections}
+                known_group_labels = dict(current_group_options)
+                discovered_groups = {value for _section, options in sections for value, _label in options}
+                for section, values in current_group_sections:
+                    for value in values:
+                        if value not in discovered_groups:
+                            section_options.setdefault(section, []).append((value, known_group_labels[value]))
+                            discovered_groups.add(value)
+                sections = list(section_options.items())
             seen_group_values: set[str] = set()
             normalized_group_sections: list[tuple[str, tuple[tuple[str, str], ...]]] = []
             for section, options in sections:
@@ -21026,29 +21975,26 @@ class MessageViewerTab(QWidget):
                 if selected_groups is None
                 else {str(value) for value in selected_groups} & group_option_values
             )
-            if selected_groups is not None and select_all_when_empty and not desired_group_selection:
-                desired_group_selection = set(group_option_values)
             expected_group_sections = tuple(
                 (section, tuple(value for value, _label in options))
                 for section, options in section_key
             )
             if (
-                expected_group_sections != tuple(
-                    (str(section or ""), tuple(str(value) for value in values))
-                    for section, values in getattr(group_filter, "_sections", [])
-                )
-                or tuple((str(value), str(label)) for value, label in getattr(group_filter, "_options", []))
-                != tuple(item for _section, options in section_key for item in options)
+                expected_group_sections != current_group_sections
+                or current_group_options != tuple(item for _section, options in section_key for item in options)
                 or desired_group_selection != group_filter.selected_values()
             ):
                 group_filter.set_grouped_options(
                     sections,
                     selected_values=selected_groups,
-                    select_all_when_empty=select_all_when_empty,
+                    select_all_when_empty=selected_groups is None,
                 )
         if hasattr(self, "source_filter"):
             selected_sources = None
-            if not self.source_filter.all_selected():
+            exact_sources = getattr(self, "_saved_search_sources", None)
+            if exact_sources is not None:
+                selected_sources = sorted(exact_sources)
+            elif not self.source_filter.all_selected():
                 # Preserve a live pre-normalization selection across the
                 # operator-facing SitRep -> Spotter vocabulary migration.
                 selected_sources = sorted({
@@ -21058,6 +22004,15 @@ class MessageViewerTab(QWidget):
                 })
             options = self._message_source_options(rows)
             source_filter = self.source_filter
+            current_options = tuple((str(value), str(label)) for value, label in source_filter._options)
+            if selected_sources is not None:
+                focus_sources = set(self._source_values_for_inbox_focus(getattr(self, "_inbox_focus", "all")))
+                for value, label in current_options:
+                    value = normalize_message_source_family(value)
+                    if not focus_sources or value in focus_sources:
+                        options.append((value, label))
+            for value in exact_sources or ():
+                options.append((value, value + " (saved selection)"))
             seen_source_values: set[str] = set()
             normalized_source_options: list[tuple[str, str]] = []
             for value, label in options:
@@ -21068,7 +22023,6 @@ class MessageViewerTab(QWidget):
                 seen_source_values.add(clean_value)
                 normalized_source_options.append((clean_value, clean_label))
             normalized_options = tuple(normalized_source_options)
-            current_options = tuple((str(value), str(label)) for value, label in getattr(source_filter, "_options", []))
             desired_selection = (
                 {value for value, _label in normalized_options}
                 if selected_sources is None
@@ -21235,6 +22189,9 @@ class MessageViewerTab(QWidget):
         return _core_message_group_value(row, configured_groups=self._configured_message_group_names())
 
     def _selected_message_sources(self) -> Optional[Set[str]]:
+        exact = getattr(self, "_saved_search_sources", None)
+        if exact is not None:
+            return set(exact)
         if hasattr(self, "source_filter"):
             if self.source_filter.all_selected():
                 return None
@@ -21255,6 +22212,9 @@ class MessageViewerTab(QWidget):
         return True
 
     def _selected_message_groups(self) -> Optional[Set[str]]:
+        exact = getattr(self, "_saved_search_groups", None)
+        if exact is not None:
+            return set(exact)
         if hasattr(self, "operating_group_filter"):
             if self.operating_group_filter.all_selected():
                 return None
@@ -21298,49 +22258,7 @@ class MessageViewerTab(QWidget):
         return _core_row_matches_inbox_focus(row, focus)
 
     def _row_matches_map_context_filter(self, row: UnifiedMessage) -> bool:
-        context = getattr(self, "_map_context_filter", {}) or {}
-        if not isinstance(context, dict):
-            return True
-        state_filter = str(context.get("state_filter") or "").strip().upper()
-        grid_filter = str(context.get("grid_filter") or "").strip().upper()
-        fema_region_filter = str(context.get("fema_region_filter") or "").strip().upper()
-        if state_filter or fema_region_filter:
-            row_state = self._map_context_row_state(row)
-            if state_filter and row_state != state_filter:
-                return False
-            if fema_region_filter and STATE_TO_FEMA_REGION.get(row_state, "") != fema_region_filter:
-                return False
-        if grid_filter:
-            summary = self._message_summary_for_row(row)
-            row_grid = str(getattr(summary.map_hint, "grid_square", "") or "").strip().upper()
-            if row_grid:
-                if not row_grid.startswith(grid_filter):
-                    return False
-            else:
-                self._ensure_row_search_text(row)
-                if grid_filter not in str(row.search_text or "").upper():
-                    return False
-        if not context.get("concern_only"):
-            return True
-        payload = getattr(row, "payload", None)
-        status_values = [
-            getattr(row, "status", ""),
-            getattr(payload, "status_label", ""),
-            getattr(payload, "alert_color", ""),
-            getattr(payload, "overall_status", ""),
-        ]
-        status_text = " ".join(str(value or "").strip().lower() for value in status_values if str(value or "").strip())
-        if any(term in status_text for term in ("red", "yellow", "orange", "caution", "degraded", "warning", "watch")):
-            return True
-        if any(term in status_text for term in ("green", "normal", "functioning", "all clear")):
-            return False
-        self._ensure_row_search_text(row)
-        haystack = str(row.search_text or "").lower()
-        if any(term in haystack for term in (" red", " yellow", " orange", " caution", "degraded", "warning", "outage", "down")):
-            return True
-        if any(term in haystack for term in (" green", "normal", "functioning", "all clear")):
-            return False
-        return True
+        return row_matches_map_context(row, getattr(self, "_map_context_filter", {}) or {})
 
     @staticmethod
     def _map_context_row_state(row: UnifiedMessage) -> str:
@@ -21419,6 +22337,8 @@ class MessageViewerTab(QWidget):
         return False
 
     def _requires_full_refresh_after_read(self) -> bool:
+        if getattr(self, "_selected_inbox_watches", lambda: None)() is not None:
+            return True
         status_sel = self.status_filter.currentText() if hasattr(self, "status_filter") else "Status..."
         if status_sel not in ("", "Status..."):
             return True
@@ -21435,6 +22355,11 @@ class MessageViewerTab(QWidget):
         return self._filters_active()
 
     def _apply_message_filters_preserve_scroll(self) -> None:
+        if (getattr(self, "_projection_primary_enabled", False)
+                and not getattr(self, "_projected_table_loading", False)
+                and getattr(self, "_ops_traffic_message_ids", None) is None
+                and self._reload_projected_messages_for_scope_change()):
+            return
         if not hasattr(self, "messages_table"):
             self._apply_message_filters()
             return
@@ -21471,7 +22396,11 @@ class MessageViewerTab(QWidget):
                     updated = True
         if not updated:
             return
-        if self._requires_full_refresh_after_read():
+        if (getattr(self, "_projection_primary_enabled", False)
+                and self._selected_inbox_watches() is not None
+                and getattr(self, "_ops_traffic_message_ids", None) is None):
+            self._request_projected_message_query(force=True, delay_ms=0)
+        elif self._requires_full_refresh_after_read():
             self._refresh_message_filters(self._message_rows)
             self._apply_message_filters_preserve_scroll()
         else:
@@ -21492,18 +22421,26 @@ class MessageViewerTab(QWidget):
         for key, _label, _tip in self._inbox_focus_options():
             if key in {"all", "new"}:
                 continue
-            if _core_row_matches_inbox_focus(row, key):
+            if key == "bbs" and isinstance(getattr(row, "payload", None), ProjectedMessagePayload):
+                plan = getattr(self, "_accepted_inbox_query_filter", None)
+                if isinstance(plan, InboxQueryFilter) and plan._in_bbs_roots(row.payload.external_refs):
+                    matched.add(key)
+            elif _core_row_matches_inbox_focus(row, key):
                 matched.add(key)
         for key in matched:
             counts[key] = max(0, int(counts.get(key, 0) or 0) - 1)
         self._sync_inbox_focus_buttons()
 
     def _clear_filters(self) -> None:
+        had_saved_constraint = any(getattr(self, "_saved_search_" + key, None) is not None
+                                   for key in ("sources", "groups"))
+        self._saved_search_sources = self._saved_search_groups = None
         left_ops_scope = self._leave_ops_traffic_scope()
         self._close_message_reader_for_scope_change()
         self._unfreeze_table()
         if (
-            self.type_filter.currentText() in ("", "MSG Type...")
+            not had_saved_constraint
+            and self.type_filter.currentText() in ("", "MSG Type...")
             and self.status_filter.currentText() in ("", "Status...")
             and self.from_filter.currentText() in ("",)
             and self.to_filter.currentText() in ("",)
@@ -21512,10 +22449,13 @@ class MessageViewerTab(QWidget):
             and not getattr(self, "_intel_status_filter", "")
             and not getattr(self, "_intel_topic_filter", "")
             and not getattr(self, "_traffic_action_filter", "")
+            and getattr(self, "_selected_inbox_watches", lambda: None)() is None
             and not (getattr(self, "_map_context_filter", {}) or {})
             and _core_age_filter_bounds(self.received_filter.currentData())
             == _core_age_filter_bounds(DEFAULT_RECEIVED_FILTER_SECONDS)
             and not self.rcv_search.text().strip()
+            and not any(MessageViewerTab._content_filter_values(self)[:2])
+            and not (getattr(self, "content_filters", None) and self.content_filters.pending_text())
         ):
             if left_ops_scope:
                 self._load_projected_messages_into_table()
@@ -21533,6 +22473,10 @@ class MessageViewerTab(QWidget):
         self._intel_status_filter = ""
         self._intel_topic_filter = ""
         self._traffic_action_filter = ""
+        if hasattr(self, 'watch_filter'):
+            self.watch_filter.blockSignals(True)
+            self.watch_filter.set_selection(None)
+            self.watch_filter.blockSignals(False)
         if hasattr(self, "traffic_action_summary"):
             self.traffic_action_summary.set_active_bucket("")
         self._sync_inbox_focus_buttons()
@@ -21543,6 +22487,8 @@ class MessageViewerTab(QWidget):
         self.from_filter.setCurrentText("")
         self.to_filter.setCurrentText("")
         self.rcv_search.clear()
+        if hasattr(self, "content_filters"):
+            self.content_filters.set_filters()
         if hasattr(self, "source_filter"):
             self._sync_source_filter_for_inbox_focus(getattr(self, "_inbox_focus", "all"))
         if hasattr(self, "operating_group_filter"):
@@ -21561,7 +22507,8 @@ class MessageViewerTab(QWidget):
             self.show_all_message_groups_chk.blockSignals(False)
             self._update_show_all_message_groups_style()
         self._refresh_basic_filter_button_texts()
-        if left_ops_scope and self._load_projected_messages_into_table():
+        self._arrange_inbox_advanced_filters()
+        if self._projection_primary_enabled and self._load_projected_messages_into_table():
             return
         self._apply_message_filters()
 
@@ -21573,6 +22520,10 @@ class MessageViewerTab(QWidget):
     def _on_show_all_message_groups_changed(self, *_args) -> None:
         self._close_message_reader_for_scope_change()
         self._update_show_all_message_groups_style()
+        if getattr(self, "_saved_search_groups", None) is not None:
+            self._refresh_workspace_filter_options(self._message_rows)
+            self._on_filter_changed()
+            return
         if hasattr(self, "operating_group_filter"):
             commstat_state = self._commstat_group_state()
             group_sources = self._message_group_source_map(self._message_rows)
@@ -21642,8 +22593,14 @@ class MessageViewerTab(QWidget):
                     source_filter.setToolTip(f"Sources: {source_filter.option_label(only)}")
             except Exception:
                 pass
+        controller = getattr(self, "_saved_search_controller", None)
+        if controller is not None:
+            controller.decorate_constraints()
 
     def _on_filter_changed(self) -> None:
+        controller = getattr(self, "_saved_search_controller", None)
+        if controller is not None:
+            controller.changed(self.sender())
         left_ops_scope = False
         if not getattr(self, "_projected_table_loading", False):
             left_ops_scope = self._leave_ops_traffic_scope()
@@ -21837,6 +22794,12 @@ class MessageViewerTab(QWidget):
             from_sel=self.from_filter.currentText() if hasattr(self, "from_filter") else "",
             to_sel=self.to_filter.currentText() if hasattr(self, "to_filter") else "",
         )
+        watch = getattr(self, 'watch_filter', None)
+        if watch is not None and watch.selection() is not None:
+            summary += '; ' + watch.text()
+        content = MessageViewerTab._content_scope_summary(self)
+        if content:
+            summary += "; " + content
         context = getattr(self, "_map_context_filter", {}) or {}
         intel_parts = []
         if getattr(self, "_intel_status_filter", ""):
@@ -22260,6 +23223,9 @@ class MessageViewerTab(QWidget):
                     payload.read_state = "read"
                 if prev != "READ":
                     changed += 1
+        if (changed and projected_rows and self._selected_inbox_watches() is not None
+                and getattr(self, "_ops_traffic_message_ids", None) is None):
+            self._request_projected_message_query(force=True, delay_ms=0)
         return changed
 
     def _mark_js8_rows_read_bulk(self, msgs: List[JS8Message], read_ts: float) -> None:
@@ -22730,6 +23696,8 @@ class MessageViewerTab(QWidget):
         for combo in (self.type_filter, self.status_filter, self.from_filter, self.to_filter):
             if combo is None:
                 continue
+            if combo.property("fio_no_auto_fit"):
+                continue
             try:
                 needed = int(combo.fontMetrics().horizontalAdvance("Status...") + 52)
             except Exception:
@@ -22842,10 +23810,12 @@ class MessageViewerTab(QWidget):
             or bool(getattr(self, "_intel_status_filter", ""))
             or bool(getattr(self, "_intel_topic_filter", ""))
             or bool(getattr(self, "_traffic_action_filter", ""))
+            or getattr(self, "_selected_inbox_watches", lambda: None)() is not None
             or _core_age_filter_bounds(self.received_filter.currentData())
             != _core_age_filter_bounds(DEFAULT_RECEIVED_FILTER_SECONDS)
             or bool(getattr(self, "_map_context_filter", {}) or {})
             or bool(self.rcv_search.text().strip())
+            or any(MessageViewerTab._content_filter_values(self)[:2])
         )
 
     def _update_clear_filters_style(self) -> None:
@@ -22984,7 +23954,7 @@ class MessageViewerTab(QWidget):
                 if col == 2:
                     return row.display_type or row.msg_type or ""
                 if col == 3:
-                    return row.status or ""
+                    return message_status_label(row.status)
                 if col == 4:
                     return row.from_call or ""
                 if col == 5:
@@ -22995,7 +23965,7 @@ class MessageViewerTab(QWidget):
             if col == 1:
                 return message_row_source_label(row)
             if col == 2:
-                return row.status or ""
+                return message_status_label(row.status)
             if col == 3:
                 return row.from_call or ""
             if col == 4:
@@ -23335,6 +24305,16 @@ class MessageViewerTab(QWidget):
     def _sync_reader_context_actions(self, row: UnifiedMessage | None) -> None:
         """Update source-neutral reader actions from the retained row only."""
 
+        metadata = dict(getattr(getattr(row, 'payload', None), 'entities', {}) or {}).get('local_ncs', {})
+        try:
+            identity = int(metadata.get('report_id') or 0) if isinstance(metadata, dict) and is_local_ncs_report(getattr(row, 'payload', None), source_family=getattr(row, 'origin', '')) else 0
+        except (TypeError, ValueError, OverflowError):
+            identity = 0
+        self._reader_local_ncs_report_id = max(0, identity)
+        for name in ('reader_local_ncs_btn', 'reader_local_intel_btn'):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.setVisible(bool(self._reader_local_ncs_report_id))
         summary = self._reader_summary(row)
         forward_source = self._manual_forward_source_for_row(row)
         self._reader_forward_source = forward_source
@@ -23396,6 +24376,16 @@ class MessageViewerTab(QWidget):
         if watch_ready:
             self.reader_watch_btn.setToolTip("Stage an unsaved shared watch from this message for review.")
         self._reflow_reader_context_actions()
+
+    def _open_local_ncs_source(self) -> None:
+        report_id = getattr(self, '_reader_local_ncs_report_id', 0)
+        if report_id:
+            self.localNcsReportRequested.emit(report_id)
+
+    def _open_local_ncs_intelligence(self) -> None:
+        host = self.window()
+        if hasattr(host, 'open_messages_section'):
+            host.open_messages_section('intelligence')
 
     def _open_reader_map(self) -> None:
         summary = self._reader_summary(self._reader_current_row())
@@ -23824,6 +24814,13 @@ class MessageViewerTab(QWidget):
         self.type_filter.setCurrentText(label)
 
     def _render_message_content(self, row: UnifiedMessage) -> None:
+        evidence = getattr(row, "inbox_content_evidence", None) or getattr(row.payload, "inbox_content_evidence", None)
+        label = getattr(self, "reader_condition_label", None)
+        if label is not None:
+            resolved = evidence.conditions[0].title() if evidence and evidence.conditions else 'Not reported'
+            detail = ' · '.join(evidence.evidence) if evidence else ''
+            label.setText(('Status: ' + resolved + (' · ' + detail if detail else '')) if evidence else '')
+            label.setVisible(evidence is not None)
         with perf_span(
             "messages.view_message",
             settings=self.settings,
@@ -23977,6 +24974,17 @@ class MessageViewerTab(QWidget):
                 if receipt is not None
                 else (msg.body_preview or msg.summary or msg.subject or "--")
             )
+            local_metadata = (msg.entities or {}).get('local_ncs', {})
+            if local_metadata:
+                retained = (msg.intelligence or {}).get('items_v1', {})
+                message_text = str(retained.get('text') or message_text)
+                if is_local_ncs_report(msg):
+                    from freqinout.gui.local_ncs_reader import LocalNcsReader
+                    controller = getattr(self, '_local_ncs_reader', None)
+                    if controller is None:
+                        controller = self._local_ncs_reader = LocalNcsReader(self)
+                    full_text = controller.text(msg)
+                    message_text = full_text if full_text is not None else 'Loading full local report…'
             destination = msg.to_call or msg.report_group or msg.group
             route = " -> ".join(part for part in (msg.from_call, destination) if part) or "Message"
             event_ts = float(msg.event_ts or msg.received_ts or 0.0)
@@ -23985,20 +24993,31 @@ class MessageViewerTab(QWidget):
                 route,
             ]
             self._append_text_body(lines, "Message", message_text)
+            if local_metadata:
+                self._append_detail_section(lines, "Local NCS report", (
+                    ("Recorded priority", local_metadata.get('priority', 'INFO')),
+                    ("Reported condition", local_metadata.get('reported_condition') or 'Not reported'),
+                    ("Confirmation", local_metadata.get('confirmed_state') or 'Unconfirmed'),
+                    ("Affected area", ' · '.join(v for v in (local_metadata.get('affected_area'), local_metadata.get('affected_state')) if v) or 'Not reported'),
+                    ("Net/session", local_metadata.get('net_name') or local_metadata.get('net_session_id') or 'Not recorded'),
+                    ("Source", local_metadata.get('source_kind') or 'Not recorded'),
+                    ("Recorded time", msg.received_utc),
+                    ("Event time", 'Not recorded'),
+                ))
             self._append_detail_section(
                 lines,
                 "Key Fields",
                 (
                     ("Source", source_label),
                     ("Kind", kind_label),
-                    ("Status", msg.status),
+                    ("Status", message_status_label(msg.status)),
                     ("Age", age),
                     ("From", msg.from_call),
                     ("To", destination),
                     ("Group", msg.report_group or msg.group),
                     ("Severity", msg.severity),
                     ("State/Grid", " / ".join(part for part in (msg.state_code, msg.grid) if part)),
-                    ("Event time", msg.event_utc or msg.received_utc),
+                    ("Event time", (msg.event_utc or "Not recorded") if local_metadata else (msg.event_utc or msg.received_utc)),
                 ),
             )
             topics = ", ".join(msg.topics)
@@ -24023,7 +25042,7 @@ class MessageViewerTab(QWidget):
                 provenance_lines.extend(ref_lines)
             if provenance_lines:
                 self._append_text_body(lines, "Technical provenance", "\n".join(provenance_lines))
-            chips = " · ".join(part for part in (source_label, kind_label, msg.status, age) if part)
+            chips = " · ".join(part for part in (source_label, kind_label, message_status_label(msg.status), age) if part)
             self.info_label.setText(f"{route}  |  {chips}" if chips else route)
             self.viewer.setAcceptRichText(False)
             self.viewer.setPlainText("\n".join(lines))
@@ -24606,10 +25625,13 @@ class MessageViewerTab(QWidget):
         prec_mapping = {"R": "Routine", "P": "Priority", "I": "Immediate", "F": "Flash"}
         parsed = MessageViewerTab._parse_form_fields(text, field_titles, {"Prec": prec_mapping})
         if not any(v.strip() for v in parsed.values()):
-            msg = MessageViewerTab._match_field(text, r":mg:\s*(.*)$")
+            msg = MessageViewerTab._match_field(text, r":mg:(?:\d+[ \t]+)?\s*(.*)$")
             if msg:
                 msg = msg.replace("\\n\\n", "\n\n").replace("\\n", "\n")
-            from_call = MessageViewerTab._extract_hdr_call(text, ":hdr_fm:")
+            from_call = (
+                MessageViewerTab._extract_hdr_call(text, ":hdr_fm:")
+                or MessageViewerTab._extract_hdr_call(text, ":hdr_ed:")
+            )
             fallback = {"From": from_call, "Message": msg or ""}
             return MessageViewerTab._format_fields_table(fallback, "Message")
         if "Message" in parsed:
@@ -24748,12 +25770,24 @@ class MessageViewerTab(QWidget):
         self._unfreeze_table()
         self._populate_messages_table(force=True)
 
-    def _archive_file_record(self, rec: FileRecord) -> None:
+    def _archive_file_record(self, rec: FileRecord, *, _legacy_checked=False, _expected_identity='', _expected_hash='') -> None:
         if not rec:
+            return
+        if getattr(self, '_bbs_manual_archive_busy', False):
             return
         bbs_context = self._bbs_file_management_context_for_record(rec)
         if not bbs_context:
             return
+        if self._is_truthy(self.settings.get('varac_bbs_vault_enabled', False), False):
+            self._open_managed_bbs_archive_review(rec)
+            return
+        if not _legacy_checked:
+            from freqinout.gui.bbs_file_review import start_legacy_archive
+            self._bbs_manual_archive_busy = True
+            start_legacy_archive(bbs_library_db_path_from_settings(self.settings),
+                dict(probe=True, source=str(rec.path), origin=rec.origin, size=rec.size, mtime=rec.mtime),
+                self._on_bbs_archive_route_finished)
+            return True
         if self._is_bbs_archive_record(rec):
             QMessageBox.information(self, "Archive BBS File", "This file is already in the BBS Archive.")
             return
@@ -24789,28 +25823,70 @@ class MessageViewerTab(QWidget):
         resp = QMessageBox.question(self, "Archive BBS File", details, QMessageBox.Yes | QMessageBox.No)
         if resp != QMessageBox.Yes:
             return
-        result = archive_bbs_file(
-            rec.path,
-            archive_dir=archive_dir,
-            source_root=source_root,
-            archive_context=archive_context,
-        )
+        from freqinout.gui.bbs_file_review import start_legacy_archive
+        self._bbs_manual_archive_busy = True
+        start_legacy_archive(bbs_library_db_path_from_settings(self.settings),
+            dict(source=str(rec.path), origin=rec.origin, size=rec.size, mtime=rec.mtime,
+                 archive_dir=str(archive_dir), source_root=source_root, archive_context=archive_context,
+                 expected_identity=_expected_identity, expected_hash=_expected_hash),
+            self._on_bbs_manual_archive_finished)
+        return True
+
+    def _open_managed_bbs_archive_review(self, rec):
+        from freqinout.gui.bbs_file_review import BbsFileReviewDialog
+        previous = getattr(self, '_bbs_file_action_review', None)
+        if previous is not None:
+            previous.retarget(str(rec.path))
+            previous.raise_()
+            previous.activateWindow()
+            return
+        dialog = BbsFileReviewDialog(bbs_library_db_path_from_settings(self.settings), self,
+            initial_source_path=str(rec.path))
+        self._bbs_file_action_review = dialog
+        dialog.finished.connect(lambda: setattr(self, '_bbs_file_action_review', None))
+        dialog.publication_changed.connect(self.on_station_bbs_catalog_changed)
+        dialog.show()
+
+    @Slot(object)
+    def _on_bbs_archive_route_finished(self, payload):
+        self._bbs_manual_archive_busy = False
+        if getattr(self, '_is_shutting_down', False):
+            return
+        if payload.get('error'):
+            self._bbs_archive_projected_row = None
+            QMessageBox.warning(self, 'Archive BBS File', f"Catalogue could not be checked; no file was moved.\n{payload['error']}")
+            return
+        rec = FileRecord(path=Path(payload['source']), origin=payload['origin'], size=payload['size'], mtime=payload['mtime'])
+        if payload.get('managed'):
+            self._bbs_archive_projected_row = None
+            self._open_managed_bbs_archive_review(rec)
+        elif not self._archive_file_record(rec, _legacy_checked=True,
+                _expected_identity=payload.get('expected_identity', ''), _expected_hash=payload.get('expected_hash', '')):
+            self._bbs_archive_projected_row = None
+
+    @Slot(object)
+    def _on_bbs_manual_archive_finished(self, payload):
+        self._bbs_manual_archive_busy = False
+        projected_row = getattr(self, '_bbs_archive_projected_row', None)
+        self._bbs_archive_projected_row = None
+        if getattr(self, '_is_shutting_down', False):
+            return
+        rec = FileRecord(path=Path(payload['source']), origin=payload['origin'],
+            size=payload['size'], mtime=payload['mtime'])
+        if payload.get('error'):
+            QMessageBox.warning(self, 'Archive BBS File', f"File was not archived: {payload['error']}")
+            return
+        result = payload.get('result')
+        if result is None:
+            self._open_managed_bbs_archive_review(rec)
+            return
         if not result.success:
             QMessageBox.warning(self, "Archive BBS File", f"Failed to archive file:\n{result.detail}")
             return
         dst = Path(result.target_path)
         old_key = self._read_state_key(rec.origin, rec)
         prior_state = self._read_state_map.get(old_key)
-        try:
-            moved_stat = dst.stat()
-            moved_rec = FileRecord(
-                path=Path(dst),
-                origin="bbs",
-                size=int(moved_stat.st_size or 0),
-                mtime=float(moved_stat.st_mtime or 0.0),
-            )
-        except Exception:
-            moved_rec = FileRecord(path=Path(dst), origin="bbs", size=int(rec.size or 0), mtime=float(rec.mtime or 0.0))
+        moved_rec = FileRecord(path=Path(dst), origin='bbs', size=payload['target_size'], mtime=payload['target_mtime'])
         log.info("MessageViewer: archived BBS file %s -> %s", rec.path, dst)
         self._remove_file_record(rec)
         if prior_state:
@@ -24832,6 +25908,8 @@ class MessageViewerTab(QWidget):
             )
         self._unfreeze_table()
         self._populate_messages_table(force=True)
+        if projected_row is not None:
+            self._mark_projection_rows_deleted([projected_row], source_scope='projected_file_archive')
 
     def _delete_projected_file_message(self, row: UnifiedMessage) -> None:
         payload = getattr(row, "payload", None)
@@ -24854,10 +25932,8 @@ class MessageViewerTab(QWidget):
         if rec is None:
             QMessageBox.warning(self, "Archive BBS File", "The projected file reference is no longer available.")
             return
-        before_exists = rec.path.exists()
-        self._archive_file_record(rec)
-        if before_exists and not rec.path.exists():
-            self._mark_projection_rows_deleted([row], source_scope="projected_file_archive")
+        if self._archive_file_record(rec):
+            self._bbs_archive_projected_row = row
 
     def _file_record_for_message_row(
         self,
@@ -25031,48 +26107,15 @@ class MessageViewerTab(QWidget):
     def _managed_bbs_published_target_ids_for_record(self, rec: FileRecord | None) -> Set[str]:
         if not isinstance(rec, FileRecord):
             return set()
-        managed_targets = [
-            target
-            for target in self._varac_bbs_copy_targets()
-            if str(target.get("kind", "") or "") == "location"
-            and str(target.get("location_id", "") or "").strip()
-        ]
-        if not managed_targets:
-            return set()
-        try:
-            resolved = str(rec.path.resolve())
-        except Exception:
-            resolved = str(rec.path)
-        norm_resolved = os.path.normcase(os.path.normpath(resolved))
-        now = time.monotonic()
-        cache_ts = float(getattr(self, "_bbs_published_index_cache_ts", 0.0) or 0.0)
-        if (now - cache_ts) < 5.0:
-            return set(getattr(self, "_bbs_published_index_cache", {}).get(norm_resolved, set()))
-        published_index: Dict[str, Set[str]] = {}
-        try:
-            db_path = bbs_library_db_path_from_settings(self.settings)
-            with connect_sqlite(db_path) as conn:
-                ensure_bbs_library_schema(conn)
-                rows = conn.execute(
-                    """
-                    SELECT a.source_path, la.location_id
-                    FROM bbs_artifacts a
-                    JOIN bbs_location_artifacts la ON la.artifact_id=a.artifact_id
-                    WHERE la.publish_enabled=1
-                    """
-                ).fetchall()
-                for row_path_raw, location_id_raw in rows:
-                    try:
-                        row_path = str(Path(str(row_path_raw or "")).resolve())
-                    except Exception:
-                        row_path = str(row_path_raw or "")
-                    path_key = os.path.normcase(os.path.normpath(row_path))
-                    published_index.setdefault(path_key, set()).add(f"location:{str(location_id_raw or '')}")
-        except Exception:
-            return set()
-        self._bbs_published_index_cache = published_index
-        self._bbs_published_index_cache_ts = now
-        return set(published_index.get(norm_resolved, set()))
+        key = os.path.normcase(os.path.normpath(os.path.abspath(str(rec.path))))
+        if not bool(getattr(self, "_projection_primary_enabled", True)):
+            try:
+                with connect_sqlite_readonly(bbs_library_db_path_from_settings(self.settings)) as conn:
+                    ids = bbs_published_targets(conn, [str(rec.path)]).get(str(rec.path.absolute()), set())
+                return {f"location:{target}" for target in ids}
+            except Exception:
+                return set()
+        return set(getattr(self, "_bbs_published_index_cache", {}).get(key, set()))
 
     def _select_varac_bbs_publish_targets(self, row: UnifiedMessage | None) -> Optional[List[Dict[str, object]]]:
         targets = [target for target in self._varac_bbs_copy_targets() if bool(target.get("valid", False))]
@@ -25600,7 +26643,7 @@ class MessageViewerTab(QWidget):
     def _flamp_relay_source_file_for_row(self, row: UnifiedMessage | None) -> FileRecord | None:
         payload = getattr(row, "payload", None) if row is not None else None
         cached_record = self._file_record_for_message_row(row, allow_detail_lookup=False)
-        if isinstance(cached_record, FileRecord) and self._is_flamp_relay_payload_name(cached_record.path.name):
+        if isinstance(cached_record, FileRecord) and (cached_record.origin.lower() == "flamp" or self._is_flamp_relay_payload_name(cached_record.path.name)):
             return cached_record
         if isinstance(payload, VarACMessage):
             matched, _terms, reason = self._find_varac_received_file_for_message(payload)
@@ -25643,28 +26686,34 @@ class MessageViewerTab(QWidget):
             return match.group(1).strip()
         return safe
 
-    def _flamp_relay_destination_for_record(self, rec: FileRecord) -> tuple[Path | None, str, str]:
-        relay_dir = self._flamp_relay_dir()
-        if relay_dir is None or not relay_dir.exists() or not relay_dir.is_dir():
+    def _capture_flamp_relay_source(self, rec: FileRecord):
+        from freqinout.core.flamp_relay_copy import capture_relay_source, resolve_received_relay
+        return (resolve_received_relay(rec.path) if rec.origin.lower() == "flamp"
+                else capture_relay_source(rec.path))
+
+    def _flamp_relay_destination_for_record(self, rec: FileRecord, *, source=None) -> tuple[Path | None, str, str]:
+        from freqinout.core.flamp_relay_copy import flamp_rx_relay_directory
+        relay_dir = (flamp_rx_relay_directory(rec.path) if rec.origin.lower() == "flamp" else None) or self._flamp_relay_dir()
+        if relay_dir is None or not relay_dir.is_dir():
             return None, "missing_dir", ""
-        if not self._is_valid_flamp_relay_file(rec):
+        try:
+            source = source or self._capture_flamp_relay_source(rec)
+        except (OSError, ValueError):
             return None, "not_flamp_payload", ""
-        safe_name = self._safe_flamp_relay_filename(rec.path.name)
-        if self._flamp_relay_has_queue_id(safe_name):
-            queue_id = safe_name[:4].upper()
-            existing_ids = self._existing_flamp_relay_queue_ids(relay_dir)
-            dst = relay_dir / safe_name
-            if queue_id not in existing_ids or dst.exists():
-                return dst, "preserved", queue_id
-        payload_name = self._strip_flamp_relay_queue_prefix(safe_name)
-        internal_queue_id = self._flamp_relay_internal_queue_id(rec)
-        if internal_queue_id:
-            existing_ids = self._existing_flamp_relay_queue_ids(relay_dir)
-            dst = relay_dir / f"{internal_queue_id}_{payload_name}"
-            if internal_queue_id not in existing_ids or dst.exists():
-                return dst, "extracted", internal_queue_id
-            return None, "queue_id_collision", internal_queue_id
-        return None, "queue_id_missing", ""
+        queue_id = str(source.parsed.get("file_id", "")).upper()
+        if not FlampRelayStore.VALID_Q_RE.fullmatch(queue_id):
+            return None, "queue_id_missing", ""
+        if source.path.parent.resolve() == relay_dir.resolve():
+            return source.path, "existing_original", queue_id
+        # The AMP identity is authoritative, even if the source basename has
+        # an unrelated four-character prefix. Never rename the internal ID.
+        safe_name = self._safe_flamp_relay_filename(source.path.name)
+        if re.match(r"^[A-Fa-f0-9]{4}[_ -]", safe_name):
+            safe_name = safe_name[5:]
+        dst = relay_dir / f"{queue_id}_{safe_name}"
+        if queue_id in self._existing_flamp_relay_queue_ids(relay_dir) and not dst.exists():
+            return None, "queue_id_collision", queue_id
+        return dst, "preserved", queue_id
 
     def _can_copy_row_to_flamp_relay(self, row: UnifiedMessage | None) -> bool:
         if row is None:
@@ -25679,7 +26728,7 @@ class MessageViewerTab(QWidget):
         """Return session-known Relay state without parsing or path probing."""
 
         rec = self._file_record_for_message_row(row, allow_detail_lookup=False)
-        if not isinstance(rec, FileRecord) or not self._is_flamp_relay_payload_name(rec.path.name):
+        if not isinstance(rec, FileRecord):
             return False
         key = MessageViewerTab._bbs_copy_session_key_for_record(rec)
         return key is not None and key in self._relay_copied_session_keys
@@ -25723,69 +26772,46 @@ class MessageViewerTab(QWidget):
             self._relay_copied_session_keys.add(key)
 
     def _copy_row_to_flamp_relay(self, row: UnifiedMessage | None) -> None:
-        if row is None or not self._can_copy_row_to_flamp_relay(row):
-            return
-        if not self._is_row_relay_copy_action_enabled(row):
+        from freqinout.core.flamp_relay_copy import publish_relay_copy, relay_copy_receipt
+        if row is None:
             return
         rec = self._flamp_relay_source_file_for_row(row)
         if rec is None:
-            QMessageBox.warning(self, "Copy to FLAMP Relay", "CommsPlan could not find the source FLAMP file.")
+            QMessageBox.warning(self, "Add to FLAMP Relay", "CommsPlan could not find the received source file.")
             return
-        if not self._is_valid_flamp_relay_file(rec):
-            QMessageBox.warning(
-                self,
-                "Copy to FLAMP Relay",
-                "This .b2s/.k2s file is not a FLAMP relay/block file. It can be viewed, but it cannot be added to FLAMP Relay.",
-            )
+        try:
+            source = self._capture_flamp_relay_source(rec)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Add to FLAMP Relay", str(exc))
             return
-        src = rec.path
-        if not src.exists() or not src.is_file():
-            QMessageBox.warning(self, "Copy to FLAMP Relay", "The selected source file no longer exists.")
-            return
-        dst, mode, queue_id = self._flamp_relay_destination_for_record(rec)
+        dst, mode, queue_id = self._flamp_relay_destination_for_record(rec, source=source)
         if dst is None:
-            if mode == "missing_dir":
-                QMessageBox.warning(
-                    self,
-                    "Copy to FLAMP Relay",
-                    "Set a valid FLAMP Relay folder in Configuration before using +Relay.",
-                )
-            else:
-                QMessageBox.warning(
-                    self,
-                    "Copy to FLAMP Relay",
-                    "CommsPlan could not create a queue-safe FLAMP Relay filename.",
-                )
+            message = ("Set a valid FLAMP Relay folder in Configuration before using Add to Relay."
+                       if mode == "missing_dir" else "The FLAMP queue ID or destination conflicts with an existing relay file. No file was changed.")
+            QMessageBox.warning(self, "Add to FLAMP Relay", message)
             return
-        try:
-            if src.resolve() == dst.resolve():
+        if mode != "existing_original":
+            answer = QMessageBox.question(self, "Add to FLAMP Relay",
+                f"Add the original FLAMP relay data?\n\nSource: {source.path}\nRelay folder: {dst.parent}\n"
+                f"Original queue ID: {queue_id} (preserved)\n\n"
+                "The received original and its AMP blocks are preserved. This does not transmit.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
                 return
-        except Exception:
-            pass
-        if dst.exists() and MessageViewerTab._file_record_matches_path(rec, dst):
-            self._mark_row_copied_to_flamp_relay_session(row)
-            self._populate_messages_table(force=True)
-            return
-        if dst.exists():
-            QMessageBox.warning(self, "Copy to FLAMP Relay", f"Destination already exists:\n{dst}")
-            return
         try:
-            shutil.copy2(str(src), str(dst))
-        except Exception as e:
-            QMessageBox.warning(self, "Copy to FLAMP Relay", f"Copy failed:\n{e}")
+            copied = publish_relay_copy(source, dst)
+            receipt = relay_copy_receipt(source, dst) if copied else None
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Add to FLAMP Relay", f"File was not added:\n{exc}")
             return
-        self._mark_row_copied_to_flamp_relay_session(row)
-        if mode == "preserved":
-            note = f"Preserved relay queue ID {queue_id}."
-        elif mode == "extracted":
-            note = f"Used FLAMP file ID {queue_id} as the relay queue ID."
-        else:
-            note = f"Added relay queue ID {queue_id} so FLAMP Relay can list the file."
-        QMessageBox.information(
-            self,
-            "Copy to FLAMP Relay",
-            f"Copied file to FLAMP Relay:\n{dst}\n\n{note}",
-        )
+        if receipt is not None:
+            key = self._relay_copy_session_key_for_row(row)
+            self._relay_copy_receipts[key] = receipt
+            self._mark_row_copied_to_flamp_relay_session(row)
+        note = f"Original FLAMP blocks and queue ID {queue_id} are preserved."
+        QMessageBox.information(self, "Add to FLAMP Relay",
+            f"{'Added file' if copied else 'Exact file already present'} in FLAMP Relay:\n{dst}\n\n{note}\n\n"
+            "In FLAMP, use File > Load Relay Files if it is not listed yet.")
         self._unfreeze_table()
         self._populate_messages_table(force=True)
 
@@ -25795,15 +26821,12 @@ class MessageViewerTab(QWidget):
         rec = self._file_record_for_message_row(row, allow_detail_lookup=False)
         if not isinstance(rec, FileRecord):
             return
-        dst, _mode, _queue_id = self._flamp_relay_destination_for_record(rec)
-        if dst is None:
+        key = MessageViewerTab._bbs_copy_session_key_for_record(rec)
+        receipt = self._relay_copy_receipts.get(key)
+        if receipt is None:
+            QMessageBox.warning(self, "Remove From FLAMP Relay", "There is no verified copy receipt for this action; no file was removed.")
             return
-        try:
-            same_source = rec.path.resolve() == dst.resolve()
-        except Exception:
-            same_source = False
-        if same_source:
-            return
+        dst = receipt.destination
         response = QMessageBox.question(
             self,
             "Remove From FLAMP Relay",
@@ -25816,14 +26839,14 @@ class MessageViewerTab(QWidget):
         if response != QMessageBox.Yes:
             return
         try:
-            if dst.exists() and dst.is_file():
-                dst.unlink()
+            from freqinout.core.flamp_relay_copy import remove_relay_copy
+            remove_relay_copy(receipt)
         except Exception as exc:
             QMessageBox.warning(self, "Remove From FLAMP Relay", f"Relay copy could not be removed:\n{exc}")
             return
-        key = MessageViewerTab._bbs_copy_session_key_for_record(rec)
         if key is not None:
             self._relay_copied_session_keys.discard(key)
+            self._relay_copy_receipts.pop(key, None)
         self._unfreeze_table()
         self._populate_messages_table(force=True)
 
@@ -26298,15 +27321,33 @@ class MessageViewerTab(QWidget):
                     self._prune_cache(self._file_view_cache, self._cache_max_view_entries)
                 return
             self._set_open_external_path(None)
+            ext = rec.path.suffix.lower()
+            is_form = self._is_transport_form_ext(ext)
             try:
-                data = rec.path.read_text(encoding="utf-8", errors="replace")
+                with rec.path.open("rb") as handle:
+                    head = handle.read(65536)
+                    if is_form and looks_like_flamp_relay(head):
+                        raw = head + handle.read(MAX_RELAY_BYTES + 1 - len(head))
+                    else:
+                        raw = head + handle.read()
             except Exception as e:
                 self.viewer.setPlainText(f"Failed to read file:\n{e}")
                 return
 
+            relay = decode_flamp_relay(raw) if is_form else None
+            if relay is not None and relay.payload is None:
+                self.info_label.setText(rec.path.name)
+                self.viewer.setAcceptRichText(False)
+                self.viewer.setPlainText(f"FLAmp relay {relay.transfer_id}: {relay.error}")
+                return
+            data = (relay.payload if relay is not None else raw).decode("utf-8", errors="replace")
+            data = data.replace("\r\n", "\n").replace("\r", "\n")
+            if is_form:
+                cleartext = extract_clearsigned_text(data)
+                if cleartext is not None:
+                    data = cleartext
             content = data
             is_html = False
-            ext = rec.path.suffix.lower()
             rendered_form_title = ""
             if ext in {".html", ".htm"}:
                 is_html = True
@@ -26371,13 +27412,9 @@ class MessageViewerTab(QWidget):
                         log.debug("MessageViewer: parsed statrep form for %s", rec.path.name)
                         content = self._parse_statrep_content(data)
                         is_html = True
-                    elif self._is_transport_form_ext(ext):
+                    elif relay is None or "<flmsg>" in lower:
                         log.debug("MessageViewer: parsed transport form for %s", rec.path.name)
                         content = self._parse_b2s_form_content(data)
-                        is_html = True
-                    else:
-                        log.debug("MessageViewer: parsed unknown form for %s", rec.path.name)
-                        content = self._parse_unknown_content(data)
                         is_html = True
 
             if not is_html:
@@ -26394,7 +27431,10 @@ class MessageViewerTab(QWidget):
             info = f"{rec.path.name} - {self._file_origin_label(rec)} - {rec.size} bytes - {self._fmt_mtime(rec.mtime)}"
             sig_detail = self._signature_detail_for_record(rec)
             if self._is_transport_form_ext(ext):
-                intelligence = self._file_record_intelligence(rec, data, form_title=rendered_form_title)
+                intelligence = self._file_record_intelligence(
+                    rec, data, form_title=rendered_form_title,
+                    relay_sender=relay.sender if relay is not None else None,
+                )
                 report_ts = _form_report_ts_from_date_summary(intelligence.date_summary)
                 detail_lines = self._message_intelligence_header(
                     intelligence,
@@ -26408,6 +27448,11 @@ class MessageViewerTab(QWidget):
                     "Verification",
                     (("Signature / Hash", sig_detail),),
                 )
+                if relay is not None:
+                    self._append_detail_section(
+                        detail_lines, "FLAmp Relay",
+                        (("Transfer ID", relay.transfer_id), ("Relay Station", relay.sender)),
+                    )
                 bbs_area_rows = self._bbs_file_area_display_rows(rec)
                 if bbs_area_rows:
                     self._append_detail_section(detail_lines, "BBS File Area", bbs_area_rows)
@@ -26759,7 +27804,7 @@ class MessageViewerTab(QWidget):
                 ("Date/Msg ID", info.date_summary),
                 ("Report Date", report_display),
                 ("Received", timestamp),
-                ("Status", status),
+                ("Status", message_status_label(status)),
                 ("State", info.state),
                 ("Grid", info.grid),
                 ("Groups", ", ".join(info.groups)),
@@ -26842,8 +27887,16 @@ class MessageViewerTab(QWidget):
         html_parts.append("</div>")
         return "".join(html_parts)
 
-    def _file_record_intelligence(self, rec: FileRecord, data: str, form_title: str = "") -> MessageIntelligence:
-        meta = self._extract_form_file_metadata(rec)
+    def _file_record_intelligence(
+        self, rec: FileRecord, data: str, form_title: str = "", *, relay_sender: str | None = None,
+    ) -> MessageIntelligence:
+        meta = _extract_form_metadata_from_text(
+            data[:131072], Path() if relay_sender is not None else rec.path,
+            template_title_for_form=self._template_title_for_custom_form,
+            template_labels_for_form=self._template_labels_for_custom_form,
+        )
+        if relay_sender and not meta.get("from"):
+            meta["from"] = relay_sender
         if form_title and "form_title" not in meta:
             meta["form_title"] = form_title
         if "_raw_head" not in meta:
@@ -26852,7 +27905,7 @@ class MessageViewerTab(QWidget):
             meta.get("_raw_head", "") or data[:131072],
             form_name=meta.get("form_title", ""),
             source_type=rec.origin,
-            path=rec.path,
+            path=rec.path if relay_sender is None or meta.get("from") else None,
             fields=meta,
         )
 
@@ -27055,7 +28108,7 @@ class MessageViewerTab(QWidget):
                     ("To", display_target),
                     ("Groups", ", ".join(observation.groups)),
                     ("Received", f"{label}: {ts_display}"),
-                    ("Status", observation.status or "INFO"),
+                    ("Status", message_status_label(observation.status or "INFO")),
                     ("Urgency", observation.urgency),
                     ("Topics", ", ".join(observation.observed_topics)),
                     ("State/Grid", " / ".join(part for part in (observation.state, observation.grid) if part)),
@@ -27129,7 +28182,7 @@ class MessageViewerTab(QWidget):
                         ("To", msg.to_call),
                         ("Type", msg.msg_type),
                         ("Received", f"{label}: {ts_display}"),
-                        ("Status", msg.state),
+                        ("Status", message_status_label(msg.state)),
                     ),
                 )
             if relay_via:

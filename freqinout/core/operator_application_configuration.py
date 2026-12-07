@@ -5,7 +5,10 @@ sole runtime authority; unfinished raw values use the shared edit-session store.
 """
 from __future__ import annotations
 from copy import deepcopy
+from dataclasses import replace
 import platform
+import os
+import re
 from pathlib import Path
 import shlex
 import json
@@ -95,7 +98,7 @@ def application_editor_values(family: str, row: Mapping[str, Any], manifest=None
     authoritative = evidence.get('operator_values_version') == 1
     for key, column in FIELDS[family].items():
         value = row.get(column)
-        if value not in (None, '') or authoritative or not values.get(key):
+        if key in {'host', 'port', 'secondary_port', 'configuration_path'} or value not in (None, '') or authoritative or not values.get(key):
             values[key] = deepcopy(value if value is not None else '')
     for key in ('port', 'secondary_port'):
         if key in values:
@@ -129,8 +132,10 @@ JS8_REVIEW_PATHS = ('configuration_path', 'storage_path', 'directed_path', 'all_
 def js8_profile_path_review_token(values):
     """Bind explicit review to this native identity and these exact read paths."""
     selected = {key: values.get(key, '') for key in ('settings_identity_mode', 'rig_name', 'launch_command', 'custom_argv', *JS8_REVIEW_PATHS)}
-    if selected['settings_identity_mode'] != 'isolated':
+    if selected['settings_identity_mode'] not in {'isolated', 'custom_launcher'}:
         selected['rig_name'] = ''
+    if selected['settings_identity_mode'] == 'custom_launcher' and values.get('process_application_path'):
+        selected['process_application_path'] = values['process_application_path']
     if selected['settings_identity_mode'] != 'custom_launcher':
         selected['launch_command'] = ''
         selected['custom_argv'] = ''
@@ -139,21 +144,39 @@ def js8_profile_path_review_token(values):
 
 def js8_profile_paths_need_review(base, values):
     identity = lambda data: (data.get('settings_identity_mode', 'default'),
-                             str(data.get('rig_name') or '').strip() if data.get('settings_identity_mode') == 'isolated' else '',
+                             str(data.get('rig_name') or '').strip() if data.get('settings_identity_mode') in {'isolated', 'custom_launcher'} else '',
                              str(data.get('launch_command') or '') if data.get('settings_identity_mode') == 'custom_launcher' else '',
-                             str(data.get('custom_argv') or '') if data.get('settings_identity_mode') == 'custom_launcher' else '')
+                             str(data.get('custom_argv') or '') if data.get('settings_identity_mode') == 'custom_launcher' else '',
+                             str(data.get('process_application_path') or '') if data.get('settings_identity_mode') == 'custom_launcher' else '')
     return bool(base and identity(base) != identity(values)
                 and any(base.get(key) and values.get(key) == base.get(key) for key in JS8_REVIEW_PATHS))
 
 
-def application_issues(family: str, values: Mapping[str, Any], *, corrections=None) -> tuple[str, ...]:
+def legacy_incomplete_application_field(family, base, values):
+    """An existing incomplete connection can coexist with an independent edit."""
+    field, related = {
+        'js8call': ('host', ('port', 'settings_identity_mode', 'rig_name', 'launch_control',
+                            'launch_at_startup', 'launch_command', 'custom_argv')),
+        'fast_light': ('host', ('port', 'flrig_enabled', 'flrig_launch_control',
+                               'flrig_launch_at_startup', 'settings_identity_mode')),
+        'varac': ('configuration_path', ('launch_control', 'launch_at_startup', 'launch_command', 'custom_argv')),
+    }[family]
+    if (field in base and not str(base[field] or '').strip() and not str(values.get(field) or '').strip()
+            and field not in (values.get('__edited_fields__') or ())
+            and all(values.get(key) == base.get(key) for key in related)):
+        return field
+    return None
+
+
+def application_issues(family: str, values: Mapping[str, Any], *, corrections=None, legacy_base=None) -> tuple[str, ...]:
     issues = []
     def add(message, field=None):
         issues.append(message)
         if corrections is not None:
             corrections.append({'field': field, 'message': message})
+    legacy_missing = legacy_incomplete_application_field(family, legacy_base, values) if legacy_base is not None else None
     if family == 'js8call' or (family == 'fast_light' and values.get('flrig_enabled')):
-        if not str(values.get('host') or '').strip():
+        if not str(values.get('host') or '').strip() and legacy_missing != 'host':
             add('Enter a JS8Call API host.' if family == 'js8call' else 'Enter an FLRig control host.', 'host')
         try:
             if not 1 <= int(values.get('port') or '') <= 65535:
@@ -166,7 +189,7 @@ def application_issues(family: str, values: Mapping[str, Any], *, corrections=No
         add('Choose CommsPlan launches before enabling application startup.', 'launch_control')
     if family != 'fast_light' and values.get('launch_control') == 'cp' and not (values.get('application_path') or values.get('launch_command')):
         add('Choose the application or launcher for CommsPlan to launch.', 'application_path')
-    if family == 'varac' and not str(values.get('configuration_path') or '').strip():
+    if family == 'varac' and not str(values.get('configuration_path') or '').strip() and legacy_missing != 'configuration_path':
         add('Choose the existing VarAC INI file.', 'configuration_path')
     if family == 'fast_light':
         if not any(values.get(f'{name}_enabled') for name in ('flrig','fldigi','flmsg','flamp')):
@@ -256,6 +279,31 @@ def operator_launch_recipe(family: str, values: Mapping[str, Any], *, platform_n
             raise ValueError('Choose an existing launcher, or a VarAC INI inside its Wine prefix.')
         else:
             parts = [component('varac',values.get('application_path'))]
+    if family == 'js8call' and values.get('settings_identity_mode') == 'custom_launcher':
+        part = parts[0]
+        native = str(values.get('process_application_path') or '').strip()
+        if native:
+            from freqinout.core.station_launch_planner import StationLaunchPlanner
+
+            if not Path(os.path.expanduser(native)).is_absolute() and not re.match(r'^[A-Za-z]:[\\/]', native):
+                raise ValueError('Enter the full path to the JS8Call executable started by the launcher.')
+            if not custom and values.get('launch_control') == 'cp':
+                raise ValueError('Enter the launcher command CommsPlan should run.')
+            argv = [part['executable'], *part['arguments']]
+            native_arguments = argv[argv.index(native) + 1:] if native in argv else ()
+            command_profile = StationLaunchPlanner._rig_name_from_command(shlex.join(native_arguments))
+            entered_profile = str(values.get('rig_name') or '').strip()
+            if entered_profile:
+                entered_profile = normalize_rig_name(entered_profile)
+            if entered_profile and command_profile and entered_profile != command_profile:
+                raise ValueError('The native JS8Call profile and launcher arguments disagree.')
+            native_profile = entered_profile or command_profile
+            part['profile_selector'] = native_profile
+            part['readiness'].update(
+                process_executable=native,
+                rig_name=native_profile,
+                profile_selector=native_profile,
+            )
     return {'status':'ready_with_warnings', 'components':parts,
             'summary':'Operator-selected launch; live connection has not been verified.'}
 
@@ -267,7 +315,9 @@ def validate_js8_native_profile_claims(store, conn, radio_id, values):
     recipe = operator_launch_recipe('js8call', values)
     if values.get('settings_identity_mode') == 'custom_launcher':
         from freqinout.core.station_launch_planner import StationLaunchPlanner
-        native_name = StationLaunchPlanner._rig_name_from_command(shlex.join([recipe['components'][0]['executable'], *recipe['components'][0]['arguments']]))
+        component = recipe['components'][0]
+        native_name = (component['profile_selector'] if component['readiness'].get('process_executable')
+                       else StationLaunchPlanner._rig_name_from_command(shlex.join([component['executable'], *component['arguments']])))
     else:
         native_name = values.get('rig_name') if values.get('settings_identity_mode') == 'isolated' else ''
     for other in conn.execute('SELECT j.*, d.name AS radio_name FROM js8_instances j JOIN device_profiles d ON d.js8_instance_id=j.id WHERE d.id<>? AND d.use_js8call=1', (radio_id,)).fetchall():
@@ -283,15 +333,23 @@ def validate_js8_native_profile_claims(store, conn, radio_id, values):
         if other_values.get('settings_identity_mode') == 'custom_launcher':
             from freqinout.core.station_launch_planner import StationLaunchPlanner
             other_component = operator_launch_recipe('js8call', other_values)['components'][0]
-            other_name = StationLaunchPlanner._rig_name_from_command(shlex.join([other_component['executable'], *other_component['arguments']]))
+            other_name = (other_component['profile_selector'] if other_component['readiness'].get('process_executable')
+                          else StationLaunchPlanner._rig_name_from_command(shlex.join([other_component['executable'], *other_component['arguments']])))
         if rig_name_collision_key(native_name) == rig_name_collision_key(other_name):
             raise ValueError(f"JS8Call native profile '{native_name or 'Default'}' is already assigned to {other['radio_name']}. Choose a different native profile or stop using that assignment.")
+
+
+APPLICATION_LAUNCH_NAMES = {
+    'js8call': frozenset({'JS8Call'}),
+    'fast_light': frozenset({'FLRig', 'FLDigi', 'FLMsg', 'FLAmp'}),
+    'varac': frozenset({'VarAC', 'VARA'}),
+}
 
 
 def _current_launch_values(store, radio_id, family, fallback=None):
     fallback = fallback or {}
     launch = store.get_radio_launch_bundle(radio_id)
-    names = {'js8call':{'JS8Call'},'fast_light':{'FLRig','FLDigi','FLMsg','FLAmp'},'varac':{'VarAC','VARA'}}[family]
+    names = APPLICATION_LAUNCH_NAMES[family]
     items = [item for item in launch['items'] if item.get('app_name',item.get('name')) in names]
     values = {'launch_at_startup':any(bool(item.get('launch_at_startup',item.get('startup'))) for item in items)}
     records = store.list_radio_software_identity_records(radio_id)
@@ -331,7 +389,8 @@ def load_operator_application_context(store, payload):
                     values[f'{name}_application_path'] = profile.get(f'{name}_path','')
         metadata = dict(expected_current_instance_id=instance_id,replacement_instance_id=instance_id,
                         expected_identity_generation=store.radio_software_identity_generation(radio_id),
-                        operator_launch_snapshot=launch_configuration_token(launch))
+                        operator_identity_snapshot=application_identity_snapshot(store, profile, family),
+                        operator_launch_snapshot=scoped_launch_token(launch, APPLICATION_LAUNCH_NAMES[family]))
         metadata['operator_draft_revision'] = load_unfinished_configuration(
             store, f'application:{radio_id}:{family}')['revision']
     return {'current_values':values,'context':metadata}
@@ -372,11 +431,52 @@ def launch_configuration_token(bundle):
     return 'launch-v1:' + hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def scoped_launch_token(bundle, app_names, *, prefix='launch-family-v1:'):
+    snapshot = _launch_configuration_snapshot({
+        'radio_profile_id': bundle['radio_profile_id'],
+        'launch_enabled': bool(bundle.get('launch_enabled')),
+        'items': [item for item in bundle['items']
+                  if item.get('app_name', item.get('name')) in app_names],
+    })
+    encoded = json.dumps(snapshot, sort_keys=True, separators=(',', ':'), default=str)
+    return prefix + hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def application_identity_snapshot(store, profile, family):
+    records = store.list_radio_software_identity_records(profile['id'])
+    fingerprints = sorted(record.fingerprint for record in records if record.family_key == family)
+    return [profile.get('device_class'), *fingerprints]
+
+
+def _application_launch_matches(family, baseline, current):
+    if isinstance(baseline, str):
+        for prefix in ('launch-family-v1:', 'launch-fast-light-v2:'):
+            if baseline.startswith(prefix):
+                return (prefix != 'launch-fast-light-v2:' or family == 'fast_light') and baseline == scoped_launch_token(
+                    current, APPLICATION_LAUNCH_NAMES[family], prefix=prefix)
+    return launch_configuration_token(baseline) == launch_configuration_token(current)
+
+
+def verify_application_save_context(store, profile, family, payload):
+    identity_snapshot = payload.get('operator_identity_snapshot')
+    generation = payload.get('expected_identity_generation')
+    if identity_snapshot is not None:
+        identity_changed = identity_snapshot != application_identity_snapshot(store, profile, family)
+    else:
+        identity_changed = generation is not None and int(generation) != store.radio_software_identity_generation(profile['id'])
+    if identity_changed:
+        raise ConfigurationConflict('The application identity changed after this editor opened; review the saved changes.')
+    launch_snapshot = payload.get('operator_launch_snapshot')
+    if launch_snapshot is not None and not _application_launch_matches(
+            family, launch_snapshot, store.get_radio_launch_bundle(profile['id'])):
+        raise ConfigurationConflict('Launch Control changed after this editor opened; review the saved changes.')
+
+
 def save_operator_varac_guard(store, radio_id, expected, proposed):
     """Save only CP-owned guard policy; canonical/native identity is untouched."""
     from freqinout.core.configuration_attention import VARAC_GUARD_FIELDS, varac_guard_configuration_issues
     if proposed.get('_source_profile_id') and int(proposed['_source_profile_id']) != int(radio_id):
-        raise ConfigurationConflict('Inbound Guard draft belongs to a different radio. Select the radio again.')
+        raise ConfigurationConflict('File RX Guard draft belongs to a different radio. Select the radio again.')
     issues = varac_guard_configuration_issues(proposed)
     if issues:
         raise ValueError(' '.join(issues))
@@ -390,12 +490,43 @@ def save_operator_varac_guard(store, radio_id, expected, proposed):
             if row is None:
                 raise ConfigurationConflict('This radio no longer exists.')
             if any(row[key] != expected.get(key) for key in VARAC_GUARD_FIELDS):
-                raise ConfigurationConflict('Inbound Guard changed after this editor opened; reopen it to review.')
+                raise ConfigurationConflict('File RX Guard changed after this editor opened; reopen it to review.')
             conn.execute('UPDATE device_profiles SET ' + ', '.join(f'{key}=?' for key in VARAC_GUARD_FIELDS)
                          + ' WHERE id=?', [*values, int(radio_id)])
             result = store.get_device_profile(int(radio_id))
         transaction.complete()
     return result
+
+
+def retain_operator_application(store, payload: Mapping[str, Any]):
+    """Retain raw working values for one owner, without publishing configuration.
+
+    Unlike Save, this path must accept incomplete paths and invalid ports. The
+    existing envelope revision/session fences protect another editor's work.
+    Identity/launch snapshots are retained for comparison when it is resumed.
+    """
+    from freqinout.core.configuration_edit_session import retain_configuration_edit
+    family, radio_id = str(payload['family_key']), int(payload['radio_id'])
+    if family not in LINKS or radio_id <= 0:
+        raise ValueError('Choose an existing radio and supported application.')
+    session_id = payload.get('operator_session_id')
+    revision = payload.get('operator_draft_revision')
+    if not session_id or not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+        raise ConfigurationConflict('Wait for this configuration to load before saving its draft.')
+    session = ConfigEditSession(payload['operator_base_values'], draft_revision=revision)
+    session.session_id = str(session_id)
+    session.values = deepcopy(dict(payload['operator_values']))
+    session.recovered_from = payload.get('operator_recovered_from')
+    request = session.snapshot()
+    request['operator_context'] = {field: deepcopy(payload[field]) for field in (
+        'expected_identity_generation', 'operator_identity_snapshot', 'operator_launch_snapshot',
+        'expected_current_instance_id', 'replacement_instance_id',
+        'operator_source_instance_id', 'operator_source_snapshot') if field in payload}
+    def verify_owner(conn):
+        if conn.execute('SELECT id FROM device_profiles WHERE id=?', (radio_id,)).fetchone() is None:
+            raise ConfigurationConflict('This radio no longer exists. Your entries remain open.')
+    return retain_configuration_edit(store, f'application:{radio_id}:{family}', request,
+                                     verify_owner=verify_owner)
 
 
 def save_operator_application(store, payload: Mapping[str, Any]):
@@ -406,6 +537,11 @@ def save_operator_application(store, payload: Mapping[str, Any]):
         raise ValueError('Choose a supported application.')
     base = deepcopy(dict(payload['operator_base_values']))
     proposed = deepcopy(dict(payload['operator_values']))
+    retained_values = None
+    if payload.get('operator_task_key'):
+        from freqinout.core.software_task_configuration import task_candidate
+        retained_values = deepcopy(proposed)
+        proposed = task_candidate(family, payload['operator_task_key'], base, proposed)
     # Save is an explicit review boundary, including a first unchanged review
     # of a legacy assignment. Publish its chosen launch policy once rather than
     # returning Saved without retaining any operator-owned configuration.
@@ -479,6 +615,7 @@ def save_operator_application(store, payload: Mapping[str, Any]):
         proposed['rig_name'] = ''
     expected_id = payload.get('replacement_instance_id') or payload.get('expected_current_instance_id') or None
     expected_id = int(expected_id) if expected_id else None
+    legacy_base = base if expected_id and not payload.get('operator_source_instance_id') else None
     if expected_id is None:
         base = ({field: base[field] for field, _column in VARAC_PROFILE_PATHS if field in base}
                 if family == 'varac' else {})
@@ -517,14 +654,8 @@ def save_operator_application(store, payload: Mapping[str, Any]):
         actual = int(profile.get(LINKS[family]) or 0) or None
         if actual != expected_id:
             raise ConfigurationConflict('The radio application assignment changed; reopen it to review.')
-        generation = payload.get('expected_identity_generation')
-        if not published and generation is not None and int(generation) != store.radio_software_identity_generation(radio_id):
-            raise ConfigurationConflict('The application identity changed after this editor opened; reopen it to review.')
-        launch_snapshot = payload.get('operator_launch_snapshot')
-        if (not published and launch_snapshot is not None
-                and launch_configuration_token(launch_snapshot)
-                != launch_configuration_token(store.get_radio_launch_bundle(radio_id))):
-            raise ConfigurationConflict('Launch Control changed after this editor opened; reopen it to review.')
+        if not published:
+            verify_application_save_context(store, profile, family, payload)
         if actual is None:
             current = deepcopy(base)
             if family == 'varac':
@@ -575,7 +706,7 @@ def save_operator_application(store, payload: Mapping[str, Any]):
         if family == 'js8call':
             # Leave unrelated edits to pre-existing legacy collisions available.
             identity_changed = (expected_id is None or payload.get('operator_source_instance_id')
-                                or any(values.get(k) != base.get(k) for k in ('settings_identity_mode', 'rig_name', 'launch_control', 'host', 'launch_command', 'custom_argv')))
+                                or any(values.get(k) != base.get(k) for k in ('settings_identity_mode', 'rig_name', 'launch_control', 'host', 'launch_command', 'custom_argv', 'process_application_path')))
             if identity_changed:
                 validate_js8_native_profile_claims(store, conn, radio_id, values)
         app = {**{column:value for column,value in row.items() if value is not None}, 'system_key':row.get('system_key') or key, 'name':values.get('instance_name') or f"{profile['name']} · {family}", 'enabled':row.get('enabled',1)}
@@ -594,11 +725,29 @@ def save_operator_application(store, payload: Mapping[str, Any]):
                     'operator_values':deepcopy(values), 'operator_values_version':1, 'launch_recipe':recipe,
                     'settings_identity_mode':values.get('settings_identity_mode','default'),
                     'receive_only_ingest':observer, 'transmit_authority':False if observer else True}
+        # Refresh the application executable from the reviewed recipe. A wrapper
+        # can launch a separately identified native process, and Fast Light's
+        # representative executable comes from its enabled components.
+        executable = next((component['readiness'].get('process_executable') or component['executable']
+                           for component in recipe['components'] if component['executable']), '')
         manifest = {**dict(prior_manifest or {}), **values,
                     'instance_key':(prior_manifest or {}).get('instance_key') or f"{family}:{app['system_key']}",
                     'application_system_key':app['system_key'], 'management_mode':'fio_managed' if values.get('mode') == 'managed' else 'remote' if values.get('mode') == 'remote' else 'operator',
                     'verification_state':'configured','verification_summary':'Saved in CommsPlan; connection not checked.',
+                    'executable_path':executable,
                     'evidence':evidence}
+        legacy_missing = legacy_incomplete_application_field(family, legacy_base, values) if legacy_base is not None else None
+        if legacy_missing is not None:
+            manifest['verification_summary'] = 'Saved in CommsPlan. Connection settings need attention.'
+        if legacy_missing == 'host':
+            # A legacy blank host is incomplete, including in canonical
+            # identity. Preserve a separately configured FLDigi address.
+            manifest['ports'] = []
+            fldigi_port = app.get('fldigi_port')
+            if (family == 'fast_light' and values.get('fldigi_enabled') and app.get('fldigi_host')
+                    and isinstance(fldigi_port, int) and 1 <= fldigi_port <= 65535):
+                manifest['ports'].append({'name': 'secondary', 'host': app['fldigi_host'],
+                                          'port': fldigi_port, 'protocol': 'tcp'})
         if family == 'fast_light':
             # Adoption projects these claims into radio-owned paths. Replace
             # reviewed folders as well as executables; otherwise canonical
@@ -641,6 +790,8 @@ def save_operator_application(store, payload: Mapping[str, Any]):
             identity_payload['resource_claims'] = store.get_software_instance_manifest(
                 manifest['instance_key']).get('resource_claims', ())
         replacement = build_guided_identity_records(result['radio'],{family:identity_payload},(family,))[0]
+        if legacy_missing == 'host' and not manifest['ports']:
+            replacement = replace(replacement, endpoints=())
         # Manifest and canonical endpoint facts come from one reviewed record.
         saved_manifest = store.get_software_instance_manifest(manifest['instance_key'])
         store.save_software_instance_manifest({**saved_manifest,
@@ -652,10 +803,14 @@ def save_operator_application(store, payload: Mapping[str, Any]):
         # identity even when this radio is not currently using the software.
         records = [record for record in retained if record.family_key != family] + [replacement]
         if family == 'js8call':
+            endpoint = dict(replacement.endpoints[0]) if replacement.endpoints else {}
             for index, record in enumerate(records):
                 if record.family_key == 'commstat':
                     mapped = dict(identity_record_to_mapping(record))
-                    mapped['bindings'] = [{**dict(binding),'endpoint':dict(replacement.endpoints[0])} if binding.get('kind') == 'radio-js8-endpoint' and replacement.endpoints else dict(binding) for binding in mapped.get('bindings',())]
+                    mapped['bindings'] = [
+                        {**binding, 'endpoint': endpoint} if binding.get('kind') == 'radio-js8-endpoint' else binding
+                        for binding in mapped.get('bindings', ())
+                    ]
                     records[index] = identity_record_from_mapping(mapped)
         store.save_radio_software_identity_records(radio_id,tuple(records),expected_generation=generation)
         expected_id = int(result['radio'][LINKS[family]])
@@ -714,9 +869,11 @@ def save_operator_application(store, payload: Mapping[str, Any]):
             raise ValueError('Saved configuration readback did not match: ' + '; '.join(projection_issues))
 
     request = session.snapshot()
-    request['operator_context'] = {field:deepcopy(payload[field]) for field in ('expected_identity_generation','operator_launch_snapshot','expected_current_instance_id','replacement_instance_id','operator_source_instance_id','operator_source_snapshot') if field in payload}
+    if retained_values is not None:
+        request['retained_values'] = retained_values
+    request['operator_context'] = {field:deepcopy(payload[field]) for field in ('expected_identity_generation','operator_identity_snapshot','operator_launch_snapshot','expected_current_instance_id','replacement_instance_id','operator_source_instance_id','operator_source_snapshot') if field in payload}
     def validate(values):
-        issues = application_issues(family, values)
+        issues = application_issues(family, values, legacy_base=legacy_base)
         if (family == 'js8call' and js8_profile_paths_need_review(base, values)
                 and values.get('profile_paths_acknowledged') != js8_profile_path_review_token(values)):
             issues += ('The native JS8Call profile changed while previous message/readback paths remain. Review the paths and acknowledge that CommsPlan should use them.',)
@@ -724,7 +881,8 @@ def save_operator_application(store, payload: Mapping[str, Any]):
     original_id = expected_id
     try:
         return save_configuration_edit(store,scope,request,read_current=read,
-                                       validate=validate,publish=publish)
+                                       validate=validate,publish=publish,
+                                       retained_context=lambda: load_operator_application_context(store, payload)['context'])
     except ConfigurationConflict:
         raise
     except ValueError as exc:
@@ -732,4 +890,5 @@ def save_operator_application(store, payload: Mapping[str, Any]):
         # entries without calling mismatched typed configuration Saved.
         expected_id, published = original_id, False
         return save_configuration_edit(store,scope,request,read_current=read,
-                                       validate=lambda _values: (str(exc),),publish=publish)
+                                       validate=lambda _values: (str(exc),),publish=publish,
+                                       retained_context=lambda: load_operator_application_context(store, payload)['context'])

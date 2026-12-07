@@ -89,7 +89,7 @@ def assemble_package_root(
                 f"Architecture: {arch}",
                 f"Installed-Size: {installed_kib}",
                 "Maintainer: N1MAG <noreply@github.com>",
-                "Depends: libc6 (>= 2.35), libdbus-1-3, libegl1, libgl1, libglib2.0-0, libxkbcommon-x11-0, libxcb-cursor0",
+                "Depends: libc6 (>= 2.35), libdbus-1-3, libegl1, libfontconfig1, libgl1, libglib2.0-0, libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-keysyms1, libxcb-shape0, libwayland-cursor0, libwayland-egl1",
                 "Recommends: bluez, libsecret-1-0",
                 "Homepage: https://github.com/N1MAG/CommsPlan",
                 "Description: CommsPlan coordinated operations console for HF digital stations",

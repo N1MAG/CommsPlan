@@ -156,12 +156,18 @@ class EndpointLane:
                 closed=self._closed,
             )
 
-    def submit(self, work: EndpointWork) -> LaneSubmission:
+    def submit(self, work: EndpointWork, *, require_idle: bool = False) -> LaneSubmission:
         if work.endpoint_key != self.endpoint_key:
             raise ValueError("endpoint work was submitted to the wrong lane")
         with self._lock:
             if self._closed:
                 return LaneSubmission(self.endpoint_key, work.generation, "stopped", False)
+            # Observations must never replace, wake, or queue behind command work.
+            if require_idle and (
+                self._current is not None or self._future is not None or self._pending is not None
+                or self._circuit_open or self._monotonic_fn() < self._backoff_until
+            ):
+                return LaneSubmission(self.endpoint_key, work.generation, "busy", False)
             newest_generation = max(
                 self._current.generation if self._current else 0,
                 self._pending.generation if self._pending else 0,
@@ -309,14 +315,15 @@ class EndpointLane:
                 ):
                     raise ValueError("endpoint operation returned a result for another lane or generation")
                 operation_result = raw_result
-                succeeded = raw_result.status in {"applied_and_verified", "applied_unverified"}
+                succeeded = raw_result.status in {"applied_and_verified", "applied_unverified", "observed_targets_match"}
             elif isinstance(raw_result, Mapping):
                 succeeded = bool(raw_result.get("ok", True))
                 actual_state = raw_result.get("actual_state")
                 operation_result = EndpointResult.create(
                     endpoint_key=self.endpoint_key,
                     generation=work.generation,
-                    status="applied_unverified" if succeeded else ("rejected" if raw_result.get("safety_hold") else "failed"),
+                    status=("observed_targets_match" if succeeded and raw_result.get("observation_only") is True else
+                            "applied_unverified" if succeeded else ("rejected" if raw_result.get("safety_hold") else "failed")),
                     actual_state=actual_state if isinstance(actual_state, Mapping) else None,
                     reason_code="" if succeeded else str(raw_result.get("reason_code") or "operation_failed"),
                     detail=str(raw_result.get("detail") or ""),
@@ -353,7 +360,14 @@ class EndpointLane:
             self._timeout_reported = False
             if not timed_out:
                 completion = work.completion
-                if succeeded:
+                if succeeded and operation_result.status == "observed_targets_match":
+                    # A successful read is not a successful command generation.
+                    self._half_open = False
+                    self._last_result_status = "superseded" if superseded else operation_result.status
+                    result = (EndpointResult.create(endpoint_key=self.endpoint_key,
+                        generation=work.generation, status="superseded", reason_code="newer_generation_pending")
+                        if superseded else operation_result)
+                elif succeeded:
                     self._failure_count = 0
                     self._backoff_until = 0.0
                     self._circuit_open = False
@@ -428,12 +442,14 @@ class EndpointLaneRegistry:
         operation: EndpointOperation,
         completion: EndpointCompletion,
         timeout_s: float = 8.0,
+        require_idle: bool = False,
     ) -> LaneSubmission:
         with self._lock:
             if self._closed:
                 return LaneSubmission(endpoint_key, 0, "stopped", False)
             generation = self._generations.get(endpoint_key, 0) + 1
-            self._generations[endpoint_key] = generation
+            if not require_idle:
+                self._generations[endpoint_key] = generation
             lane = self._lanes.get(endpoint_key)
             if lane is None:
                 lane = EndpointLane(
@@ -445,8 +461,7 @@ class EndpointLaneRegistry:
                     max_backoff_s=self._max_backoff_s,
                 )
                 self._lanes[endpoint_key] = lane
-        return lane.submit(
-            EndpointWork(
+            work = EndpointWork(
                 endpoint_key=endpoint_key,
                 generation=generation,
                 occurrence_id=str(occurrence_id or generation),
@@ -454,11 +469,21 @@ class EndpointLaneRegistry:
                 completion=completion,
                 timeout_s=timeout_s,
             )
-        )
+            if require_idle:
+                submission = lane.submit(work, require_idle=True)
+                if submission.accepted:
+                    self._generations[endpoint_key] = generation
+                return submission
+            return lane.submit(work)
 
     def lane(self, endpoint_key: EndpointKey) -> Optional[EndpointLane]:
         with self._lock:
             return self._lanes.get(endpoint_key)
+
+    def is_latest(self, endpoint_key: EndpointKey, generation: int) -> bool:
+        """Check the newest submission; owners also fence endpoint rebinding."""
+        with self._lock:
+            return not self._closed and self._generations.get(endpoint_key) == generation
 
     def snapshots(self) -> Tuple[EndpointLaneSnapshot, ...]:
         with self._lock:

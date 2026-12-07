@@ -42,43 +42,40 @@ from freqinout.core.operator_application_configuration import (
     operator_launch_recipe, js8_profile_path_review_token, js8_profile_paths_need_review, application_issues,
     JS8_REVIEW_PATHS,
 )
+from freqinout.gui.responsive_geometry import WrappingControlLayout
 
 
 _COMPONENTS = ("flrig", "fldigi", "flmsg", "flamp")
 
-_TASK_SCOPE_FIELDS: dict[str, tuple[str, ...]] = {
-    "flrig_control": (
-        "settings_identity_mode", "host", "port", "flrig_application_path",
-        "flrig_configuration_path", "flrig_launch_control", "flrig_launch_at_startup",
-    ),
-    "fldigi_modem_logs": (
-        "settings_identity_mode", "fldigi_host", "secondary_port", "storage_path",
-        "secondary_storage_path", "fldigi_application_path", "fldigi_configuration_path",
-        "fldigi_launch_control", "fldigi_launch_at_startup",
-    ),
-    "flmsg": (
-        "settings_identity_mode", "flmsg_application_path", "flmsg_message_path",
-        "flmsg_configuration_path", "flmsg_launch_control", "flmsg_launch_at_startup",
-    ),
-    "flamp_signing": (
-        "settings_identity_mode", "flamp_application_path", "flamp_receive_path",
-        "flamp_configuration_path", "flamp_launch_control", "flamp_launch_at_startup",
-    ),
-}
-_TASK_SCOPE_COMPONENTS = {
-    "flrig_control": ("flrig",),
-    "fldigi_modem_logs": ("fldigi",),
-    "flmsg": ("flmsg",),
-    "flamp_signing": ("flamp",),
+from freqinout.core.software_task_configuration import (
+    _TASK_SCOPE_FIELDS, _TASK_SCOPE_COMPONENTS, _FAMILY_TASK_FIELDS,
+)
+
+_TASK_TITLES = {'application_profile': 'Application & profile', 'api_radio': 'API connection',
+    'message_storage': 'Message files', 'application_radio': 'Application & INI',
+    'runtime_paths': 'Data & VARA locations', 'launch': 'Launch behavior',
+    'message_folders': 'Message folders', 'advanced': 'All configuration fields'}
+
+_TASK_GUIDANCE = {
+    'application_profile': 'Choose the installation, native profile or launcher and a recognizable name. '
+                           'The message files are configured separately.',
+    'api_radio': 'Match the host, TCP API port and audio offset of this radio’s JS8Call instance.',
+    'message_storage': 'Choose this instance’s native message files and optional received-file monitoring. '
+                       'These choices do not relocate JS8Call data.',
+    'application_radio': 'Choose the existing VarAC installation and INI. Native updates remain a separate reviewed action.',
+    'runtime_paths': 'Review the existing VARA, database and incoming/outgoing file locations. Shared BBS settings keep their existing owner.',
+    'launch': 'Choose who starts the application and its startup/profile choices. Editing this section does not launch it.',
+    'message_folders': 'Choose the folders used by the existing Fast Light applications. Other component settings are retained.',
+    'advanced': 'All configuration fields remain available here. Save applies configuration; Save draft keeps unfinished work.',
 }
 
 
-def application_task_view_scope(task_key: str | None) -> dict:
+def application_task_view_scope(task_key: str | None, family_key: str | None = None) -> dict:
     """Resolve one presentation scope for both the editor and its suggestions."""
     key = str(task_key or "").strip().lower()
     return {
         "visible_components": _TASK_SCOPE_COMPONENTS.get(key),
-        "visible_fields": _TASK_SCOPE_FIELDS.get(key),
+        "visible_fields": _FAMILY_TASK_FIELDS.get(family_key, {}).get(key, _TASK_SCOPE_FIELDS.get(key)),
     }
 
 
@@ -142,6 +139,7 @@ class ApplicationSetupEditor(QWidget):
         self._loading = False
         self._busy = False
         self._dirty = False
+        self._compact_js8_launch_preview = False
         self._field_widgets: dict[str, QWidget] = {}
         self._field_labels: dict[str, QLabel] = {}
         self._browse_buttons: dict[str, QPushButton] = {}
@@ -158,6 +156,9 @@ class ApplicationSetupEditor(QWidget):
         self._component_layout_timer = QTimer(self)
         self._component_layout_timer.setSingleShot(True)
         self._component_layout_timer.timeout.connect(self._update_fast_light_component_layouts)
+        self._task_reveal_timer = QTimer(self)
+        self._task_reveal_timer.setSingleShot(True)
+        self._task_reveal_timer.timeout.connect(self._reveal_task_fields)
 
         self.setObjectName("operatorApplicationEditor")
         self.setAccessibleName("Application setup editor")
@@ -333,7 +334,48 @@ class ApplicationSetupEditor(QWidget):
         :meth:`values`, so a component editor can be used without losing the
         other Fast Light components or their launch identities.
         """
-        self.set_view_scope(**application_task_view_scope(task_key))
+        self.set_view_scope(**application_task_view_scope(task_key, self.family_key))
+        self.set_task_presentation(task_key)
+
+    def set_task_presentation(self, task_key: str | None) -> None:
+        """Make a scoped task direct, without another More-settings layer."""
+        self._task_reveal_timer.stop()
+        key = str(task_key or '')
+        scoped = self._visible_fields is not None
+        self.setup_guidance.setText(_TASK_GUIDANCE.get(key, self._default_setup_guidance))
+        self.more_button.setVisible(not scoped and key != 'advanced')
+        if scoped or key == 'advanced':
+            self.more_button.setChecked(True)
+            self.more_group.show()
+        self._normal_group.setTitle(_TASK_TITLES.get(key, 'Application'))
+        self.more_group.setTitle('Additional fields for this section' if scoped else 'More settings')
+        if scoped:
+            self._normal_group.setVisible(any(
+                self._normal_group.isAncestorOf(widget) and not widget.isHidden()
+                for widget in self._field_widgets.values()) or
+                any(not widget.isHidden() for widget in self._component_blocks.values()))
+            self.more_group.setVisible(any(
+                self.more_group.isAncestorOf(widget) and not widget.isHidden()
+                for widget in self._field_widgets.values()))
+        else:
+            self._normal_group.show()
+            self.more_group.setVisible(self.more_button.isChecked())
+        if scoped:
+            self._task_reveal_timer.start(0)
+
+    def _reveal_task_fields(self) -> None:
+        """One intentional section transition; never run from typing or paint."""
+        if not self.isVisible():
+            return
+        self._content_layout.activate()
+        target = next((widget for widget in self._field_widgets.values()
+                       if widget.isVisibleTo(self)), None)
+        if target is not None:
+            self.form_scroll.ensureWidgetVisible(target, 0, self.fontMetrics().height())
+
+    def set_compact_js8_launch_preview(self, compact: bool) -> None:
+        self._compact_js8_launch_preview = compact
+        self._update_launch_preview()
 
     def _set_field_visible(self, key: str, visible: bool) -> None:
         widget = self._field_widgets.get(key)
@@ -463,6 +505,23 @@ class ApplicationSetupEditor(QWidget):
         self.required_fields_label.setObjectName('operatorRequiredApplicationFields')
         self._content_layout.addWidget(self.required_fields_label)
         self._content_layout.addWidget(self.configuration_attention_label)
+        self.setup_guidance = QLabel({
+            'js8call': 'Configure in CommsPlan: the installation/profile, TCP connection, message files and startup choices. '
+                       'In JS8Call, use the corresponding profile and TCP API endpoint. '
+                       'Review message paths when changing profiles. Saving here does not edit JS8Call settings.',
+            'fast_light': 'Configure the components used by this radio: FLRig for control, FLDigi for the modem/logs, '
+                          'FLMsg for messages and FLAmp for file transfers. Match the endpoints and folders used by '
+                          'those applications. Component sections share one saved Fast Light configuration; hidden '
+                          'component values are retained.',
+            'varac': 'Choose the existing VarAC installation and INI, launch behavior and data locations. '
+                     'Review VARA, incoming/outgoing files and BBS paths in the additional settings. '
+                     'Native updates and shared BBS administration are separate reviewed actions.',
+        }.get(self.family_key, 'Review the connection, files and launch choices for this application.'))
+        self.setup_guidance.setTextFormat(Qt.PlainText)
+        self.setup_guidance.setWordWrap(True)
+        self.setup_guidance.setAccessibleName('What to configure in this application')
+        self._default_setup_guidance = self.setup_guidance.text()
+        self._content_layout.addWidget(self.setup_guidance)
 
         self._normal_group = QGroupBox("Application")
         self._normal_group.setObjectName("operatorApplicationNormalGroup")
@@ -493,12 +552,14 @@ class ApplicationSetupEditor(QWidget):
         self._build_more_form()
         self._content_layout.addStretch(1)
 
-        footer = QHBoxLayout()
+        footer = WrappingControlLayout(alignment=Qt.AlignLeft)
         footer.setSpacing(6)
         self.dirty_label = QLabel("Saved")
         self.dirty_label.setObjectName("operatorApplicationDirty")
         self.dirty_label.setAccessibleName("Application setup edit state")
-        footer.addWidget(self.dirty_label, 1)
+        self.dirty_label.setWordWrap(True)
+        self.dirty_label.setMinimumWidth(self.fontMetrics().horizontalAdvance('No unsaved changes'))
+        footer.addWidget(self.dirty_label)
         self.find_button = QPushButton("Find installed…")
         self.find_button.setObjectName("operatorApplicationFindButton")
         self.find_button.setAccessibleName("Find installed applications")
@@ -547,14 +608,25 @@ class ApplicationSetupEditor(QWidget):
             self.settings_identity_combo = self._add_combo(
                 self._normal_form,
                 "settings_identity_mode",
-                "Launches as",
+                "JS8Call profile or launcher",
                 (("Default profile", "default"), ("Named profile…", "isolated"), ("Use existing launcher", "custom_launcher")),
             )
+            launcher_hint = (
+                "For a script or desktop shortcut, choose Use existing launcher. "
+                "Paste the full command from Exec= into Launcher command."
+            )
+            self.settings_identity_combo.setToolTip(launcher_hint)
+            self.settings_identity_combo.setAccessibleDescription(launcher_hint)
+            self._field_labels["settings_identity_mode"].setToolTip(launcher_hint)
             self.settings_identity_combo.currentIndexChanged.connect(self._identity_changed)
+            self._add_path(self._normal_form, "launch_command", "Launcher command",
+                           "Paste the command or the value after Exec=", browse=False)
+            self._add_path(self._normal_form, "process_application_path", "JS8Call executable for status",
+                           "Full path to the executable started by the launcher", browse=False)
             launch_combo = self._add_combo(
                 self._normal_form,
                 "launch_control",
-                "Launch control",
+                "Who starts JS8Call",
                 (("CommsPlan launches", "cp"), ("I start the application", "operator"), ("Remote application", "remote")),
             )
             launch_combo.currentIndexChanged.connect(lambda _index, widget=launch_combo: self._launch_control_changed(widget.currentData()))
@@ -738,7 +810,7 @@ class ApplicationSetupEditor(QWidget):
             self._add_path(self.more_form, "wine_runner", "Wine runner", "wine, wine64, or selected runner")
             self._add_path(self.more_form, "wine_prefix", "Wine prefix", "Existing Wine prefix")
             self._add_path(self.more_form, "storage_path", "VarAC database", "Optional database file")
-            self._add_path(self.more_form, "secondary_storage_path", "VarAC incoming", "Optional incoming file")
+            self._add_path(self.more_form, "secondary_storage_path", "VarAC incoming", "Optional incoming folder")
             self._add_path(self.more_form, "vara_runtime_path", "VARA runtime", "Optional runtime file")
             self._add_path(self.more_form, "vara_ini_path", "VARA INI", "Optional INI file")
             self._add_path(self.more_form, "bbs_archive_path", "BBS archive folder", "Optional archive folder")
@@ -753,6 +825,11 @@ class ApplicationSetupEditor(QWidget):
         if "launch_command" not in self._field_widgets:
             self._add_path(self.more_form, "launch_command", "Custom command", "Optional structured launcher command", browse=False)
         self._add_path(self.more_form, "custom_argv", "Custom arguments", "Optional launcher arguments", browse=False)
+        if family == "js8call":
+            self._field_widgets["custom_argv"].setToolTip(
+                "These arguments go after the launch command. Put a full script or shortcut command "
+                "in Launcher command under Use existing launcher."
+            )
         if "working_directory" not in self._field_widgets:
             self._add_path(self.more_form, "working_directory", "Working directory", "Optional working directory")
         if family != "fast_light":
@@ -1039,6 +1116,8 @@ class ApplicationSetupEditor(QWidget):
         self._data[key] = value
         if self.family_key == "varac" and key == "configuration_path":
             self._data["existing_ini"] = value
+        if self.family_key == "js8call" and key == "process_application_path":
+            self._update_identity_visibility()
         self._mark_changed(key, value)
 
     def _spin_changed(self, key: str, value: int) -> None:
@@ -1133,22 +1212,29 @@ class ApplicationSetupEditor(QWidget):
         if rig is None or not hasattr(self, "settings_identity_combo"):
             return
         label = self._field_labels.get("rig_name")
-        visible = (self.family_key == "js8call" and self.settings_identity_combo.currentData() == "isolated"
+        identity = self.settings_identity_combo.currentData()
+        mapped = identity == "custom_launcher" and bool(self._data.get("process_application_path"))
+        visible = (self.family_key == "js8call" and (identity == "isolated" or mapped)
                    and (self._visible_fields is None or 'rig_name' in self._visible_fields))
         rig.setVisible(visible)
         if label is not None:
             label.setVisible(visible)
+        if mapped:
+            rig.setToolTip("Enter the child process's named profile. Leave blank for the default profile.")
+            label.setText("Native profile (blank for default)")
+        elif label is not None:
+            rig.setToolTip("")
+            label.setText("Named profile")
         config = self._field_widgets.get('configuration_path')
         if config is not None:
-            config.setToolTip('Location retained for configuration readback. Launches as selects the native JS8Call profile.')
-        launcher = self._field_widgets.get('launch_command')
-        if self.family_key == 'js8call' and launcher is not None:
-            custom = self.settings_identity_combo.currentData() == 'custom_launcher'
-            launcher.setEnabled(custom and not self._busy)
-            launcher_label = self._field_labels.get('launch_command')
-            if launcher_label is not None:
-                launcher_label.setEnabled(custom and not self._busy)
-            launcher.setToolTip('Used only when Launches as is Existing launcher. Default and named profiles use the selected application.')
+            config.setToolTip('Location retained for configuration readback. JS8Call profile or launcher selects the native profile.')
+        if self.family_key == 'js8call':
+            for key in ('launch_command', 'process_application_path'):
+                show_field = identity == 'custom_launcher' and (self._visible_fields is None or key in self._visible_fields)
+                self._field_widgets[key].setVisible(show_field)
+                self._field_labels[key].setVisible(show_field)
+                self._field_widgets[key].setEnabled(show_field and not self._busy)
+                self._field_labels[key].setEnabled(show_field and not self._busy)
 
     def focus_required_field(self, key):
         widget = self.field_widget(key) if key else None
@@ -1197,6 +1283,7 @@ class ApplicationSetupEditor(QWidget):
         self.required_fields_label.setVisible(bool(messages))
 
     def _mark_changed(self, key: str, value: object) -> None:
+        self._task_reveal_timer.stop()
         self._refresh_required_fields()
         self._dirty = self._data != self._baseline
         self._update_launch_preview()
@@ -1223,6 +1310,7 @@ class ApplicationSetupEditor(QWidget):
         }
         control = _text(self._data.get("launch_control") or "operator").lower()
         prefix = control_labels.get(control, "Launch selection")
+        compact_js8 = self.family_key == "js8call" and self._compact_js8_launch_preview
         try:
             recipe = operator_launch_recipe(self.family_key, self._data)
             component = (recipe.get("components") or [{}])[0]
@@ -1230,27 +1318,31 @@ class ApplicationSetupEditor(QWidget):
                 str(component.get("executable") or ""),
                 *(str(value) for value in component.get("arguments", ()) or ()),
             ]
-            if argv and argv[0]:
+            if compact_js8 and control != "cp":
+                label.setText("CommsPlan uses the selected profile or launcher to identify this JS8Call instance.")
+            elif argv and argv[0]:
                 preview = " ".join(shlex.quote(value) for value in argv)
-                label.setText(f"{prefix} · {preview}")
+                label.setText(f"{'Configured CommsPlan launch command' if compact_js8 else prefix} · {preview}")
             elif control == "cp":
-                label.setText(f"{prefix} · Choose an existing launcher or VarAC INI")
+                missing = "Choose a JS8Call application or launcher" if self.family_key == "js8call" else "Choose an existing launcher or VarAC INI"
+                label.setText(f"{prefix} · {missing}")
             else:
                 label.setText(f"{prefix} · No CommsPlan launch command")
         except (TypeError, ValueError) as exc:
             label.setText(f"{prefix} · {exc}")
         if self.family_key == 'js8call':
-            paths = '\n'.join(f"{self._field_labels[key].text() if key in self._field_labels else key.replace('_', ' ').capitalize()}: {self._data[key]}"
-                              for key in JS8_REVIEW_PATHS if self._data.get(key))
-            label.setText(label.text() + '\nProfile folder is for CommsPlan readback; it does not relocate JS8Call data.' + ('\n' + paths if paths else ''))
             review = js8_profile_paths_need_review(self._baseline, self._data)
+            if not compact_js8 or review:
+                paths = '\n'.join(f"{self._field_labels[key].text() if key in self._field_labels else key.replace('_', ' ').capitalize()}: {self._data[key]}"
+                                  for key in JS8_REVIEW_PATHS if self._data.get(key))
+                label.setText(label.text() + '\nProfile folder is for CommsPlan readback; it does not relocate JS8Call data.' + ('\n' + paths if paths else ''))
             self.profile_paths_ack.setVisible(review)
             acknowledged = self._data.get('profile_paths_acknowledged') == js8_profile_path_review_token(self._data)
             blocked = self.profile_paths_ack.blockSignals(True)
             self.profile_paths_ack.setChecked(acknowledged)
             self.profile_paths_ack.blockSignals(blocked)
             if review and not acknowledged:
-                label.setText(label.text() + '\nProfile changed: review retained paths under More settings before saving.')
+                label.setText(label.text() + '\nReview the retained paths shown above before saving the profile change.')
 
     def _refresh_dirty_label(self) -> None:
         # Clean values do not prove that the last save attempt succeeded.

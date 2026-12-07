@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from freqinout.core.daily_schedule_resolution import resolve_daily_schedule_segments
+from freqinout.core.net_source_identity import fldigi_net_includes_js8, net_source_identity
 from freqinout.core.operating_group_frequency import format_frequency_mhz
 from freqinout.core.schedule_targeting import (
     normalize_schedule_target_fields,
@@ -90,6 +91,15 @@ class ScheduleSegment:
         ):
             if key in self.raw and self.raw.get(key) not in (None, ""):
                 ref[key] = self.raw.get(key)
+        if self.source == "NET":
+            primary_js8 = str(self.raw.get("primary_js8call_group") or "").strip()
+            if primary_js8:
+                ref["primary_js8call_group"] = primary_js8
+            if fldigi_net_includes_js8(self.raw):
+                ref["tx_coordination_js8"] = 1
+                ref["tx_coordination_source_identity"] = net_source_identity(self.raw)
+                if self.start_utc == self.raw.get("start_utc"):
+                    ref["early_checkin"] = self.raw.get("early_checkin") or 0
         return ref
 
 
@@ -374,6 +384,28 @@ def _stable_source_key(row: Mapping[str, Any], source: str, row_signature: str, 
     }
     digest = hashlib.sha1(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
     return f"{source}:stable:{digest}"
+
+
+def canonical_source_key(row: Mapping[str, Any], source: str) -> str:
+    """The same detached source identity used by projection and source handoff.
+
+    Saved source rows need not have database IDs. Do not compare rendered labels
+    or guess a row position; duplicate matching keys remain ambiguous to callers.
+    """
+    return str(row.get("source_key") or _stable_source_key(
+        row, source, _row_signature(row, source), _source_row_id(row, source)))
+
+
+def source_handoff_context_matches(row: Mapping[str, Any], target: Mapping[str, Any], source: str) -> bool:
+    """Reject a stale contextual target without weakening stable row identity."""
+    if not isinstance(row, Mapping) or not isinstance(target, Mapping):
+        return False
+    # Legacy ID-only destinations remain supported. Context-rich projection
+    # targets must still describe this same recurrence/frequency/radio scope.
+    if any(key in target for key in ("day_utc", "day", "start_utc", "frequency", "band", "target_scope")):
+        return (_row_signature(row, source) == _row_signature(target, source)
+                and schedule_target_identity_parts(row) == schedule_target_identity_parts(target))
+    return True
 
 
 def _segment_raw(row: Mapping[str, Any], source: str, row_signature: str) -> Dict[str, Any]:
@@ -679,6 +711,7 @@ def _merge_adjacent_segments(segments: Sequence[ScheduleSegment]) -> List[Schedu
             and merged[-1].group_name == segment.group_name
             and merged[-1].operating_group_frequency_key == segment.operating_group_frequency_key
             and merged[-1].net_name == segment.net_name
+            and (segment.source != "NET" or merged[-1].row_signature == segment.row_signature)
             and merged[-1].raw.get("implicit_continuation") == segment.raw.get("implicit_continuation")
             and merged[-1].raw.get("resolution_provenance") == segment.raw.get("resolution_provenance")
             and merged[-1].raw.get("occurrence_start_utc") == segment.raw.get("occurrence_start_utc")

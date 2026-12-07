@@ -211,7 +211,7 @@ def build_regional_intelligence_from_db(
     except Exception:
         seconds = 0
     if seconds > 0:
-        since_utc = (now_utc - dt.timedelta(seconds=seconds)).replace(microsecond=0).isoformat()
+        since_utc = (now_utc - dt.timedelta(seconds=seconds)).isoformat()
     state_filter = str(state or "").strip().upper()
     observations = query_observations(
         db_path,
@@ -221,6 +221,7 @@ def build_regional_intelligence_from_db(
             search_text=str(search_text or "").strip(),
             state="",
             since_utc=since_utc,
+            until_utc=now_utc.isoformat(),
             limit=max(1, int(limit or 5000)),
         ),
         readonly=readonly,
@@ -392,7 +393,8 @@ def _evidence_items_for_observation(
     now: dt.datetime,
     station_index: Mapping[str, Mapping[str, object]],
 ) -> tuple[RegionalEvidenceItem, ...]:
-    event_time = _parse_time(obs.event_utc or obs.received_utc)
+    from freqinout.core.observation_time import observation_instant
+    event_time = observation_instant(obs.event_utc, obs.received_utc, as_of=now)
     if event_time is None:
         return ()
     age_hours = max(0.0, (now - event_time).total_seconds() / 3600.0)
@@ -408,9 +410,7 @@ def _evidence_items_for_observation(
     fema_region = STATE_TO_FEMA_REGION.get(state, "")
     if not fema_region:
         return ()
-    topics = tuple(
-        topic for topic in _usable_topics(obs.observed_topics) if _topic_has_visible_evidence(obs, topic)
-    )
+    topics = _topics_with_visible_evidence(obs, _usable_topics(obs.observed_topics))
     if topic_filter:
         topics = tuple(t for t in topics if t.lower() == topic_filter.lower())
     if not topics:
@@ -567,31 +567,31 @@ def _usable_topics(values: Sequence[object]) -> tuple[str, ...]:
 
 
 def _topic_has_visible_evidence(obs: Observation, topic: str) -> bool:
-    topic_name = str(topic or "").strip()
-    if not topic_name or is_no_report_placeholder(topic_name):
-        return False
-    topic_key = topic_name.casefold()
+    return bool(_topics_with_visible_evidence(obs, (topic,)))
+
+
+def _topics_with_visible_evidence(obs: Observation, topics: Sequence[str]) -> tuple[str, ...]:
+    """Apply the existing evidence rule once per observation, not per topic."""
+    wanted = tuple(str(topic or "").strip() for topic in topics
+                   if str(topic or "").strip() and not is_no_report_placeholder(topic))
+    if not wanted:
+        return ()
     provenance = obs.provenance if isinstance(obs.provenance, Mapping) else {}
     topic_evidence = provenance.get("topic_evidence")
+    evidenced = set()
+    wanted_keys = {topic.casefold() for topic in wanted}
     if isinstance(topic_evidence, Mapping):
-        for key, evidence in topic_evidence.items():
-            if str(key or "").strip().casefold() != topic_key:
-                continue
-            if searchable_text_values(evidence):
-                return True
-    visible_parts: list[object] = [
-        obs.subject,
-        obs.summary,
-        obs.status,
-        obs.urgency,
-    ]
-    for key in ("body", "text", "raw_text", "search_text", "detail", "message", "form_name"):
-        if key in provenance:
-            visible_parts.append(provenance.get(key))
-    normalized: set[str] = set()
-    for value in searchable_text_values(visible_parts):
-        normalized.update(term.casefold() for term in normalize_topic_terms(value))
-    return topic_key in normalized
+        evidenced.update(str(key or "").strip().casefold()
+                         for key, value in topic_evidence.items()
+                         if str(key or "").strip().casefold() in wanted_keys and searchable_text_values(value))
+    if any(topic.casefold() not in evidenced for topic in wanted):
+        visible_parts: list[object] = [obs.subject, obs.summary, obs.status, obs.urgency]
+        for key in ("body", "text", "raw_text", "search_text", "detail", "message", "form_name"):
+            if key in provenance:
+                visible_parts.append(provenance.get(key))
+        for value in searchable_text_values(visible_parts):
+            evidenced.update(term.casefold() for term in normalize_topic_terms(value))
+    return tuple(topic for topic in wanted if topic.casefold() in evidenced)
 
 
 def _state_for_observation(
@@ -599,6 +599,11 @@ def _state_for_observation(
     station_index: Mapping[str, Mapping[str, object]],
 ) -> str:
     source = str(obs.source_family or "").strip().lower()
+    state = str(obs.state or "").strip().upper()
+    if state in STATE_TO_FEMA_REGION and (source != "commstat" or not _commstat_scope_is_report_location(obs)):
+        # The established rule returns this authoritative state regardless of
+        # narrative inference; do not run an expensive inference then discard it.
+        return state
     text_state = _state_from_observation_text(obs)
     if source == "commstat" and _commstat_scope_is_report_location(obs) and text_state:
         return text_state

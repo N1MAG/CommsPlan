@@ -79,6 +79,7 @@ a = Analysis(
         (str(PRODUCT_METADATA), "."),
         ('freqinout/gui/qml', 'freqinout/gui/qml'),
         ('freqinout/resources/spotter_forms', 'freqinout/resources/spotter_forms'),
+        ('freqinout/data', 'freqinout/data'),
         ('config/leaflet', 'config/leaflet'),
         ('config/net_resources', 'config/net_resources'),
         ('config/propagation/prop_climatology.db', 'config/propagation'),
@@ -115,6 +116,19 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+# Some Qt wheels include static QML linker archives. These are build inputs,
+# not runtime plugins; keep the dynamic plugins and QML metadata intact.
+a.datas = [entry for entry in a.datas if not (
+    entry[0].replace("\\", "/").startswith("PySide6/Qt/qml/")
+    and entry[0].lower().endswith(".a")
+)]
+# PEP 610 receipts describe the builder's local install origin, not frozen
+# runtime identity. Keep distribution metadata/licenses while omitting these
+# local file URLs from every platform's package.
+a.datas = [entry for entry in a.datas if not (
+    Path(entry[0].replace("\\", "/")).name.lower() == "direct_url.json"
+    and Path(entry[0].replace("\\", "/")).parent.name.lower().endswith(".dist-info")
+)]
 pyz = PYZ(a.pure)
 
 exe = EXE(
@@ -149,6 +163,11 @@ coll = COLLECT(
     name='CommsPlan',
 )
 
+if sys.platform == 'win32':
+    runpy.run_path(str(ROOT / 'packaging' / 'windows_payload_manifest.py'))['write_manifest'](
+        coll.name, Path(coll.name).parent / 'windows-payload.sha256',
+    )
+
 if sys.platform == 'darwin':
     app = BUNDLE(
         coll,
@@ -163,6 +182,7 @@ if sys.platform == 'darwin':
             'CFBundleName': 'CommsPlan',
             'CFBundleShortVersionString': APP_VERSION,
             'CFBundleVersion': APP_VERSION,
+            'LSMinimumSystemVersion': '15.0',
             'LSApplicationCategoryType': 'public.app-category.utilities',
             'NSHighResolutionCapable': True,
         },

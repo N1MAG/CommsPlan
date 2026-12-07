@@ -102,12 +102,8 @@ def _locale_prefers_day_first() -> bool:
         return preferred
 
 
-def parse_varac_event_timestamp(
-    stamp: str,
-    *,
-    prefer_day_first: Optional[bool] = None,
-    tzinfo: Optional[dt.tzinfo] = None,
-) -> Optional[dt.datetime]:
+def _timestamp_fields(stamp: str):
+    """Shared numeric eligibility, including the legacy permissive separators."""
     raw = str(stamp or "").strip()
     if len(raw) < 19:
         return None
@@ -122,14 +118,39 @@ def parse_varac_event_timestamp(
     except Exception:
         return None
 
+    return left, right, year, hour, minute, second
+
+
+def _day_first(left: int, right: int, preferred: Optional[bool]) -> bool:
     if left > 12 and right <= 12:
-        day_first = True
-    elif right > 12 and left <= 12:
-        day_first = False
-    elif prefer_day_first is not None:
-        day_first = bool(prefer_day_first)
-    else:
-        day_first = _locale_prefers_day_first()
+        return True
+    if right > 12 and left <= 12:
+        return False
+    return bool(preferred) if preferred is not None else _locale_prefers_day_first()
+
+
+def observe_varac_timestamp_locale(stamp: str) -> None:
+    """Retain parser locale-cache effects when the resulting date is unused.
+
+    Even numerically invalid dates/times observe locale after field conversion
+    in the original parser. Do not replace this with a valid-date/regex check.
+    """
+    fields = _timestamp_fields(stamp)
+    if fields is not None:
+        _day_first(fields[0], fields[1], None)
+
+
+def parse_varac_event_timestamp(
+    stamp: str,
+    *,
+    prefer_day_first: Optional[bool] = None,
+    tzinfo: Optional[dt.tzinfo] = None,
+) -> Optional[dt.datetime]:
+    fields = _timestamp_fields(stamp)
+    if fields is None:
+        return None
+    left, right, year, hour, minute, second = fields
+    day_first = _day_first(left, right, prefer_day_first)
 
     day = left if day_first else right
     month = right if day_first else left

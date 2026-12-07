@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import os
 import re
 import sqlite3
-from dataclasses import dataclass
-from pathlib import Path
+import stat
+from dataclasses import dataclass, replace
+from pathlib import Path, PureWindowsPath
 from typing import Iterable, List, Mapping, Optional, Tuple
 
 from freqinout.core.config_paths import get_config_dir
@@ -14,7 +16,7 @@ from freqinout.core.checkins_db import ensure_operator_checkins_schema
 from freqinout.core.logger import log
 from freqinout.core.varac_log_parser import parse_varac_event_timestamp_to_epoch
 from freqinout.core.varac_bbs_config import base_callsign, callsigns_match, normalize_callsign, parse_callsign_list
-from freqinout.core.varac_file_action import delete_file, quarantine_file, VaracFileActionResult
+from freqinout.core.varac_file_action import delete_file, quarantine_file, file_identity, VaracFileActionResult
 
 
 EVENT_TS_RE = re.compile(r"^(?P<stamp>\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2})\s+-\s+(?P<body>.*)$")
@@ -40,6 +42,8 @@ class VaracTransferEvent:
     log_path: str
     sender_source: str = ""
     sender_candidates: Tuple[str, ...] = ()
+    log_epoch: int = 0
+    logged_file_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,7 @@ class VaracGuardRunResult:
     pending_events: int
     skipped_events: int
     summary: str
+    review_events: int = 0
 
 
 def _normalize_call(value: object) -> str:
@@ -141,7 +146,7 @@ def _read_log_increment(
     cursor: Mapping[str, object],
     *,
     initial_max_bytes: int = 262144,
-    overlap_bytes: int = 4096,
+    overlap_bytes: int = 0,
 ) -> Tuple[str, dict, bool]:
     try:
         stat = path.stat()
@@ -166,20 +171,23 @@ def _read_log_increment(
             or (previous_device and device and previous_device != device)
         )
     )
-    if rotated:
+    rewritten = bool(previous_offset and size == previous_offset and previous_mtime_ns
+                     and current_mtime_ns != previous_mtime_ns)
+    epoch = int(cursor.get("epoch", 0) or 0) + int(rotated or rewritten)
+    extra = {} if rotated or rewritten else dict(cursor)
+    if rotated or rewritten:
         start = max(0, size - max(1, int(initial_max_bytes)))
     elif previous_offset > 0:
         if size <= previous_offset:
-            if size == previous_offset and previous_mtime_ns and current_mtime_ns and current_mtime_ns != previous_mtime_ns:
-                start = max(0, size - max(1, int(initial_max_bytes)))
-            else:
-                return "", {
+            return "", {
+                    **extra,
                     "path": str(path),
                     "offset": size,
                     "size": size,
                     "mtime_ns": current_mtime_ns,
                     "inode": inode,
                     "device": device,
+                    "epoch": epoch,
                 }, True
         else:
             start = max(0, previous_offset - max(0, int(overlap_bytes)))
@@ -189,18 +197,22 @@ def _read_log_increment(
     try:
         with path.open("rb") as handle:
             handle.seek(start)
-            text = handle.read().decode("utf-8", errors="replace")
+            payload = handle.read(max(1, int(initial_max_bytes)))
+            offset = start + len(payload)
+            text = payload.decode("utf-8", errors="replace")
     except Exception as exc:
         log.debug("varac_guard: failed to read %s: %s", path, exc)
         return "", dict(cursor or {}), False
 
     return text, {
+        **extra,
         "path": str(path),
-        "offset": size,
+        "offset": offset,
         "size": size,
         "mtime_ns": current_mtime_ns,
         "inode": inode,
         "device": device,
+        "epoch": epoch,
     }, True
 
 
@@ -237,18 +249,38 @@ def _split_events(text: str) -> List[str]:
 
 
 def _extract_sender_from_fields(body: str) -> str:
+    values = _explicit_senders(body)
+    return values[0] if len(values) == 1 else ""
+
+
+def _explicit_senders(body: str) -> Tuple[str, ...]:
     patterns = [
-        r"\bFROM\b\s*[:=]?\s*([A-Z0-9/]{3,15})",
-        r"\bDE\b\s*([A-Z0-9/]{3,15})",
-        r"\bSENDER\b\s*[:=]?\s*([A-Z0-9/]{3,15})",
-        r"\bCALLSIGN\b\s*[:=]?\s*([A-Z0-9/]{3,15})",
+        r"\bFROM\b\s*[:=]?\s*([A-Z0-9/]{3,15})(?=$|[\s;,|)])",
+        r"\bDE\b\s*([A-Z0-9/]{3,15})(?=$|[\s;,|)])",
+        r"\bSENDER\b\s*[:=]?\s*([A-Z0-9/]{3,15})(?=$|[\s;,|)])",
+        r"\bCALLSIGN\b\s*[:=]?\s*([A-Z0-9/]{3,15})(?=$|[\s;,|)])",
     ]
-    upper = body.upper()
-    for pattern in patterns:
-        match = re.search(pattern, upper)
-        if match:
-            return _normalize_call(match.group(1))
-    return ""
+    fields = []
+    for line in body.upper().splitlines():
+        # Quoted text is opaque regardless of whether a FILE field follows it.
+        # An unmatched quote makes this line's identity grammar ambiguous.
+        line = re.sub(r'"[^"]*"', ' ', line)
+        if '"' in line:
+            continue
+        # File payload is opaque: words such as FROM/DE in a filename are not
+        # sender fields. Only the receipt prefix or explicit metadata lines may
+        # establish identity, before the filename value starts.
+        file_field = FILENAME_RE.search(line)
+        if not file_field:
+            file_field = TRAILING_FILE_RE.search(line)
+        prefix = line[:file_field.start()] if file_field else line
+        if "FILE SUCCESSFULLY RECEIVED" in prefix:
+            prefix = prefix.split("FILE SUCCESSFULLY RECEIVED", 1)[1]
+        elif not re.match(r"^\s*(?:FROM|DE|SENDER|CALLSIGN)\b", prefix):
+            continue
+        fields.extend(_normalize_call(match.group(1)) for pattern in patterns
+                      for match in re.finditer(pattern, prefix))
+    return tuple(dict.fromkeys(fields))
 
 
 def _extract_sender_guess(body: str) -> str:
@@ -262,9 +294,12 @@ def _extract_sender_guess(body: str) -> str:
 
 def _validated_sender_for_file_event(body: str, active_remote: str) -> tuple[str, str, Tuple[str, ...]]:
     session_sender = _normalize_call(active_remote)
-    line_sender = _extract_sender_from_fields(body)
+    explicit = _explicit_senders(body)
+    line_sender = explicit[0] if explicit else ""
     guessed_sender = _extract_sender_guess(body)
-    candidates = tuple(dict.fromkeys(item for item in (session_sender, line_sender, guessed_sender) if item))
+    candidates = tuple(dict.fromkeys(item for item in (session_sender, *explicit, guessed_sender) if item))
+    if any(not _callsign_matches(line_sender, item) for item in explicit):
+        return "", "sender_conflict", candidates
     if session_sender and line_sender and not _callsign_matches(session_sender, line_sender):
         return "", "sender_conflict", candidates
     if session_sender:
@@ -280,15 +315,72 @@ def _extract_filename(body: str) -> str:
     for regex in (FILENAME_RE, QUOTED_FILE_RE, TRAILING_FILE_RE):
         match = regex.search(body)
         if match:
-            candidate = str(match.group(1) or "").strip().strip(".")
+            candidate = str(match.group(1) or "").strip()
+            if len(candidate) >= 2 and candidate[0] == candidate[-1] == '"':
+                candidate = candidate[1:-1]
             if candidate:
                 return candidate
     return ""
 
 
-def parse_varac_transfer_events(text: str, *, log_path: str = "") -> List[VaracTransferEvent]:
+def _native_receipt_path(body: str) -> str:
+    """Literal path emitted by released VarAC; never guess URL encodings/names."""
+    paths = tuple(dict.fromkeys(re.findall(
+        r"(?im)^FILE SUCCESSFULLY RECEIVED:\s*file://([^\r\n]+)$", body)))
+    if len(paths) > 1:
+        return "ambiguous native receipt paths"
+    if not paths:
+        return ""
+    raw = paths[0].strip()
+    name = PureWindowsPath(raw).name
+    if any(value.strip().strip('"') != name for value in FILENAME_RE.findall(body)
+           if not value.strip().startswith("//")):
+        return "conflicting native receipt filename"
+    return raw
+
+
+def _contained_native_receipt(event: VaracTransferEvent, incoming_dir: Path) -> Optional[Path]:
+    raw = event.logged_file_path
+    if not raw or any(ord(ch) < 32 for ch in raw) or raw.startswith(("//", "\\\\")):
+        return None
+    # No percent-decoding: a literal percent name and an encoded name could be
+    # different files. Unknown encodings remain reviewable, not guessed.
+    if "%" in raw or " (Size:" in raw or any(ch in raw for ch in '<>"'):
+        return None
+    if re.match(r"^[A-Za-z]:[\\/]", raw):
+        parts = PureWindowsPath(raw).parts
+        if ".." in parts:
+            return None
+        if os.name == "nt":
+            path = Path(raw)
+        else:
+            # Derive only from this log's explicit Wine instance, not the
+            # process-wide/default prefix (which may belong to another radio).
+            log_parts = Path(event.log_path).parts
+            drive_index = next((i for i,p in enumerate(log_parts) if re.fullmatch(r"drive_[A-Za-z]", p)), None)
+            if drive_index is None or not Path(event.log_path).is_absolute():
+                return None
+            prefix = Path(*log_parts[:drive_index])
+            drive = raw[0].lower()
+            mapping = prefix/'dosdevices'/(drive+':')
+            root = mapping.resolve() if mapping.is_symlink() else prefix/('drive_'+drive)
+            path = root.joinpath(*parts[1:])
+    else:
+        path = Path(raw)
+        if not path.is_absolute() or ".." in path.parts:
+            return None
+    try:
+        return path if path.parent.resolve() == incoming_dir.resolve() and _safe_filename(path.name) else None
+    except (OSError, ValueError):
+        return None
+
+
+def parse_varac_transfer_events(text: str, *, log_path: str = "", session_state: Optional[dict] = None,
+                                log_epoch: int = 0) -> List[VaracTransferEvent]:
     events: List[VaracTransferEvent] = []
-    active_remote = ""
+    context = session_state if session_state is not None else {}
+    active_remote = str(context.get("sender", "") or "")
+    session_ts = float(context.get("timestamp", 0) or 0)
     for block in _split_events(text):
         lines = [line for line in block.splitlines() if line.strip()]
         if not lines:
@@ -298,12 +390,20 @@ def parse_varac_transfer_events(text: str, *, log_path: str = "") -> List[VaracT
             continue
         body = "\n".join([match.group("body")] + lines[1:]).strip()
         upper = body.upper()
-        connected = CONNECTED_RE.search(upper)
+        timestamp = _parse_timestamp(match.group("stamp"))
+        # Connection identity is bounded to observed activity in this log epoch.
+        # No disconnected/expired/reversed-time session may authorize a file.
+        if timestamp <= 0 or (session_ts and (timestamp < session_ts or timestamp - session_ts > 1800)):
+            active_remote = ""
+            session_ts = 0.0
+        connected = CONNECTED_RE.match(upper)
         if connected:
             active_remote = _normalize_call(connected.group(1))
+            session_ts = timestamp
             continue
-        if DISCONNECT_RE.search(upper):
+        if DISCONNECT_RE.match(upper):
             active_remote = ""
+            session_ts = 0.0
             continue
         if "FILE SUCCESSFULLY RECEIVED" not in upper:
             continue
@@ -311,15 +411,18 @@ def parse_varac_transfer_events(text: str, *, log_path: str = "") -> List[VaracT
         filename = _extract_filename(body)
         events.append(
             VaracTransferEvent(
-                timestamp_utc=_parse_timestamp(match.group("stamp")),
+                timestamp_utc=timestamp,
                 sender=sender,
                 filename=filename,
                 raw_line=block,
                 log_path=log_path,
                 sender_source=sender_source,
                 sender_candidates=sender_candidates,
+                log_epoch=log_epoch,
+                logged_file_path=_native_receipt_path(body),
             )
         )
+    context.update(sender=active_remote, timestamp=session_ts)
     return events
 
 
@@ -352,6 +455,7 @@ def _state_key(event: VaracTransferEvent) -> str:
             str(int(event.timestamp_utc or 0.0)),
             event.sender,
             event.filename.lower(),
+            *([str(event.log_epoch)] if event.log_epoch else []),
         ]
     )
 
@@ -365,6 +469,8 @@ def _event_to_state(event: VaracTransferEvent) -> dict:
         "log_path": event.log_path,
         "sender_source": event.sender_source,
         "sender_candidates": list(event.sender_candidates),
+        "log_epoch": event.log_epoch,
+        "logged_file_path": event.logged_file_path,
     }
 
 
@@ -385,45 +491,33 @@ def _event_from_state(value: object) -> Optional[VaracTransferEvent]:
             log_path=str(value.get("log_path", "") or ""),
             sender_source=str(value.get("sender_source", "") or ""),
             sender_candidates=candidates,
+            log_epoch=int(value.get("log_epoch", 0) or 0),
+            logged_file_path=str(value.get("logged_file_path", "") or ""),
         )
     except Exception:
         return None
 
 
 def _candidate_files(incoming_dir: Path, filename: str) -> List[Path]:
-    if not filename:
+    if not _safe_filename(filename):
         return []
     candidates: List[Path] = []
-    exact = incoming_dir / filename
-    if exact.exists():
-        candidates.append(exact)
-    wanted = filename.lower()
-    for child in incoming_dir.iterdir():
-        if not child.is_file():
-            continue
-        if child.name.lower() == wanted:
-            candidates.append(child)
+    # A bounded directory walk also detects case collisions on case-sensitive
+    # systems; an exact match must not silently win over another case variant.
+    with os.scandir(incoming_dir) as entries:
+        for index, entry in enumerate(entries):
+            if index >= 4096:
+                raise ValueError("incoming_folder_scan_limit")
+            if entry.name.casefold() == filename.casefold():
+                candidates.append(incoming_dir / entry.name)
     return candidates
 
 
-def _latest_recent_file(incoming_dir: Path, *, since_ts: float, retry_seconds: int) -> Optional[Path]:
-    newest: Optional[Path] = None
-    newest_mtime = 0.0
-    deadline = since_ts - max(5, int(retry_seconds))
-    for child in incoming_dir.iterdir():
-        if not child.is_file():
-            continue
-        try:
-            st = child.stat()
-        except Exception:
-            continue
-        mtime = float(st.st_mtime or 0.0)
-        if mtime < deadline:
-            continue
-        if mtime > newest_mtime:
-            newest = child
-            newest_mtime = mtime
-    return newest
+def _safe_filename(filename: str) -> bool:
+    return bool(filename and filename not in {".", ".."}
+                and filename == filename.strip() and not filename.endswith(".")
+                and not any(ch in filename for ch in '/\\:')
+                and not any(ord(ch) < 32 for ch in filename))
 
 
 def _resolve_incoming_dir(settings) -> Optional[Path]:
@@ -505,20 +599,28 @@ class _UnavailableOperatorTrust(set):
 def _operator_allowed_callsigns(settings):
     if _operator_history_trust_enabled(settings):
         policy_text = settings.get("varac_guard_access_policy_v1", "") if settings is not None else ""
-        if policy_text:
+        if policy_text is not None and policy_text != '':
             from freqinout.core.bbs_access_policy import (
-                normalize_access_policy, refresh_access_policy, load_access_families,
+                normalize_access_policy, refresh_access_policy, load_access_families, load_access_membership,
             )
-            policy = normalize_access_policy(policy_text)
-            if not policy["group_sources"]:
+            try:
+                policy = normalize_access_policy(policy_text)
+            except ValueError:
+                return _UnavailableOperatorTrust()
+            if not policy["group_sources"] and not policy.get('role_sources'):
                 return set(policy["manual_callsigns"])
             try:
                 db_path = getattr(settings, "db_path", None)
                 roster_path = Path(db_path).with_name("freqinout_nets.db") if db_path else _local_operator_db_path()
-                live = refresh_access_policy(policy, load_access_families(roster_path))
+                if policy.get('role_sources'):
+                    snapshot = load_access_membership(roster_path)
+                    live = refresh_access_policy(policy, snapshot['families'], snapshot['roles'])
+                else:
+                    live = refresh_access_policy(policy, load_access_families(roster_path))
                 # Newly trusted members require reviewed refresh; revoked trust
                 # and removed memberships cease authorizing on the next check.
                 trusted = set(policy["resolved_group_callsigns"]) & set(live["resolved_group_callsigns"])
+                trusted.update(set(policy.get('resolved_role_callsigns', ())) & set(live.get('resolved_role_callsigns', ())))
             except Exception:
                 return _UnavailableOperatorTrust(policy["manual_callsigns"])
             allowed = set(policy["manual_callsigns"]) | trusted
@@ -573,6 +675,21 @@ def evaluate_varac_guard_event(
         )
 
     sender = _normalize_call(event.sender)
+    mode = str(settings.get("varac_guard_mode", "Log only") or "Log only").strip().lower() if settings is not None else "log only"
+    now = float(now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc).timestamp())
+    age = now - float(event.timestamp_utc or 0)
+
+    def uncertain(reason: str, *, terminal: bool = False):
+        if mode == "log only":
+            return (VaracGuardDecision(action="review", reason=reason, sender=sender,
+                                       filename=event.filename, log_path=event.log_path), None, True)
+        finished = terminal or age >= max(1, retry_seconds)
+        return (VaracGuardDecision(action="review" if finished else "pending", reason=reason, sender=sender,
+                                   filename=event.filename, log_path=event.log_path), None, finished)
+
+    # Persisted legacy/guessed/conflicting identity cannot authorize or destroy.
+    if not sender or event.sender_source not in {"line", "session"}:
+        return uncertain("sender_evidence_uncertain")
     if operator_callsigns is None:
         operator_callsigns = _operator_allowed_callsigns(settings)
     allow_reason = _sender_allow_reason(sender, settings, operator_callsigns=operator_callsigns)
@@ -591,9 +708,14 @@ def evaluate_varac_guard_event(
             None, False,
         )
 
-    mode = str(settings.get("varac_guard_mode", "Log only") or "Log only").strip().lower() if settings is not None else "log only"
-    state = state or {}
+    if state is None:
+        state = {}
     filename = str(event.filename or "").strip()
+    if event.logged_file_path:
+        native_path = _contained_native_receipt(event, incoming_dir)
+        if native_path is None:
+            return uncertain("native_receipt_path_unverified", terminal=True)
+        filename = native_path.name
     deny_reason = _deny_reason_for_event(event)
     if _is_fio_generated_helper_file(filename):
         return (
@@ -602,16 +724,20 @@ def evaluate_varac_guard_event(
             True,
         )
 
-    candidates = _candidate_files(incoming_dir, filename)
-    if not candidates and event.timestamp_utc > 0:
-        fallback = _latest_recent_file(incoming_dir, since_ts=event.timestamp_utc, retry_seconds=retry_seconds)
-        if fallback is not None:
-            candidates = [fallback]
+    if not _safe_filename(filename):
+        return uncertain("filename_evidence_unsafe_or_missing", terminal=bool(filename))
+    if not math.isfinite(event.timestamp_utc) or not math.isfinite(now) or event.timestamp_utc <= 0 or age < -5:
+        return uncertain("event_time_uncertain", terminal=True)
+    if age > max(1, retry_seconds):
+        return uncertain("file_association_expired", terminal=True)
+    try:
+        candidates = _candidate_files(incoming_dir, filename)
+    except (OSError, ValueError):
+        return uncertain("incoming_folder_unavailable_or_too_large")
+    if len(candidates) > 1:
+        return uncertain("filename_ambiguous", terminal=True)
 
     if not candidates:
-        age = 0.0
-        if now_utc is not None and event.timestamp_utc > 0:
-            age = max(0.0, float(now_utc) - float(event.timestamp_utc))
         if age < float(retry_seconds):
             return (
                 VaracGuardDecision(action="pending", reason="waiting_for_delayed_file_write", sender=sender, filename=filename, log_path=event.log_path),
@@ -632,7 +758,9 @@ def evaluate_varac_guard_event(
             True,
         )
     try:
-        st = src.stat()
+        st = src.lstat()
+        if not stat.S_ISREG(st.st_mode) or src.is_symlink() or src.parent.resolve() != incoming_dir.resolve():
+            return uncertain("file_not_contained_regular_file", terminal=True)
     except Exception:
         return (
             VaracGuardDecision(action="pending", reason="file_stat_unavailable", sender=sender, filename=filename, source_path=str(src), log_path=event.log_path),
@@ -648,6 +776,14 @@ def evaluate_varac_guard_event(
             None,
             True,
         )
+    if st.st_mtime > min(now + 5, event.timestamp_utc + max(1, retry_seconds)):
+        return uncertain("file_time_uncertain", terminal=True)
+    associations = state.setdefault("file_associations", {})
+    association_key = _state_key(event)
+    identity = list(file_identity(st))
+    if association_key in associations and associations[association_key] != identity:
+        return uncertain("file_changed_since_receipt", terminal=True)
+    associations[association_key] = identity
 
     if mode == "log only":
         return (
@@ -657,7 +793,9 @@ def evaluate_varac_guard_event(
         )
 
     if mode == "delete unauthorized files":
-        result = delete_file(src)
+        result = delete_file(src, expected_identity=file_identity(st), incoming_dir=incoming_dir)
+        if result.reason != "deleted":
+            return uncertain(result.reason, terminal=result.reason in {"file_changed_before_action", "incoming_folder_changed", "verified_file_action_unavailable"})
         return (
             VaracGuardDecision(action="delete", reason=deny_reason, sender=sender, filename=filename, source_path=str(src), log_path=event.log_path),
             result,
@@ -666,7 +804,10 @@ def evaluate_varac_guard_event(
 
     if mode == "quarantine unauthorized files":
         quarantine_dir = _resolve_quarantine_dir(settings, incoming_dir)
-        result = quarantine_file(src, quarantine_dir)
+        result = quarantine_file(src, quarantine_dir, expected_identity=file_identity(st), incoming_dir=incoming_dir)
+        if result.reason != "quarantined":
+            decision, _, done = uncertain(result.reason, terminal=bool(result.destination) or result.reason in {"file_changed_before_action", "incoming_folder_changed", "verified_file_action_unavailable"})
+            return replace(decision, source_path=str(src), destination_path=result.destination), result, done
         return (
             VaracGuardDecision(action="quarantine", reason=deny_reason, sender=sender, filename=filename, source_path=str(src), destination_path=result.destination, log_path=event.log_path),
             result,
@@ -682,11 +823,11 @@ def evaluate_varac_guard_event(
 
 def run_varac_guard(settings, *, retry_seconds: Optional[int] = None) -> VaracGuardRunResult:
     if not bool(settings.get("varac_guard_enabled", False) if settings is not None else False):
-        return VaracGuardRunResult(0, 0, 0, 0, 0, 0, 0, 0, "BBS Access Guard disabled")
+        return VaracGuardRunResult(0, 0, 0, 0, 0, 0, 0, 0, "File RX Guard disabled")
 
     log_paths = resolve_varac_traffic_log_paths(settings)
     if not log_paths:
-        summary = "BBS Access Guard enabled, but no VarAC traffic log was found"
+        summary = "File RX Guard enabled, but no VarAC traffic log was found"
         try:
             settings.set("varac_guard_last_summary", summary)
         except Exception:
@@ -717,9 +858,11 @@ def run_varac_guard(settings, *, retry_seconds: Optional[int] = None) -> VaracGu
     unauthorized = 0
     deleted = 0
     quarantined = 0
+    review = 0
     pending = 0
     skipped = 0
     recent_decisions: List[dict] = []
+    buffered_receipts = 0
     events_by_key: dict[str, VaracTransferEvent] = {}
     for event in pending_events:
         key = _state_key(event)
@@ -727,18 +870,67 @@ def run_varac_guard(settings, *, retry_seconds: Optional[int] = None) -> VaracGu
             events_by_key[key] = event
 
     for log_path in log_paths:
+        log_path = Path(log_path)
         cursor_key = _log_cursor_key(log_path)
         text, next_cursor, readable = _read_log_increment(log_path, log_cursor_map.get(cursor_key, {}))
         if readable:
             log_cursor_map[cursor_key] = next_cursor
-        for event in parse_varac_transfer_events(text, log_path=str(log_path)):
+        epoch = int(next_cursor.get("epoch", 0) or 0)
+        # Pending events belong to their original file epoch, never a replacement
+        # log/session. Retain no destructive association across rotation/rewrite.
+        for key, old_event in list(events_by_key.items()):
+            if _log_cursor_key(Path(old_event.log_path)) == cursor_key and old_event.log_epoch != epoch:
+                events_by_key.pop(key)
+                review += 1
+        if not text:
+            buffered_receipts += int("FILE SUCCESSFULLY RECEIVED" in str(next_cursor.get("event_tail", "")).upper())
+            continue
+        text = str(next_cursor.pop("event_tail", "") or "") + str(next_cursor.pop("line_tail", "") or "") + text
+        if next_cursor.get("discard_event"):
+            recovery = re.search(r"(?m)^\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}\s+-\s+", text)
+            if recovery is None:
+                continue
+            text = text[recovery.start():]
+            next_cursor.pop("discard_event", None)
+        if not text.endswith(("\n", "\r")):
+            split = text.rfind("\n")
+            tail = text[split + 1:]
+            next_cursor["line_tail"] = tail if len(tail) <= 4096 else ""
+            if len(tail) > 4096:
+                next_cursor.pop("session", None)
+                next_cursor["discard_event"] = True
+                next_cursor.pop("event_tail", None)
+                next_cursor.pop("line_tail", None)
+                review += 1
+                continue
+            text = text[:split + 1] if split >= 0 else ""
+        headers = list(re.finditer(r"(?m)^\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}\s+-\s+", text))
+        if headers:
+            # A following timestamp closes the previous multiline record.
+            # EOF/newline alone cannot prove that a conflicting continuation
+            # will not follow in the next flush/worker chunk.
+            tail = text[headers[-1].start():]
+            if len(tail) <= 16384:
+                next_cursor["event_tail"] = tail
+                buffered_receipts += int("FILE SUCCESSFULLY RECEIVED" in tail.upper())
+            else:
+                next_cursor.pop("session", None)
+                next_cursor["discard_event"] = True
+                review += 1
+                continue
+            text = text[:headers[-1].start()]
+        context = dict(next_cursor.get("session", {}) or {})
+        for event in parse_varac_transfer_events(text, log_path=str(log_path), session_state=context, log_epoch=epoch):
             key = _state_key(event)
             if key and key not in seen:
                 events_by_key[key] = event
+        next_cursor["session"] = context
 
     next_pending_events: List[dict] = []
     # One roster snapshot per worker scan, not one SQL read per received file.
-    operator_callsigns = _operator_allowed_callsigns(settings) if events_by_key else ()
+    operator_callsigns = _operator_allowed_callsigns(settings) if any(
+        event.sender and event.sender_source in {"line", "session"} for event in events_by_key.values()
+    ) else ()
     for key, event in events_by_key.items():
         scanned += 1
         if key in seen:
@@ -760,6 +952,9 @@ def run_varac_guard(settings, *, retry_seconds: Optional[int] = None) -> VaracGu
             next_pending_events.append(_event_to_state(event))
         elif decision.action == "skip":
             skipped += 1
+        elif decision.action == "review":
+            review += 1
+            processed += 1
         else:
             processed += 1
             unauthorized += 1
@@ -772,7 +967,7 @@ def run_varac_guard(settings, *, retry_seconds: Optional[int] = None) -> VaracGu
             processed_keys.append(key)
             if len(processed_keys) > 256:
                 processed_keys = processed_keys[-256:]
-        if decision.action in {"allow", "log_only", "delete", "quarantine"}:
+        if decision.action in {"allow", "log_only", "delete", "quarantine", "review", "pending"}:
             recent_decisions.append(
                 {
                     "action": decision.action,
@@ -780,6 +975,8 @@ def run_varac_guard(settings, *, retry_seconds: Optional[int] = None) -> VaracGu
                     "sender": decision.sender,
                     "filename": decision.filename,
                     "log_path": decision.log_path,
+                    "source_path": decision.source_path,
+                    "destination_path": decision.destination_path,
                 }
             )
             if len(recent_decisions) > 20:
@@ -790,6 +987,10 @@ def run_varac_guard(settings, *, retry_seconds: Optional[int] = None) -> VaracGu
     state["processed_event_keys"] = processed_keys
     state["log_cursors"] = log_cursor_map
     state["pending_events"] = next_pending_events[-128:]
+    pending_keys = {_state_key(event) for item in state["pending_events"] if (event := _event_from_state(item)) is not None}
+    state["file_associations"] = {key: value for key, value in state.get("file_associations", {}).items() if key in pending_keys}
+    overflow = max(0, len(next_pending_events) - 128)
+    review += overflow
     state["last_run_utc"] = now_utc
     state["last_summary"] = {
         "scanned_events": scanned,
@@ -800,14 +1001,15 @@ def run_varac_guard(settings, *, retry_seconds: Optional[int] = None) -> VaracGu
         "quarantined_files": quarantined,
         "pending_events": pending,
         "skipped_events": skipped,
+        "review_events": review,
     }
     state["last_decisions"] = recent_decisions
     _save_guard_state(settings, state)
 
     summary = (
-        f"BBS Access Guard {str(settings.get('varac_guard_mode', 'Log only') or 'Log only')} | "
+        f"File RX Guard {str(settings.get('varac_guard_mode', 'Log only') or 'Log only')} | "
         f"scanned {scanned}, processed {processed}, allowed {allowed}, unauthorized {unauthorized}, "
-        f"deleted {deleted}, quarantined {quarantined}, pending {pending}, skipped {skipped}"
+        f"deleted {deleted}, quarantined {quarantined}, pending {pending}, awaiting log completion {buffered_receipts}, needs review {review}, skipped {skipped}"
     )
     try:
         settings.set("varac_guard_last_summary", summary)
@@ -823,4 +1025,5 @@ def run_varac_guard(settings, *, retry_seconds: Optional[int] = None) -> VaracGu
         pending_events=pending,
         skipped_events=skipped,
         summary=summary,
+        review_events=review,
     )

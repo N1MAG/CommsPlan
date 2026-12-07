@@ -1,0 +1,35 @@
+name: Suggest an improvement
+description: Share an operating need or an idea for CommsPlan.
+title: "[Idea]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        You do not need to be a developer to suggest an improvement. Describe the operating need in your own words; no technical design is required.
+        Suggestions are public. Please leave out private messages and personal information.
+  - type: textarea
+    id: operator-goal
+    attributes:
+      label: What are you trying to accomplish?
+      description: Describe the station task or communications need.
+    validations:
+      required: true
+  - type: textarea
+    id: current-limitation
+    attributes:
+      label: What gets in the way today?
+      description: Explain the current limitation or workaround.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-improvement
+    attributes:
+      label: What improvement would you suggest?
+      description: Describe the outcome you would like. A simple example is welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: community-benefit
+    attributes:
+      label: Who would this help, and how? (optional)
+      description: For example, individual operators, a family communications plan, a net or a community group.

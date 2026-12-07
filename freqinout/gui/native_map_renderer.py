@@ -8,6 +8,8 @@ operator actions emitted here.
 
 from __future__ import annotations
 
+from threading import Lock
+
 import math
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -420,6 +422,58 @@ class _NativeMapBridge(QObject):
         }
 
 
+class _PresentedMapWidget(QQuickWidget):
+    """Acknowledge a synchronized projection after its framebuffer is painted."""
+    projection_painted = Signal(object)
+    _frame_needs_paint = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._presentation_lock = Lock()
+        self._pending_token = self._synced_token = self._rendered_token = None
+        self._painted_token = None
+        self._paint_requested_token = None
+        self._frame_needs_paint.connect(self.update, Qt.QueuedConnection)
+        window = self.quickWindow()
+        window.beforeSynchronizing.connect(self._capture_presentation_token, Qt.DirectConnection)
+        window.afterRendering.connect(self._capture_rendered_token, Qt.DirectConnection)
+
+    def expect_presentation(self, token):
+        with self._presentation_lock:
+            self._pending_token = token
+        self.quickWindow().update()
+        self.update()
+
+    def _capture_presentation_token(self):
+        # May run on Qt's render thread: primitive state only, never widget I/O.
+        with self._presentation_lock:
+            self._synced_token = self._pending_token
+
+    def _capture_rendered_token(self):
+        with self._presentation_lock:
+            self._rendered_token = self._synced_token
+            token = self._rendered_token
+            request_paint = (token is not None and token != self._painted_token
+                             and token != self._paint_requested_token)
+            if request_paint:
+                self._paint_requested_token = token
+        if request_paint:
+            # QQuickWidget may finish rendering after its prior widget paint.
+            # Request one composite paint for this token, never an idle poll.
+            self._frame_needs_paint.emit()
+
+    def paintEvent(self, event):  # noqa: N802 - Qt virtual
+        super().paintEvent(event)
+        if self.status() != QQuickWidget.Ready:
+            return
+        with self._presentation_lock:
+            token = self._rendered_token
+            if token is None or token == self._painted_token:
+                return
+            self._painted_token = token
+        self.projection_painted.emit(token)
+
+
 class NativeMapRenderer(QWidget):
     """A QWidget-compatible native map rendering surface.
 
@@ -434,6 +488,7 @@ class NativeMapRenderer(QWidget):
     action_requested = Signal(object)
     view_state_changed = Signal(object)
     viewport_changed = Signal(object)
+    projection_presented = Signal(object)
 
     def __init__(self, parent: QWidget | None = None, *, theme: Mapping[str, object] | None = None) -> None:
         super().__init__(parent)
@@ -463,7 +518,8 @@ class NativeMapRenderer(QWidget):
         self._surface_stack.addWidget(self._status)
         self.quick_widget: QQuickWidget | None = None
         try:
-            quick = QQuickWidget(self)
+            quick = _PresentedMapWidget(self)
+            quick.projection_painted.connect(self._on_projection_painted, Qt.QueuedConnection)
             quick.setResizeMode(QQuickWidget.SizeRootObjectToView)
             quick.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
             quick.setMinimumSize(0, 0)
@@ -489,6 +545,19 @@ class NativeMapRenderer(QWidget):
     def bridge(self) -> QObject:
         """Expose the bridge for focused integration tests, not application I/O."""
         return self._bridge
+
+    def cached_selection(self, item_id: str, item_type: str = "marker") -> dict[str, object] | None:
+        """Resolve an existing selection in the currently displayed scene; no I/O."""
+        fields = {
+            "marker": ("_markers",), "path": ("_paths",),
+            "polygon": ("_polygons", "_base_polygons"),
+            "label": ("_state_labels", "_region_labels", "_grid_labels", "_city_labels"),
+        }
+        for field in fields.get(item_type, ()):
+            for item in getattr(self._bridge, field, ()):
+                if str(item.get("id") or "") == item_id:
+                    return self._bridge._action_payload("select_" + item_type, item_type, item)
+        return None
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
         return QSize(0, 0)
@@ -579,7 +648,13 @@ class NativeMapRenderer(QWidget):
         # snapshot are installed. QML paints after this synchronous call, so
         # the first exposed native frame is coherent rather than empty.
         self._projection_applied = True
+        if self.quick_widget is not None and "_presentation_generation" in payload:
+            self.quick_widget.expect_presentation(payload["_presentation_generation"])
         self._reveal_projected_surface()
+
+    def _on_projection_painted(self, token):
+        if not self._closed and not self._graphics_failed and self.renderer_state == "ready" and self.isVisible():
+            self.projection_presented.emit(token)
 
     def _combined_reference_legend(self, visible):
         items = list(getattr(self,"_operational_legend",()))

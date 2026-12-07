@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal, QEvent
+from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QObject, QThread, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QComboBox,
@@ -38,10 +38,12 @@ from freqinout.core.local_ops_store import (
     update_checkin_entry,
 )
 from freqinout.core.message_intelligence import TOPIC_TAXONOMY
+from freqinout.core.regional_intelligence import STATE_TO_FEMA_REGION
 from freqinout.core.logger import log
 from freqinout.core.ncs_session_contract import NcsSessionSnapshot, write_ncs_session_snapshot
 from freqinout.core.settings_manager import SettingsManager
 from freqinout.gui.theme import resolve_theme, button_style, font_derived_widget_height
+from freqinout.gui.responsive_geometry import WrappingControlLayout
 from freqinout.utils.timezones import get_timezone
 
 
@@ -55,12 +57,34 @@ REPORT_CONFIRMATION_OPTIONS = [
 ]
 
 
+_ACTIVE_REPORT_THREADS = set()
+
+
+class _ReportSaveWorker(QObject):
+    finished = Signal(object, str)
+
+    def __init__(self, values):
+        super().__init__()
+        self.values = values
+
+    @Slot()
+    def run(self):
+        try:
+            identity = record_local_report(**self.values)
+            if not identity:
+                raise RuntimeError('The report could not be saved.')
+            self.finished.emit(int(identity), '')
+        except Exception as exc:
+            self.finished.emit(None, str(exc))
+
+
 class LocalNCSTab(QWidget):
     """
     Local NCS check-in workflow backed by the local operator roster.
     """
 
     local_data_updated = Signal()
+    report_saved = Signal(int)
     net_status_changed = Signal(str, bool)
 
     COL_TIME = 0
@@ -90,10 +114,20 @@ class LocalNCSTab(QWidget):
         self._ignore_next_lookup_return = False
         self._clock_timer: Optional[QTimer] = None
         self._autosave_timer: Optional[QTimer] = None
+        self._report_save_thread = None
+        self._report_save_worker = None
+        self._report_saving = False
+        self._report_draft_entry_id = None
+        self._report_draft_generation = 0
+        self._report_save_draft_snapshot = None
+        self._resetting_report = False
         self._report_topics: List[str] = []
         self._report_topic_buttons: Dict[str, QPushButton] = {}
 
         self._build_ui()
+        self._local_ncs_reflow_timer = QTimer(self)
+        self._local_ncs_reflow_timer.setSingleShot(True)
+        self._local_ncs_reflow_timer.timeout.connect(self._reflow_local_ncs_layouts)
         self._restore_context()
         self.reload_operator_lookup()
         self._load_checkins()
@@ -311,41 +345,63 @@ class LocalNCSTab(QWidget):
         report_panel.addWidget(self.report_target_label)
 
         report_grid = QGridLayout()
-        report_grid.addWidget(QLabel("Source:"), 0, 0)
+        report_fields = QGridLayout()
+        self._local_ncs_report_fields = report_fields
+        source_label = QLabel("Source:")
         self.report_source_combo = QComboBox()
         self.report_source_combo.setEditable(True)
         self.report_source_combo.addItems(
             ["Voice", "VHF", "UHF", "GMRS", "Simplex", "Repeater", "Mesh", "Reticulum", "Other"]
         )
-        report_grid.addWidget(self.report_source_combo, 0, 1)
-        report_grid.addWidget(QLabel("Status:"), 0, 2)
+        status_label = QLabel("Priority:")
         self.report_status_combo = QComboBox()
         self.report_status_combo.addItems(REPORT_STATUS_OPTIONS)
         self.report_status_combo.setToolTip("Use WATCH/PRIORITY/EMERGENCY when the report needs operator attention.")
-        report_grid.addWidget(self.report_status_combo, 0, 3)
-        report_grid.addWidget(QLabel("Confidence:"), 0, 4)
+        confidence_label = QLabel("Confidence:")
         self.report_confirmed_combo = QComboBox()
         for label, value in REPORT_CONFIRMATION_OPTIONS:
             self.report_confirmed_combo.addItem(label, value)
-        report_grid.addWidget(self.report_confirmed_combo, 0, 5)
+        condition_label = QLabel("Reported condition:")
+        self.report_condition_combo = QComboBox()
+        for label, value in (("Not reported", ""), ("Red", "red"), ("Yellow", "yellow"), ("Green", "green")):
+            self.report_condition_combo.addItem(label, value)
+        state_label = QLabel("Affected state:")
+        self.report_affected_state_combo = QComboBox()
+        self.report_affected_state_combo.addItem("Not reported", "")
+        for code in sorted(STATE_TO_FEMA_REGION):
+            self.report_affected_state_combo.addItem(code, code)
+        area_label = QLabel("Affected city/county:")
+        self.report_affected_area_edit = QLineEdit()
+        self.report_affected_area_edit.setPlaceholderText("Optional affected area")
+        self._local_ncs_report_field_pairs = (
+            (source_label, self.report_source_combo),
+            (status_label, self.report_status_combo),
+            (confidence_label, self.report_confirmed_combo),
+            (condition_label, self.report_condition_combo),
+            (state_label, self.report_affected_state_combo),
+            (area_label, self.report_affected_area_edit),
+        )
+        self._local_ncs_report_field_columns = None
+        report_grid.addLayout(report_fields, 0, 0, 1, 6)
 
         report_grid.addWidget(QLabel("Topics:"), 1, 0)
         self.report_topics_label = QLabel("none")
         self.report_topics_label.setWordWrap(True)
         report_grid.addWidget(self.report_topics_label, 1, 1, 1, 5)
 
-        topic_grid = QGridLayout()
-        self._local_ncs_topic_grid = topic_grid
-        topic_columns = 3
-        for idx, topic in enumerate(TOPIC_TAXONOMY):
+        topic_host = QWidget()
+        topic_flow = WrappingControlLayout(topic_host, alignment=Qt.AlignLeft)
+        self._local_ncs_topic_flow = topic_flow
+        for topic in TOPIC_TAXONOMY:
             btn = QPushButton(str(topic))
+            btn.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect, True)
             btn.setCheckable(True)
             btn.setToolTip(f"Toggle {topic} for this local report.")
             btn.setMinimumWidth(0)
             btn.clicked.connect(lambda checked=False, value=str(topic): self._toggle_report_topic(value, checked))
             self._report_topic_buttons[str(topic)] = btn
-            topic_grid.addWidget(btn, idx // topic_columns, idx % topic_columns)
-        report_grid.addLayout(topic_grid, 2, 0, 1, 6)
+            topic_flow.addWidget(btn)
+        report_grid.addWidget(topic_host, 2, 0, 1, 6)
 
         report_grid.addWidget(QLabel("Subject:"), 3, 0)
         self.report_subject_edit = QLineEdit()
@@ -364,6 +420,9 @@ class LocalNCSTab(QWidget):
 
         report_actions = QHBoxLayout()
         self._local_ncs_report_actions = report_actions
+        self.create_report_from_notes_btn = QPushButton("Create report from notes…")
+        self.create_report_from_notes_btn.setToolTip("Copy check-in notes into an empty report draft for review; notes remain unchanged.")
+        report_actions.addWidget(self.create_report_from_notes_btn)
         self.save_report_btn = QPushButton("Save Report")
         self.clear_report_btn = QPushButton("Clear Report")
         self.report_save_label = QLabel("")
@@ -395,6 +454,15 @@ class LocalNCSTab(QWidget):
         self.save_entry_btn.clicked.connect(lambda: self._save_current_entry(show_feedback=True))
         self.clear_report_btn.clicked.connect(lambda: self._clear_report_editor(clear_status=True))
         self.save_report_btn.clicked.connect(self._save_local_report)
+        self.create_report_from_notes_btn.clicked.connect(self._create_report_from_notes)
+        self.report_subject_edit.textChanged.connect(self._bind_report_draft)
+        self.report_body_edit.textChanged.connect(self._bind_report_draft)
+        self.report_source_combo.currentTextChanged.connect(self._bind_report_draft)
+        self.report_status_combo.currentTextChanged.connect(self._bind_report_draft)
+        self.report_confirmed_combo.currentIndexChanged.connect(self._bind_report_draft)
+        self.report_condition_combo.currentIndexChanged.connect(self._bind_report_draft)
+        self.report_affected_state_combo.currentIndexChanged.connect(self._bind_report_draft)
+        self.report_affected_area_edit.textChanged.connect(self._bind_report_draft)
         self.lookup_edit.installEventFilter(self)
         self.add_checkin_btn.installEventFilter(self)
         self.setTabOrder(self.lookup_edit, self.add_checkin_btn)
@@ -506,6 +574,13 @@ class LocalNCSTab(QWidget):
         super().resizeEvent(event)
         self._reflow_local_ncs_layouts()
 
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            timer = getattr(self, "_local_ncs_reflow_timer", None)
+            if timer is not None:
+                timer.start(0)
+
     def _reflow_local_ncs_layouts(self) -> None:
         """Stack existing compact controls without changing Local NCS data/state."""
         layouts = tuple(
@@ -532,17 +607,33 @@ class LocalNCSTab(QWidget):
         direction = QHBoxLayout.TopToBottom if compact else QHBoxLayout.LeftToRight
         for layout in layouts:
             layout.setDirection(direction)
-        grid = getattr(self, "_local_ncs_topic_grid", None)
-        if grid is not None:
-            buttons = [grid.itemAt(index).widget() for index in range(grid.count())]
-            buttons = [button for button in buttons if button is not None]
-            while grid.count():
-                grid.takeAt(0)
-            columns = 2 if compact else 3
-            for index, button in enumerate(buttons):
-                grid.addWidget(button, index // columns, index % columns)
-            for column in range(columns):
-                grid.setColumnStretch(column, 1)
+        fields = getattr(self, "_local_ncs_report_fields", None)
+        pairs = getattr(self, "_local_ncs_report_field_pairs", ())
+        if fields is not None and pairs:
+            # Keep each label beside its control, stacking pairs before their
+            # combined font-derived minimum can widen the page.
+            margins = self.local_ncs_scroll_area.widget().layout().contentsMargins()
+            usable = max(1, available - margins.left() - margins.right())
+            # Grid columns share widths across the two rows: measure the
+            # widest label and control in each of the three pair columns.
+            wide_columns = min(3, len(pairs))
+            minimum = sum(
+                max(max(pair[part].minimumWidth(), pair[part].minimumSizeHint().width())
+                    for pair in pairs[column::wide_columns])
+                for column in range(wide_columns) for part in (0, 1)
+            ) + (wide_columns * 2 - 1) * max(0, fields.horizontalSpacing())
+            columns = wide_columns if usable >= minimum else 1
+            if columns != self._local_ncs_report_field_columns:
+                while fields.count():
+                    fields.takeAt(0)
+                for column in range(len(pairs) * 2):
+                    fields.setColumnStretch(column, 0)
+                for index, (label, control) in enumerate(pairs):
+                    row, column = divmod(index, columns)
+                    fields.addWidget(label, row, column * 2)
+                    fields.addWidget(control, row, column * 2 + 1)
+                    fields.setColumnStretch(column * 2 + 1, 1)
+                self._local_ncs_report_field_columns = columns
 
     def set_tab_active(self, active: bool) -> None:
         if active:
@@ -1049,6 +1140,7 @@ class LocalNCSTab(QWidget):
         return entry_id if entry_id > 0 else None
 
     def _set_editor_enabled(self, enabled: bool) -> None:
+        enabled = enabled and not self._report_saving
         self.status_combo.setEnabled(enabled)
         self.notes_edit.setEnabled(enabled)
         self.save_entry_btn.setEnabled(enabled)
@@ -1056,6 +1148,10 @@ class LocalNCSTab(QWidget):
             "report_source_combo",
             "report_status_combo",
             "report_confirmed_combo",
+            "report_condition_combo",
+            "report_affected_state_combo",
+            "report_affected_area_edit",
+            "create_report_from_notes_btn",
             "report_subject_edit",
             "report_body_edit",
             "save_report_btn",
@@ -1098,8 +1194,8 @@ class LocalNCSTab(QWidget):
             f"Selected Check-in: {row.get('callsign', '').upper()} @ {row.get('checkin_utc', '')}"
         )
         self.report_target_label.setText(f"Log Report From: {row.get('callsign', '').upper()}")
-        if previous_id != entry_id:
-            self._clear_report_editor(clear_status=False)
+        if previous_id and previous_id != entry_id and (self.report_subject_edit.text().strip() or self.report_body_edit.toPlainText().strip()):
+            self.report_save_label.setText("Draft retained for its original check-in; return to that check-in to save, or clear the draft.")
         self._set_autosave_label()
         self._update_action_button_styles()
 
@@ -1118,6 +1214,7 @@ class LocalNCSTab(QWidget):
             self._report_topics.remove(topic)
         self._refresh_report_topics_label()
         self._refresh_report_topic_button_styles()
+        self._bind_report_draft()
 
     def _refresh_report_topics_label(self) -> None:
         text = ", ".join(self._report_topics) if self._report_topics else "none"
@@ -1143,21 +1240,65 @@ class LocalNCSTab(QWidget):
             role = "eligible_info" if topic in selected else "muted"
             btn.setStyleSheet(button_style(role, theme))
 
+    def _report_draft_has_values(self):
+        return bool(
+            self.report_subject_edit.text().strip() or self.report_body_edit.toPlainText().strip()
+            or self._report_topics or self.report_condition_combo.currentData()
+            or self.report_affected_state_combo.currentData() or self.report_affected_area_edit.text().strip()
+            or self.report_source_combo.currentText().strip().casefold() != 'voice'
+            or self.report_status_combo.currentText().strip().upper() != 'INFO'
+            or self.report_confirmed_combo.currentData() != 'UNCONFIRMED'
+        )
+
+    def _bind_report_draft(self, *_args):
+        if self._resetting_report:
+            return
+        self._report_draft_generation += 1
+        if self._report_draft_entry_id is None and self._report_draft_has_values():
+            self._report_draft_entry_id = self._editing_entry_id
+
     def _clear_report_editor(self, *, clear_status: bool = True) -> None:
-        self._report_topics = []
-        self._refresh_report_topics_label()
-        self.report_subject_edit.clear()
-        self.report_body_edit.clear()
-        self.report_save_label.clear()
-        if clear_status:
-            self.report_source_combo.setCurrentText("Voice")
-            self.report_status_combo.setCurrentText("INFO")
-            self.report_confirmed_combo.setCurrentIndex(0)
+        self._report_draft_generation += 1
+        self._resetting_report = True
+        try:
+            self._report_topics = []
+            self._refresh_report_topics_label()
+            self.report_subject_edit.clear()
+            self.report_body_edit.clear()
+            self.report_save_label.clear()
+            self.report_condition_combo.setCurrentIndex(0)
+            self.report_affected_state_combo.setCurrentIndex(0)
+            self.report_affected_area_edit.clear()
+            if clear_status:
+                self.report_source_combo.setCurrentText("Voice")
+                self.report_status_combo.setCurrentText("INFO")
+                self.report_confirmed_combo.setCurrentIndex(0)
+            self._report_draft_entry_id = None
+        finally:
+            self._resetting_report = False
+
+    def _create_report_from_notes(self):
+        if self._report_draft_has_values():
+            self.report_save_label.setText("Save or clear the current report first; notes were not copied.")
+            return
+        notes = self.notes_edit.toPlainText()
+        if not notes.strip():
+            self.report_save_label.setText("There are no notes to copy.")
+            return
+        self.report_body_edit.setPlainText(notes)
+        self.report_save_label.setText("Notes copied for review; the original notes are unchanged.")
 
     def _save_local_report(self) -> None:
+        if self._report_saving:
+            return
         row = self._selected_checkin_row()
         if not row:
             QMessageBox.information(self, "Save Report", "Select a check-in before saving a report.")
+            return
+        if self._report_draft_entry_id is not None and self._report_draft_entry_id != self._editing_entry_id:
+            original = self._rows_by_id.get(self._report_draft_entry_id, {})
+            owner = str(original.get('callsign') or f'check-in {self._report_draft_entry_id}')
+            self.report_save_label.setText(f"Draft belongs to {owner}. Return to that check-in to save, or clear the draft.")
             return
         subject = self.report_subject_edit.text().strip()
         body = self.report_body_edit.toPlainText().strip()
@@ -1165,10 +1306,14 @@ class LocalNCSTab(QWidget):
             QMessageBox.information(self, "Save Report", "Enter a subject or report details before saving.")
             return
         source_kind = self.report_source_combo.currentText().strip() or "Voice"
-        report_id = record_local_report(
+        if source_kind.casefold() == "intelligence_entry":
+            self.report_save_label.setText("Choose a human source; intelligence_entry is reserved.")
+            return
+        values = dict(
             callsign=str(row.get("callsign", "")).strip().upper(),
             source_kind=source_kind,
             source_channel=self.channels_edit.text().strip(),
+            net_name=self.net_name_edit.text().strip(),
             net_session_id=self._net_start_utc or self.net_name_edit.text().strip(),
             from_name=(
                 str(row.get("name", "")).strip()
@@ -1191,14 +1336,51 @@ class LocalNCSTab(QWidget):
             body=body,
             confirmed_state=str(self.report_confirmed_combo.currentData() or "UNCONFIRMED"),
             source_app="Local NCS",
+            created_by=str(self.settings.get('operator_callsign', '') or self.settings.get('callsign', '') or '').strip().upper(),
             raw_reference=f"local_ncs_checkins:{self._editing_entry_id}",
+            reported_condition=str(self.report_condition_combo.currentData() or ""),
+            affected_state=str(self.report_affected_state_combo.currentData() or ""),
+            affected_area=self.report_affected_area_edit.text().strip(),
         )
-        if not report_id:
-            QMessageBox.warning(self, "Save Report", "Unable to save the local report.")
+        self._report_save_draft_snapshot = (self._report_draft_generation, self._report_draft_entry_id, self._editing_entry_id)
+        self._report_saving = True
+        self._set_editor_enabled(False)
+        self.table.setEnabled(False)
+        self.report_save_label.setText("Saving report…")
+        thread = QThread()
+        worker = _ReportSaveWorker(values)
+        self._report_save_thread, self._report_save_worker = thread, worker
+        active = (thread, worker)
+        _ACTIVE_REPORT_THREADS.add(active)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._report_save_finished)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda: _ACTIVE_REPORT_THREADS.discard(active))
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._report_save_thread_finished)
+        thread.start()
+
+    def _report_save_finished(self, report_id, error):
+        if error or not report_id:
+            self.report_save_label.setText("Could not save report; draft retained. " + str(error))
             return
-        self._clear_report_editor(clear_status=True)
-        self.report_save_label.setText(f"Saved report #{report_id}")
+        current = (self._report_draft_generation, self._report_draft_entry_id, self._editing_entry_id)
+        if current == self._report_save_draft_snapshot:
+            self._clear_report_editor(clear_status=True)
+            self.report_save_label.setText(f"Saved report #{report_id}; available in Inbox and Message Intelligence.")
+        else:
+            self.report_save_label.setText(f"Saved report #{report_id}; current draft retained.")
         self.local_data_updated.emit()
+        self.report_saved.emit(int(report_id))
+
+    def _report_save_thread_finished(self):
+        self._report_saving = False
+        self._set_editor_enabled(bool(self._editing_entry_id))
+        self.table.setEnabled(True)
+        self._report_save_thread = None
+        self._report_save_worker = None
 
     def _mark_current_dirty(self) -> None:
         if self._binding_editor:

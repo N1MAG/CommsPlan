@@ -1,4 +1,6 @@
-CommsPlan 2.0.5, formerly FreqInOut — macOS manual DMG replacement
+CommsPlan, formerly FreqInOut — macOS manual DMG replacement
+
+CommsPlan requires macOS 15 or later on Intel and Apple Silicon.
 
 This document describes a manual replacement and recovery procedure. Use a
 disposable or separately backed-up station when first exercising it, and retain
@@ -14,13 +16,14 @@ The historical profile root remains `~/.freqinout` unless
 
 BEFORE REPLACEMENT
 
-1. Identify your actual FreqInOut installation and profile. Record their full
-   paths, application version, architecture and package checksum. Keep the old
+1. Identify your CommsPlan or FreqInOut installation and profile. Record their
+   full paths, application version, architecture and package checksum. Keep the old
    installer. Do not assume a profile location if FREQINOUT_CONFIG_DIR is set.
    Do not use the source-only migration assistant with a frozen application.
 
-2. In Terminal, inspect the selected old app's identity without launching it:
-   /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "/FULL/PATH/FreqInOut.app/Contents/Info.plist"
+2. In Terminal, inspect the selected old app's identity without launching it.
+   Replace OLD_APP.app with its actual name (CommsPlan.app or FreqInOut.app):
+   /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "/FULL/PATH/OLD_APP.app/Contents/Info.plist"
    It must report org.n1mag.freqinout. A matching name or bundle ID alone does
    not prove an official historical release. Stop if the selected app/version
    is uncertain or multiple installations/profile locations are ambiguous.
@@ -55,11 +58,11 @@ BEFORE REPLACEMENT
    Do not treat an interrupted ".partial" directory as a complete copy:
 
    mkdir "/FULL/PATH/NEW_RECOVERY"
-   ditto --rsrc --extattr --acl "/FULL/PATH/FreqInOut.app" "/FULL/PATH/NEW_RECOVERY/FreqInOut.app.partial"
+   ditto --rsrc --extattr --acl "/FULL/PATH/OLD_APP.app" "/FULL/PATH/NEW_RECOVERY/OLD_APP.app.partial"
 
    Generate separate file hash inventories from each bundle root:
-   (cd "/FULL/PATH/FreqInOut.app" && find . -type f -exec shasum -a 256 {} \; | LC_ALL=C sort) > "/FULL/PATH/NEW_RECOVERY/original.sha256"
-   (cd "/FULL/PATH/NEW_RECOVERY/FreqInOut.app.partial" && find . -type f -exec shasum -a 256 {} \; | LC_ALL=C sort) > "/FULL/PATH/NEW_RECOVERY/copy.sha256"
+   (cd "/FULL/PATH/OLD_APP.app" && find . -type f -exec shasum -a 256 {} \; | LC_ALL=C sort) > "/FULL/PATH/NEW_RECOVERY/original.sha256"
+   (cd "/FULL/PATH/NEW_RECOVERY/OLD_APP.app.partial" && find . -type f -exec shasum -a 256 {} \; | LC_ALL=C sort) > "/FULL/PATH/NEW_RECOVERY/copy.sha256"
    diff "/FULL/PATH/NEW_RECOVERY/original.sha256" "/FULL/PATH/NEW_RECOVERY/copy.sha256"
 
    All commands must succeed without read/hash errors and diff must report no
@@ -67,18 +70,18 @@ BEFORE REPLACEMENT
    link targets and executable permissions and check both bundles' code-signature
    status. An unsigned app does not become signed by copying it. Stop if the
    copy changes signature status or bundle metadata. After these checks only:
-   mv -n "/FULL/PATH/NEW_RECOVERY/FreqInOut.app.partial" "/FULL/PATH/NEW_RECOVERY/FreqInOut.app"
+   mv -n "/FULL/PATH/NEW_RECOVERY/OLD_APP.app.partial" "/FULL/PATH/NEW_RECOVERY/OLD_APP.app"
    Confirm the final path exists and the .partial path no longer exists. Keep
    the inventory files beside it. Never use an existing destination for a retry.
 
 REPLACE AND VERIFY
 
-6. Check the CommsPlan package checksum/architecture. For the release assets,
-   use `CommsPlan-2.0.5-macos-arm64-unsigned.dmg` on Apple Silicon or
-   `CommsPlan-2.0.5-macos-x86_64-unsigned.dmg` on Intel. Inspect the app in this
-   mounted image: bundle ID org.n1mag.freqinout; executable and name CommsPlan;
-   version matches the selected release. Use the release's signing instructions;
-   an unsigned package remains unsigned after replacement.
+6. Check the package against SHA256SUMS.txt on the selected CommsPlan release
+   page. Choose the disk image labeled macos-arm64 for Apple Silicon or
+   macos-x86_64 for Intel. Unsigned images include -unsigned in the filename.
+   Check the mounted app's bundle identifier (org.n1mag.freqinout), executable
+   and display name (CommsPlan), and version. Follow the signing instructions on
+   the release page.
 
 7. Move the selected old application out of its active Applications location
    into a NEW, separately named subfolder of the recovery folder. Do not replace
@@ -106,7 +109,7 @@ REPLACE AND VERIFY
    manifest or backup, stops startup for recovery.
 
 9. A 1.2.8 station still requires the existing informed station-upgrade dialog.
-   A completed 2.0.4 station must retain its multi-rig configuration. Verify
+   An existing multi-rig station must retain its radio configuration. Verify
    callsign, radios/bindings, companion paths, schedules/groups, messages,
    attachments, preferences and credential access. An installer or shell opening
    successfully is not proof of station continuity. Stop on missing data.

@@ -57,8 +57,8 @@ def build_release_notes(
         "",
         f"- Windows 10/11 x86-64: `CommsPlan-{version}-windows-x86_64-setup{windows_suffix}.exe`",
         f"- Debian/Ubuntu-family Linux amd64: `CommsPlan-{version}-linux-amd64.deb`",
-        f"- Apple Silicon macOS: `CommsPlan-{version}-macos-arm64{macos_suffix}.dmg`",
-        f"- Intel macOS: `CommsPlan-{version}-macos-x86_64{macos_suffix}.dmg`",
+        f"- Apple Silicon (macOS 15 or later): `CommsPlan-{version}-macos-arm64{macos_suffix}.dmg`",
+        f"- Intel Mac (macOS 15 or later): `CommsPlan-{version}-macos-x86_64{macos_suffix}.dmg`",
         "- Manual/source installation: use the source archive below or check out "
         f"tag `v{version}`",
         "",

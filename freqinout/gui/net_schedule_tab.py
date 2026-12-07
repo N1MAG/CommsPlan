@@ -53,8 +53,10 @@ from freqinout.core.schedule_targeting import (
     schedule_target_identity_parts,
 )
 from freqinout.core.operating_group_frequency import (
+    US_60M_FREQUENCY_GUIDANCE,
     ensure_operating_group_frequency_keys,
     format_frequency_mhz,
+    is_us_60m_frequency_hz,
     normalize_frequency_hz,
     reattach_schedule_frequency_keys,
     resolve_operating_group_frequency,
@@ -62,6 +64,7 @@ from freqinout.core.operating_group_frequency import (
 from freqinout.core.settings_manager import SettingsManager
 from freqinout.core.resource_catalog_store import ResourceCatalogStore
 from freqinout.core.fldigi_tuning import normalize_tuning_preset, tuning_preset_json
+from freqinout.core.schedule_projection import canonical_source_key, source_handoff_context_matches
 from freqinout.core.schedule_source_inputs import normalize_active_net_rows, read_plan_schedule_table
 from freqinout.core.schedule_source_sets import (
     LIVE_SOURCE_SET_ID,
@@ -99,8 +102,9 @@ from freqinout.core.legacy_resource_projection import (
 from freqinout.utils.timezones import get_timezone
 from freqinout.gui.help_registry import resolve_help_host
 from freqinout.gui.plan_context_label import PlanContextLabel
+from freqinout.gui.responsive_geometry import NaturalWrapLabel
 from freqinout.gui.theme import (
-    resolve_theme, button_style, font_css, item_view_height_for_rows,
+    ThemedCheckBox, resolve_theme, button_style, font_css, item_view_height_for_rows,
     font_derived_widget_height, control_height_for_font, fit_combo_box_to_contents,
 )
 
@@ -161,6 +165,90 @@ def _net_source_save_preflight(config_dir, rows, expected_revision=None):
     return revision, impacts
 
 
+def _net_preview_revision(config_dir):
+    """Read existing source counters without installing schema or triggers."""
+    from contextlib import closing
+    from freqinout.core.config_paths import get_config_dir
+    from freqinout.core.sqlite_utils import connect_sqlite_readonly
+    from freqinout.core.schedule_configuration_cache import ConfigurationChanged
+    root = Path(config_dir)
+    if get_config_dir() / "config" != root:
+        raise ConfigurationChanged("The active configuration changed; reopen the schedule.")
+    keys = []
+    for filename in ("freqinout.db", "freqinout_nets.db"):
+        path = root / filename
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            keys.append(("missing",))
+            continue
+        with closing(connect_sqlite_readonly(path, timeout=.5, busy_timeout_ms=500)) as conn:
+            schema = conn.execute("PRAGMA schema_version").fetchone()[0]
+            revision = conn.execute("SELECT revision FROM _fio_schedule_revision WHERE id=1").fetchone()
+            if revision is None:
+                raise ConfigurationChanged("Schedule source revision is unavailable.")
+            keys.append((stat.st_dev, stat.st_ino, schema, int(revision[0])))
+    return tuple(keys)
+
+
+def _net_conflict_preview(config_dir, rows):
+    """Compute preview off-thread without initializing the SOP schema."""
+    root = Path(config_dir)
+    if not (root / "freqinout_nets.db").is_file():
+        raise RuntimeError("SOP schedule source is unavailable.")
+    before = _net_preview_revision(root)
+    settings = SettingsManager(runtime_worker=True)
+    try:
+        if Path(settings.config_dir) != root:
+            raise RuntimeError("The active configuration changed; reopen the schedule.")
+        manager = SOPManager.__new__(SOPManager)
+        manager.db_path = root / "freqinout_nets.db"
+        manager.settings = settings
+        manager._active_hf_conflicts_cache = None
+        manager._active_hf_conflicts_cache_monotonic = 0.0
+        manager._active_hf_conflicts_cache_ttl_seconds = 3.0
+        # SOP's read helpers can catch sqlite errors and return an empty list.
+        # Track those failures so a broken read cannot appear conflict-free.
+        read_errors = []
+        class PreviewConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                try:
+                    return super().execute(sql, parameters)
+                except sqlite3.Error as exc:
+                    read_errors.append(exc)
+                    raise
+        def connect_preview():
+            uri = (root / "freqinout_nets.db").resolve().as_uri() + "?mode=ro"
+            return sqlite3.connect(uri, uri=True, timeout=.5, factory=PreviewConnection)
+        manager._connect = connect_preview
+        check = connect_preview()
+        try:
+            tables = {item[0] for item in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"sop_profiles", "sop_schedule_layer", "sop_net_conflict_policy"}.issubset(tables):
+                raise RuntimeError("The SOP conflict source schema is incomplete.")
+            # The legacy readers catch conversion errors and return empty. Do
+            # not mistake malformed source data for a verified clean result.
+            for sql in ("SELECT id, profile_id, biweekly_offset_weeks FROM sop_schedule_layer",
+                        "SELECT id, sop_profile_id, sop_layer_id FROM sop_net_conflict_policy"):
+                for values in check.execute(sql):
+                    for value in values:
+                        int(value or 0)
+        finally:
+            check.close()
+        conflicts = manager.collect_active_net_sop_conflicts(horizon_days=35, net_rows_override=rows)
+        if read_errors:
+            raise RuntimeError("The SOP conflict source could not be read.") from read_errors[0]
+        blocking = [dict(item) for item in conflicts if isinstance(item, dict) and
+                    str(item.get("resolved_policy") or "").strip().upper() != "NET_PRIORITY"]
+        signatures = {str(item.get("net_row_signature") or "") for item in blocking}
+        signatures.discard("")
+    finally:
+        settings.close()
+    if _net_preview_revision(root) != before:
+        raise RuntimeError("Schedule sources changed during conflict review; retry.")
+    return len(blocking), signatures
+
+
 def _net_priority_conflict_preflight(config_dir, rows):
     from freqinout.core.config_paths import get_config_dir
     from freqinout.core.settings_manager import SettingsManager
@@ -174,6 +262,9 @@ def _net_priority_conflict_preflight(config_dir, rows):
             raise RuntimeError("The active configuration changed. Reopen the schedule before saving.")
         manager = SOPManager(root / "freqinout_nets.db", settings=settings)
         revision = source_save_revision(root)
+        # Legacy SOP readers may swallow database errors as empty results.
+        # Verify readable, well-formed evidence before treating this as clean.
+        _net_conflict_preview(root, rows)
         conflicts = manager.collect_active_net_sop_conflicts(horizon_days=35, net_rows_override=rows)
         blocking = [dict(item) for item in conflicts if isinstance(item, dict) and
                     str(item.get("resolved_policy") or "").strip().upper() != "NET_PRIORITY"]
@@ -434,14 +525,12 @@ class FldigiTuningDialog(QDialog):
         self.setMaximumWidth(self.fontMetrics().horizontalAdvance("M" * 48))
 
         explanation = QLabel(
-            "Reads actual current radio/FLDigi values before applying. Apply once during the net, or optionally "
-            "at net start. Continue adjusting tuning freely afterward. Preserve signal automatically shifts the "
-            "dial for USB/LSB only. Filter width is the radio receiver bandwidth, not the modem. No transmit."
+            "Set the audio offset and receiver filter to use when this preset is applied."
         )
         explanation.setWordWrap(True)
         form.addRow(explanation)
 
-        self.enabled_check = QCheckBox("Enable preset")
+        self.enabled_check = ThemedCheckBox("Enable this tuning preset")
         self.enabled_check.setAccessibleName("Enable FLDigi tuning preset")
         self.enabled_check.setChecked(bool(preset.get("enabled")))
         form.addRow(self.enabled_check)
@@ -456,7 +545,7 @@ class FldigiTuningDialog(QDialog):
         self.audio_offset_spin.setRange(100, 4000)
         self.audio_offset_spin.setValue(int(preset.get("audio_offset_hz") or 1500))
         self.audio_offset_spin.setSuffix(" Hz")
-        form.addRow("Audio offset:", self.audio_offset_spin)
+        form.addRow("Target audio offset (Hz):", self.audio_offset_spin)
 
         self.filter_width_edit = QLineEdit(
             "" if preset.get("filter_width_hz") in (None, "") else str(preset.get("filter_width_hz"))
@@ -464,19 +553,31 @@ class FldigiTuningDialog(QDialog):
         self.filter_width_edit.setPlaceholderText("Blank leaves current filter unchanged")
         self.filter_width_edit.setAccessibleName("FLDigi receiver filter width in hertz")
         self.filter_width_edit.setValidator(QRegularExpressionValidator(QRegularExpression(r"[0-9]*")))
-        form.addRow("Filter width:", self.filter_width_edit)
+        form.addRow("Receiver filter width (Hz):", self.filter_width_edit)
 
-        self.preserve_signal_check = QCheckBox("Preserve signal")
-        self.preserve_signal_check.setAccessibleName("Preserve signal while tuning FLDigi")
+        self.preserve_signal_check = ThemedCheckBox("Adjust radio frequency to stay tuned to the current signal")
+        self.preserve_signal_check.setAccessibleName(self.preserve_signal_check.text())
         self.preserve_signal_check.setChecked(bool(preset.get("preserve_signal", True)))
         form.addRow(self.preserve_signal_check)
 
-        self.apply_at_start_check = QCheckBox("Apply at schedule start")
+        self.apply_at_start_check = ThemedCheckBox("Apply once at net start")
         self.apply_at_start_check.setAccessibleName("Apply FLDigi tuning at schedule start")
         self.apply_at_start_check.setChecked(bool(preset.get("apply_at_start")))
         form.addRow(self.apply_at_start_check)
 
+        guidance = QLabel("When the audio offset changes, adjust the radio dial to stay on the same signal.")
+        guidance.setWordWrap(True)
+        form.addRow(guidance)
+        example = QLabel("Example only (USB): dial 7.115000 MHz / audio 900 Hz → "
+                         "dial 7.114400 MHz / audio 1500 Hz; receiver filter 500 Hz. "
+                         "A manual apply uses the actual current radio, audio and USB/LSB mode.")
+        example.setWordWrap(True)
+        form.addRow(example)
+        save_note = QLabel("Updates this net’s unsaved settings. Save the schedule afterward. No radio change.")
+        save_note.setWordWrap(True)
+        form.addRow(save_note)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel, parent=self)
+        buttons.button(QDialogButtonBox.Save).setText("Use preset settings")
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
@@ -574,14 +675,6 @@ BAND_MODE_LIMITS = {
     ("30M", "SSB"): (10.100, 10.150),
 }
 
-SIXTY_M_CHANNELS = {
-    "5.332",
-    "5.348",
-    "5.3585",
-    "5.373",
-    "5.405",
-}
-
 DAY_NAMES = [
     "Sunday",
     "Monday",
@@ -595,7 +688,7 @@ DAY_OPTIONS = ["ALL"] + DAY_NAMES
 SCHEDULE_TARGET_SCOPE_ITEMS = [
     ("Station", TARGET_SCOPE_STATION),
     ("Radio Profile", TARGET_SCOPE_DEVICE_PROFILE),
-    ("Frequency Plan", TARGET_SCOPE_OPERATING_PROFILE),
+    ("Operating Model", TARGET_SCOPE_OPERATING_PROFILE),
 ]
 
 _FLDIGI_MODE_OPTIONS_FALLBACK = [
@@ -689,6 +782,7 @@ class NetScheduleTab(QWidget):
     COL_TARGET_SCOPE = 15
     COL_TARGET = 16
     COL_FLDIGI_TUNING = 17
+    COL_TX_COORDINATION_JS8 = 18
     COMPACT_VISIBLE_COLUMNS = frozenset(
         {
             COL_SELECT,
@@ -736,6 +830,11 @@ class NetScheduleTab(QWidget):
         self._plan_destination_loaded = False
         self.settings = settings_manager if settings_manager is not None else SettingsManager()
         self._source_save_worker = SourceSaveWorker(self)
+        self._net_conflict_worker = SourceSaveWorker(self)
+        self._net_conflict_generation = 0
+        self._net_conflict_latest = False
+        self._net_conflict_status = "pending"
+        self.destroyed.connect(lambda *_args, worker=self._net_conflict_worker: worker.close())
         self._pending_source_save = None
         self.plan_context_service = plan_context_service or PlanContextService()
         self._status_service = SoftwareStatusService(self.settings)
@@ -843,10 +942,11 @@ class NetScheduleTab(QWidget):
 
         # table
         self.table = QTableWidget()
-        self.table.setColumnCount(self.COL_FLDIGI_TUNING + 1)
+        self.table.setColumnCount(self.COL_TX_COORDINATION_JS8 + 1)
         self._set_headers()
         self.table.setSortingEnabled(False)
-        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         hv = self.table.horizontalHeader()
         hv.setSectionResizeMode(QHeaderView.ResizeToContents)
         hv.setSectionResizeMode(self.COL_NETNAME, QHeaderView.Stretch)
@@ -857,9 +957,8 @@ class NetScheduleTab(QWidget):
         self.add_hf_net_btn = QPushButton("Add HF Net")
         self.add_hf_net_btn.setToolTip("Choose published Net Directory meetings and review them before adding drafts to a named HF Net schedule.")
         self.del_btn = QPushButton("Delete Selected")
-        self.view_edit_btn = QPushButton("View/Edit")
-        self.view_edit_btn.setCheckable(True)
-        self.view_edit_btn.setToolTip("Show or hide the full editable net schedule fields.")
+        self.view_edit_btn = QPushButton("Edit selected")
+        self.view_edit_btn.setToolTip("Edit the selected net schedule row.")
         self.move_to_resources_btn = QPushButton("Save Selected to Library")
         self.move_to_resources_btn.setToolTip(
             "Copy selected net schedule rows into the reusable Net Row Library. The schedule rows stay in place."
@@ -899,6 +998,12 @@ class NetScheduleTab(QWidget):
         layout.addLayout(self._net_action_layout)
         self.source_usage_label.setVisible(True)
         layout.addWidget(self.source_usage_label)
+        self.row_staging_label = NaturalWrapLabel("")
+        self.row_staging_label.setTextFormat(Qt.PlainText)
+        self.row_staging_label.setWordWrap(True)
+        self.row_staging_label.setAccessibleName("Schedule row save status")
+        self.row_staging_label.hide()
+        layout.addWidget(self.row_staging_label)
         self.subscription_status_label = QLabel("")
         self.subscription_status_label.setObjectName("netScheduleDirectorySubscriptionStatus")
         self.subscription_status_label.setWordWrap(True)
@@ -1001,10 +1106,11 @@ class NetScheduleTab(QWidget):
         layout.addWidget(self.resources_table)
 
         # signals
-        self.add_btn.clicked.connect(self._add_row)
+        self.add_btn.clicked.connect(self._open_new_net_editor)
         self.add_hf_net_btn.clicked.connect(self._open_add_hf_net_workflow)
         self.del_btn.clicked.connect(self._delete_rows)
-        self.view_edit_btn.toggled.connect(self._apply_compact_schedule_view)
+        self.view_edit_btn.clicked.connect(self._open_selected_net_editor)
+        self.table.cellDoubleClicked.connect(lambda row, _column: self._open_selected_net_editor(row))
         self.move_to_resources_btn.clicked.connect(self._save_selected_schedule_rows_as_resources)
         self.export_btn.clicked.connect(self._export_schedule)
         self.schedule_source_combo.currentIndexChanged.connect(self._on_freqplanner_source_selected)
@@ -1501,7 +1607,7 @@ class NetScheduleTab(QWidget):
         return f"{years} yr" if years == 1 else f"{years} yrs"
 
     def _load_source_rows_into_table(self, rows: List[Dict[str, Any]], *, refresh_directory: bool = True) -> None:
-        rows = [normalize_schedule_target_fields(dict(row)) for row in rows if isinstance(row, dict)]
+        rows = [dict(row) for row in rows if isinstance(row, dict)]
         self._suspend_dirty_tracking = True
         try:
             self.table.setRowCount(0)
@@ -1636,6 +1742,8 @@ class NetScheduleTab(QWidget):
             return None
         matches = []
         for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
             try:
                 id_match = row_id in (None, "") or int(row.get("source_row_id") or 0) == int(row_id)
             except (TypeError, ValueError):
@@ -1644,7 +1752,11 @@ class NetScheduleTab(QWidget):
                 resource_match = resource_id in (None, "") or int(row.get("resource_id") or 0) == int(resource_id)
             except (TypeError, ValueError):
                 resource_match = False
-            if id_match and resource_match and (not key or str(row.get("source_key") or "").strip() == key):
+            try:
+                key_match = not key or (canonical_source_key(row, "NET") == key and source_handoff_context_matches(row, target, "NET"))
+            except (TypeError, ValueError):
+                key_match = False
+            if id_match and resource_match and key_match:
                 matches.append(index)
         return matches[0] if len(matches) == 1 else None
 
@@ -2217,6 +2329,7 @@ class NetScheduleTab(QWidget):
                     self.COL_AUTOTUNE,
                     self.COL_TARGET_SCOPE,
                     self.COL_FLDIGI_TUNING,
+                    self.COL_TX_COORDINATION_JS8,
                 },
                 {self.COL_NETNAME, self.COL_TARGET},
             )
@@ -2254,11 +2367,7 @@ class NetScheduleTab(QWidget):
             compact=self._net_responsive_mode_for_width(int(self.width() or 0)) == "compact"
         )
         if hasattr(self, "view_edit_btn"):
-            self.view_edit_btn.setToolTip(
-                "Hide advanced schedule fields for normal net scanning."
-                if show_all
-                else "Show all editable fields for the selected net schedule rows."
-            )
+            self.view_edit_btn.setToolTip("Edit the selected net schedule row.")
             try:
                 self.view_edit_btn.setStyleSheet(
                     button_style("info" if show_all else "muted", resolve_theme(self.settings))
@@ -2286,14 +2395,14 @@ class NetScheduleTab(QWidget):
     def _operating_target_label(row: Dict[str, Any]) -> str:
         name = str(row.get("name") or "").strip()
         profile_id = int(row.get("id", 0) or 0)
-        return name or f"Frequency Plan #{profile_id}"
+        return name or f"Operating Model #{profile_id}"
 
     @staticmethod
     def _target_scope_tooltip() -> str:
         return (
             "Station rows apply to any current station-default runtime. "
             "Radio Profile rows apply only when that radio is the station default. "
-            "Frequency Plan rows apply only when the station-default radio carries that assigned plan. "
+            "Operating Model rows apply only when the station-default radio carries that assigned model. "
             "Full radio-owned schedule orchestration is a later-phase feature and is not modeled by these compatibility targets."
         )
 
@@ -2314,34 +2423,35 @@ class NetScheduleTab(QWidget):
                 combo.setEnabled(False)
                 return
             if scope == TARGET_SCOPE_DEVICE_PROFILE:
+                if target_device_profile_id is None:
+                    combo.addItem("Choose radio", None)
                 for row in self.device_profiles:
                     combo.addItem(self._device_target_label(row), int(row.get("id", 0) or 0))
-                if target_device_profile_id is not None and combo.findData(int(target_device_profile_id)) < 0:
-                    combo.addItem(f"Missing device #{int(target_device_profile_id)}", int(target_device_profile_id))
+                if target_device_profile_id is not None and combo.findData(target_device_profile_id) < 0:
+                    combo.addItem(f"Missing device #{target_device_profile_id}", target_device_profile_id)
                 if combo.count() <= 0:
                     combo.addItem("No device profiles", None)
                     combo.setEnabled(False)
                     return
-                combo.setEnabled(True)
+                combo.setEnabled(bool(self.device_profiles) or target_device_profile_id is not None)
                 if target_device_profile_id is not None:
-                    idx = combo.findData(int(target_device_profile_id))
+                    idx = combo.findData(target_device_profile_id)
                     if idx >= 0:
                         combo.setCurrentIndex(idx)
                 return
+            if target_operating_profile_id is None:
+                combo.addItem("Choose Operating Model", None)
             for row in self.operating_profiles:
                 combo.addItem(self._operating_target_label(row), int(row.get("id", 0) or 0))
-            if target_operating_profile_id is not None and combo.findData(int(target_operating_profile_id)) < 0:
-                combo.addItem(
-                    f"Missing Frequency Plan #{int(target_operating_profile_id)}",
-                    int(target_operating_profile_id),
-                )
+            if target_operating_profile_id is not None and combo.findData(target_operating_profile_id) < 0:
+                combo.addItem(f"Missing Operating Model #{target_operating_profile_id}", target_operating_profile_id)
             if combo.count() <= 0:
-                combo.addItem("No Frequency Plans", None)
+                combo.addItem("No Operating Models", None)
                 combo.setEnabled(False)
                 return
-            combo.setEnabled(True)
+            combo.setEnabled(bool(self.operating_profiles) or target_operating_profile_id is not None)
             if target_operating_profile_id is not None:
-                idx = combo.findData(int(target_operating_profile_id))
+                idx = combo.findData(target_operating_profile_id)
                 if idx >= 0:
                     combo.setCurrentIndex(idx)
         finally:
@@ -2352,13 +2462,17 @@ class NetScheduleTab(QWidget):
         target_widget = self.table.cellWidget(row_index, self.COL_TARGET)
         if not isinstance(scope_widget, QComboBox):
             return TARGET_SCOPE_STATION, None, None
-        scope = normalize_target_scope(scope_widget.currentData())
+        scope = str(scope_widget.currentData() or "")
+        if scope not in {TARGET_SCOPE_STATION, TARGET_SCOPE_DEVICE_PROFILE, TARGET_SCOPE_OPERATING_PROFILE}:
+            select = self.table.cellWidget(row_index, self.COL_SELECT)
+            try:
+                original = json.loads(str(select.property("full_row_json") or "{}"))
+            except (AttributeError, ValueError, TypeError):
+                original = {}
+            return scope, original.get("target_device_profile_id"), original.get("target_operating_profile_id")
         target_id = target_widget.currentData() if isinstance(target_widget, QComboBox) else None
-        return normalize_schedule_target(
-            scope,
-            target_device_profile_id=target_id if scope == TARGET_SCOPE_DEVICE_PROFILE else None,
-            target_operating_profile_id=target_id if scope == TARGET_SCOPE_OPERATING_PROFILE else None,
-        )
+        return (scope, target_id if scope == TARGET_SCOPE_DEVICE_PROFILE else None,
+                target_id if scope == TARGET_SCOPE_OPERATING_PROFILE else None)
 
     def _refresh_schedule_target_widgets(self) -> None:
         self._refresh_schedule_target_catalogs()
@@ -2502,7 +2616,7 @@ class NetScheduleTab(QWidget):
             recurrence = str(row.get("recurrence") or "Weekly").strip()
             if recurrence == "Monthly":
                 recurrence = "Periodic"
-            if recurrence not in ("Weekly", "Daily", "Periodic"):
+            if recurrence not in ("Weekly", "Daily", "Periodic", "Bi-Weekly"):
                 recurrence = "Weekly"
             month_weeks = self._format_month_weeks(str(row.get("month_weeks") or ""))
             if recurrence != "Periodic":
@@ -2512,6 +2626,10 @@ class NetScheduleTab(QWidget):
                     "day_utc": self._normalize_day(str(row.get("day_utc") or "")),
                     "recurrence": recurrence,
                     "month_weeks": month_weeks,
+                    "biweekly_offset_weeks": row.get("biweekly_offset_weeks", 0),
+                    "vfo": row.get("vfo", "A"),
+                    "comment": row.get("comment", ""),
+                    "primary_js8call_group": row.get("primary_js8call_group", ""),
                     "group_name": str(row.get("group_name") or ""),
                     "band": str(row.get("band") or "").strip().upper(),
                     "mode": str(row.get("mode") or "").strip(),
@@ -2519,9 +2637,10 @@ class NetScheduleTab(QWidget):
                     "operating_group_frequency_key": str(row.get("operating_group_frequency_key") or ""),
                     "start_utc": self._normalize_hhmm(str(row.get("start_utc") or "")),
                     "end_utc": self._normalize_hhmm(str(row.get("end_utc") or "")),
-                    "early_checkin": str(row.get("early_checkin") or ""),
+                    "early_checkin": str(row.get("early_checkin") if row.get("early_checkin") is not None else "0"),
                     "net_name": str(row.get("net_name") or ""),
                     "auto_tune": bool(row.get("auto_tune", False)),
+                    "tx_coordination_js8": row.get("tx_coordination_js8", "__absent__"),
                     "fldigi_mode": str(row.get("fldigi_mode") or "").strip(),
                     "fldigi_offset": str(row.get("fldigi_offset") or "").strip(),
                     "fldigi_tuning_json": _normalized_fldigi_tuning_json(row.get("fldigi_tuning_json", "{}")),
@@ -2535,7 +2654,10 @@ class NetScheduleTab(QWidget):
     def _refresh_save_button_state(self, theme: Optional[Dict[str, str]] = None) -> None:
         if theme is None:
             theme = resolve_theme(self.settings)
-        if self._blocking_net_sop_conflict_count > 0:
+        if self._net_conflict_status != "ready":
+            role = "eligible_warning"
+            self.save_btn.setToolTip("Net/SOP conflicts are not verified yet; Save checks them before committing.")
+        elif self._blocking_net_sop_conflict_count > 0:
             role = "eligible_warning"
             self.save_btn.setToolTip(
                 f"{self._blocking_net_sop_conflict_count} Net/SOP conflict(s) require Net Priority before save."
@@ -2549,6 +2671,9 @@ class NetScheduleTab(QWidget):
 
     def _set_dirty(self, dirty: bool) -> None:
         self._dirty = bool(dirty)
+        if not self._dirty and hasattr(self, "row_staging_label"):
+            self.row_staging_label.clear()
+            self.row_staging_label.hide()
         self._refresh_save_button_state()
 
     def _mark_dirty(self, *_args) -> None:
@@ -2597,6 +2722,10 @@ class NetScheduleTab(QWidget):
         self._net_sop_conflict_cache.clear()
 
     def _schedule_net_sop_conflict_refresh(self, *, force: bool = False) -> None:
+        self._net_conflict_generation += 1
+        self._net_conflict_status = "pending"
+        if self._net_conflict_worker.busy:
+            self._net_conflict_latest = True
         timer = self._conflict_refresh_timer
         if timer is None:
             return
@@ -2671,59 +2800,70 @@ class NetScheduleTab(QWidget):
             return conflicts, blocking, signatures
 
     def _refresh_net_sop_conflict_highlighting(self) -> None:
-        with perf_span(
-            "net_schedule.refresh_conflict_highlighting",
-            settings=self.settings,
-            meta={"rows": int(self.table.rowCount())},
-            min_ms=5.0,
-        ):
-            rows_utc: Optional[List[Dict[str, Any]]] = None
-            try:
-                rows_utc = [self._strip_internal_row(r) for r in self._collect_rows()]
-            except Exception:
-                rows_utc = None
-
-            if rows_utc is None:
-                blocking: List[Dict[str, Any]] = []
-                conflict_sigs: Set[str] = set()
-            else:
-                _, blocking, conflict_sigs = self._scan_net_sop_conflicts(net_rows_override=rows_utc)
-            self._blocking_net_sop_conflict_count = len(blocking)
-            self._blocking_net_sop_conflict_signatures = set(conflict_sigs)
-            prev_block = self.table.blockSignals(True)
-            try:
-                theme = resolve_theme(self.settings)
-                warn = QColor(str(theme.get("warning", "#C99700")))
-                warn.setAlpha(64)
-                try:
-                    ui_rows = self._collect_rows_by_ui_index(rows_override=rows_utc)
-                except Exception:
-                    ui_rows = {}
-                for r in range(self.table.rowCount()):
-                    for col in (self.COL_FREQ, self.COL_START, self.COL_END):
-                        item = self.table.item(r, col)
-                        if item is None:
-                            continue
-                        base_tip = str(item.data(Qt.UserRole) or "")
-                        item.setData(Qt.BackgroundRole, None)
-                        item.setToolTip(base_tip)
-                for ui_row, row in ui_rows.items():
-                    sig = str(self._sop_manager._net_row_signature(row))
-                    is_blocking = sig in conflict_sigs
-                    for col in (self.COL_FREQ, self.COL_START, self.COL_END):
-                        item = self.table.item(ui_row, col)
-                        if item is None:
-                            continue
-                        base_tip = str(item.data(Qt.UserRole) or "")
-                        if is_blocking:
-                            item.setBackground(warn)
-                            item.setToolTip(
-                                (base_tip + "\n" if base_tip else "")
-                                + "Conflicts with active SOP. Set Net Priority to keep this overlap."
-                            )
-            finally:
-                self.table.blockSignals(prev_block)
+        """Capture only the current draft on the GUI thread; preview on worker."""
+        if self._net_conflict_worker.busy:
+            self._net_conflict_latest = True
+            return
+        try:
+            rows = [self._strip_internal_row(row) for row in self._collect_rows()]
+            signature = self._net_draft_signature()
+        except Exception:
+            self._net_conflict_status = "unavailable"
             self._refresh_save_button_state()
+            return
+        generation = self._net_conflict_generation
+        self._net_conflict_latest = False
+        self._net_conflict_status = "pending"
+        self._refresh_save_button_state()
+        if not self._net_conflict_worker.submit(_net_conflict_preview, (Path(self.settings.config_dir), rows),
+                lambda result, error: self._on_net_conflict_preview(result, error, generation, signature, rows)):
+            self._net_conflict_status = "unavailable"
+            self._refresh_save_button_state()
+
+    def _on_net_conflict_preview(self, result, error, generation, signature, rows) -> None:
+        stale = generation != self._net_conflict_generation or signature != self._net_draft_signature()
+        latest = self._net_conflict_latest or stale
+        self._net_conflict_latest = False
+        if stale:
+            self._net_conflict_status = "pending"
+        elif error is not None:
+            self._net_conflict_status = "unavailable"
+            log.debug("Net Schedule: conflict preview unavailable: %s", error)
+        else:
+            count, signatures = result
+            self._blocking_net_sop_conflict_count = count
+            self._blocking_net_sop_conflict_signatures = set(signatures)
+            self._net_conflict_status = "ready"
+            self._paint_net_sop_conflicts(rows, set(signatures))
+        self._refresh_save_button_state()
+        if latest:
+            self._net_conflict_status = "pending"
+            self._conflict_refresh_timer.start(0)
+
+    def _paint_net_sop_conflicts(self, rows, conflict_sigs) -> None:
+        prev_block = self.table.blockSignals(True)
+        try:
+            theme = resolve_theme(self.settings)
+            warn = QColor(str(theme.get("warning", "#C99700")))
+            warn.setAlpha(64)
+            ui_rows = self._collect_rows_by_ui_index(rows_override=rows)
+            for r in range(self.table.rowCount()):
+                for col in (self.COL_FREQ, self.COL_START, self.COL_END):
+                    item = self.table.item(r, col)
+                    if item is not None:
+                        item.setData(Qt.BackgroundRole, None)
+                        item.setToolTip(str(item.data(Qt.UserRole) or ""))
+            for ui_row, row in ui_rows.items():
+                is_blocking = SOPManager._net_row_signature(row) in conflict_sigs
+                for col in (self.COL_FREQ, self.COL_START, self.COL_END):
+                    item = self.table.item(ui_row, col)
+                    if item is not None and is_blocking:
+                        base_tip = str(item.data(Qt.UserRole) or "")
+                        item.setBackground(warn)
+                        item.setToolTip((base_tip + "\n" if base_tip else "") +
+                            "Conflicts with active SOP. Set Net Priority to keep this overlap.")
+        finally:
+            self.table.blockSignals(prev_block)
 
     # --------- helpers: time / primary groups --------- #
     def _ui_tz_abbr(self, tz_name: str, fallback: str) -> str:
@@ -2790,6 +2930,7 @@ class NetScheduleTab(QWidget):
                 "Target Scope",
                 "Target",
                 "FLDigi Tuning",
+                "JS8 Participates",
             ]
         )
         self.time_toggle_btn.setText("Times: Local" if self._show_local else "Times: UTC")
@@ -2931,9 +3072,167 @@ class NetScheduleTab(QWidget):
 
     # --------- row widgets --------- #
 
-    def _add_row(self, row_data: Dict | None = None):
-        r = self.table.rowCount()
-        self.table.insertRow(r)
+    def _net_editor_options(self) -> Dict[str, Any]:
+        return {
+            "groups": sorted({str(row.get("group") or "") for row in self.operating_groups if row.get("group")}),
+            "bands": list(BAND_ORDER), "modes": list(MODES), "fldigi_modes": _fldigi_mode_options(),
+            "group_frequency_rows": [dict(row) for row in self.operating_groups],
+            "targets": {
+                "device_profile": [(self._device_target_label(row), row.get("id")) for row in self.device_profiles],
+                "operating_profile": [(self._operating_target_label(row), row.get("id")) for row in self.operating_profiles],
+            },
+            "schedule_name": self.schedule_source_combo.currentText(),
+        }
+
+    def _net_draft_signature(self) -> str:
+        # Inspect widgets only: another incomplete row must not prevent editing.
+        rows = []
+        for r in range(self.table.rowCount()):
+            cells = []
+            for c in range(self.table.columnCount()):
+                item = self.table.item(r, c)
+                widget = self.table.cellWidget(r, c)
+                state = [item.text() if item else None]
+                if widget is not None:
+                    widgets = [widget, *widget.findChildren(QWidget)]
+                    for child in widgets:
+                        if isinstance(child, QComboBox):
+                            state.append(("combo", child.currentText(), child.currentData()))
+                        elif isinstance(child, QLineEdit):
+                            state.append(("text", child.text()))
+                        elif isinstance(child, QCheckBox):
+                            state.append(("check", child.isChecked()))
+                    if c == self.COL_SELECT:
+                        state.append(("row", widget.property("full_row_json")))
+                cells.append(state)
+            rows.append(cells)
+        return json.dumps((self.schedule_source_combo.currentIndex(), self.schedule_source_combo.currentText(),
+                           self.schedule_source_combo.currentData(), getattr(self, "_editing_freqplanner_source_id", None),
+                           getattr(self, "_destination_generation", None), getattr(self, "_saved_rows_signature", None),
+                           self._show_local, rows), default=str)
+
+    def _net_editor_row(self, r: int) -> Dict[str, Any]:
+        select = self.table.cellWidget(r, self.COL_SELECT)
+        try:
+            row = json.loads(str(select.property("full_row_json") or "{}")) if isinstance(select, QWidget) else {}
+        except (TypeError, ValueError):
+            row = {}
+        def item(col):
+            cell = self.table.item(r, col)
+            return cell.text().strip() if cell else ""
+        row.update(day_utc=self._get_combo_value(r, self.COL_DAY, ""),
+                   recurrence=self._get_combo_value(r, self.COL_RECURRENCE, "Weekly"),
+                   group_name=self._get_combo_value(r, self.COL_GROUP, ""),
+                   band=self._get_combo_value(r, self.COL_BAND, ""), mode=self._get_combo_value(r, self.COL_MODE, ""),
+                   frequency=self._frequency_value(r),
+                   start_utc=item(self.COL_START), end_utc=item(self.COL_END),
+                   early_checkin=self._get_combo_value(r, self.COL_EARLY, "0"))
+        frequency_key = self._frequency_key(r)
+        if frequency_key or "operating_group_frequency_key" in row:
+            row["operating_group_frequency_key"] = frequency_key if frequency_key or row.get("operating_group_frequency_key") is not None else None
+        if row["recurrence"] == "Periodic":
+            weeks = self.table.cellWidget(r, self.COL_MONTH_WEEKS)
+            row["month_weeks"] = weeks.text() if isinstance(weeks, QLineEdit) else ""
+        net_name = self.table.cellWidget(r, self.COL_NETNAME)
+        row["net_name"] = net_name.text() if isinstance(net_name, QLineEdit) else ""
+        mode = self.table.cellWidget(r, self.COL_FLDIGI_MODE)
+        offset = self.table.cellWidget(r, self.COL_FLDIGI_OFFSET)
+        for key, value in (("fldigi_mode", mode.currentText() if isinstance(mode, QComboBox) else ""),
+                           ("fldigi_offset", offset.text() if isinstance(offset, QLineEdit) else "")):
+            if value or key in row:
+                row[key] = value if value or row.get(key) is not None else None
+        for column, key in ((self.COL_AUTOTUNE, "auto_tune"), (self.COL_TX_COORDINATION_JS8, "tx_coordination_js8")):
+            widget = self.table.cellWidget(r, column)
+            check = widget.findChild(QCheckBox) if isinstance(widget, QWidget) else None
+            if check is not None:
+                checked = check.isChecked() and check.isEnabled()
+                if key != "tx_coordination_js8" or checked != self._is_truthy(row.get(key)):
+                    row[key] = checked
+        scope, device, operating = self._selected_schedule_target(r)
+        row.update(target_scope=scope, target_device_profile_id=device, target_operating_profile_id=operating)
+        if isinstance(select, QWidget):
+            row["fldigi_tuning_json"] = select.property("fldigi_tuning_json") or "{}"
+        if self._show_local:
+            original_day = row["day_utc"]
+            row["day_utc"], row["start_utc"] = self._convert_day_time(original_day, row["start_utc"], to_local=False)
+            _, row["end_utc"] = self._convert_day_time(original_day, row["end_utc"], to_local=False)
+        return row
+
+    def _open_new_net_editor(self, _checked=False) -> None:
+        self._run_net_editor(None)
+
+    def _open_selected_net_editor(self, row=None) -> None:
+        if isinstance(row, bool) or row is None:
+            checked = self._checked_schedule_row_indexes()
+            if len(checked) > 1:
+                QMessageBox.information(self, "Edit net", "Select exactly one net row to edit.")
+                return
+            row = checked[0] if checked else self.table.currentRow()
+        if 0 <= row < self.table.rowCount():
+            self._run_net_editor(row)
+
+    def _run_net_editor(self, row_index: int | None) -> None:
+        from freqinout.gui.net_schedule_editor import NetScheduleEditor
+        captured = self._net_editor_row(row_index) if row_index is not None else {}
+        signature = self._net_draft_signature()
+        options = self._net_editor_options()
+        if row_index is None:
+            # A new manual row has no primary JS8 group, matching _add_row.
+            options["js8_applicable"] = True
+        else:
+            cell = self.table.cellWidget(row_index, self.COL_TX_COORDINATION_JS8)
+            check = cell.findChild(QCheckBox) if isinstance(cell, QWidget) else None
+            options["js8_applicable"] = check.isEnabled() if check is not None else None
+        dialog = NetScheduleEditor(captured, options, self, theme=resolve_theme(self.settings))
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            patch = dialog.patch()
+        finally:
+            dialog.deleteLater()
+        if not patch:
+            return
+        if self._net_draft_signature() != signature:
+            QMessageBox.warning(self, "Schedule changed", "The schedule changed while the editor was open. Reopen the row and try again.")
+            return
+        updated = dict(captured, **patch)
+        if any(key in patch and patch[key] != captured.get(key) for key in ("group_name", "band", "mode", "frequency")):
+            if "operating_group_frequency_key" not in patch:
+                updated["operating_group_frequency_key"] = ""
+        checked = row_index in self._checked_schedule_row_indexes() if row_index is not None else False
+        self._suspend_dirty_tracking = True
+        try:
+            view_row = self._to_view_row(updated) if self._show_local else dict(updated)
+            for key in ("_source_snapshot", "_source_identity"):
+                if key in captured:
+                    view_row[key] = captured[key]
+            self._add_row(view_row, row_index=row_index)
+            if checked:
+                select = self.table.cellWidget(row_index, self.COL_SELECT)
+                check = select.findChild(QCheckBox) if isinstance(select, QWidget) else None
+                if check is not None:
+                    check.setChecked(True)
+        finally:
+            self._suspend_dirty_tracking = False
+        self._mark_dirty()
+        staged_index = row_index if row_index is not None else self.table.rowCount() - 1
+        self.table.setCurrentCell(staged_index, self.COL_START)
+        self.table.selectRow(staged_index)
+        staged_item = self.table.item(staged_index, self.COL_START)
+        if staged_item is not None:
+            self.table.scrollToItem(staged_item)
+        if self._dirty:
+            self.row_staging_label.setText(
+                "Row added to this schedule. Choose Save Schedule to save and apply it."
+                if row_index is None else
+                "Row changes are ready. Choose Save Schedule to save and apply them."
+            )
+            self.row_staging_label.show()
+
+    def _add_row(self, row_data: Dict | None = None, *, row_index: int | None = None):
+        r = self.table.rowCount() if row_index is None else row_index
+        if row_index is None:
+            self.table.insertRow(r)
 
         row_data = row_data or {}
 
@@ -2954,7 +3253,9 @@ class NetScheduleTab(QWidget):
         sel_wrap.setProperty("source_key", str(row_data.get("source_key") or row_data.get("_source_key") or "").strip())
         sel_wrap.setProperty("source_identity", row_data.get("_source_identity") or net_source_identity(row_data))
         sel_wrap.setProperty("source_snapshot", json.dumps(row_data.get("_source_snapshot") or row_data, default=str))
+        sel_wrap.setProperty("full_row_json", json.dumps(row_data, default=str))
         sel_wrap.setProperty("source_table", str(row_data.get("source_table") or "net_schedule_tab"))
+        sel_wrap.setProperty("primary_js8call_group", str(row_data.get("primary_js8call_group") or "").strip())
         sel_wrap.setProperty("operating_group_frequency_key", str(row_data.get("operating_group_frequency_key") or ""))
         # Canonical directory subscription metadata is carried through the
         # existing HF source-row save path; it never becomes a bare legacy ID.
@@ -2982,9 +3283,10 @@ class NetScheduleTab(QWidget):
         # Day combo
         day_combo = QComboBox()
         self._set_day_options(day_combo, include_all=True)
-        day_val = row_data.get("day_utc", "")
-        if day_val in DAY_OPTIONS:
-            day_combo.setCurrentIndex(DAY_OPTIONS.index(day_val))
+        day_val = str(row_data.get("day_utc") or "")
+        if day_combo.findText(day_val) < 0:
+            day_combo.addItem(day_val)
+        day_combo.setCurrentIndex(day_combo.findText(day_val))
         day_combo.setEditable(True)
         if day_combo.lineEdit():
             day_combo.lineEdit().setReadOnly(True)
@@ -2997,14 +3299,12 @@ class NetScheduleTab(QWidget):
 
         # Recurrence combo
         recur_combo = QComboBox()
-        recur_combo.addItems(["Weekly", "Daily", "Periodic"])
-        recur_val = (row_data.get("recurrence", "Weekly") or "Weekly").strip()
+        recur_combo.addItems(["Weekly", "Daily", "Periodic", "Bi-Weekly"])
+        recur_val = str(row_data.get("recurrence", "Weekly") or "").strip()
         if recur_val == "Monthly":
-            recur_val = "Periodic"
-        if recur_val == "Bi-Weekly":
-            recur_val = "Weekly"
-        if recur_val not in ["Weekly", "Daily", "Periodic"]:
-            recur_val = "Weekly"
+            recur_val = "Periodic"  # Established saved-source alias.
+        if recur_combo.findText(recur_val) < 0:
+            recur_combo.addItem(recur_val)
         recur_combo.setCurrentText(recur_val)
         recur_combo.currentTextChanged.connect(self._mark_dirty)
         self.table.setCellWidget(r, self.COL_RECURRENCE, recur_combo)
@@ -3017,30 +3317,27 @@ class NetScheduleTab(QWidget):
         month_weeks_edit.setPlaceholderText("1,3,5")
         month_weeks_edit.setText(weeks_txt)
         month_weeks_edit.setValidator(QRegularExpressionValidator(QRegularExpression(r"[0-9,\\s]*")))
-        month_weeks_edit.editingFinished.connect(
-            lambda w=month_weeks_edit: w.setText(self._format_month_weeks(w.text()))
-        )
         month_weeks_edit.textChanged.connect(
             lambda _, w=month_weeks_edit, c=recur_combo: self._validate_month_weeks_field(w, c)
         )
         month_weeks_edit.textChanged.connect(self._mark_dirty)
         self._validate_month_weeks_field(month_weeks_edit, recur_combo)
         self.table.setCellWidget(r, self.COL_MONTH_WEEKS, month_weeks_edit)
-        self._set_month_weeks_enabled(month_weeks_edit, recur_val == "Periodic")
+        month_weeks_edit.setReadOnly(recur_val != "Periodic")
         recur_combo.currentTextChanged.connect(
             lambda txt, row=r, w=month_weeks_edit, d=day_combo: self._on_recurrence_changed(row, txt, w, d)
         )
-        self._on_recurrence_changed(r, recur_val, month_weeks_edit, day_combo)
+        # Hydration must not change saved day or week choices.
+        day_combo.setEnabled(recur_val != "Daily")
 
         # Group combo
         group_combo = QComboBox()
         group_names = sorted({g.get("group", "") for g in self.operating_groups if g.get("group")})
         group_combo.addItems(group_names)
-        group_val = (row_data.get("group_name") or "").strip()
-        if group_val:
-            if group_combo.findText(group_val) < 0:
-                group_combo.addItem(group_val)
-            group_combo.setCurrentText(group_val)
+        group_val = str(row_data.get("group_name") or "").strip()
+        if group_combo.findText(group_val) < 0:
+            group_combo.addItem(group_val)
+        group_combo.setCurrentText(group_val)
         group_combo.currentTextChanged.connect(self._mark_dirty)
         self.table.setCellWidget(r, self.COL_GROUP, group_combo)
         group_combo.setMinimumContentsLength(10)
@@ -3052,14 +3349,10 @@ class NetScheduleTab(QWidget):
         # Band combo (cascades from group; fall back to BAND_ORDER)
         band_combo = QComboBox()
         self._populate_band_combo(band_combo, group_combo.currentText())
-        band_val = row_data.get("band", "")
-        if band_val and band_combo.findText(band_val) >= 0:
-            band_combo.setCurrentText(band_val)
-        elif band_combo.count() == 0:
-            band_combo.addItems(BAND_ORDER)
-            idx = band_combo.findText(band_val)
-            if idx >= 0:
-                band_combo.setCurrentIndex(idx)
+        band_val = str(row_data.get("band") or "")
+        if band_combo.findText(band_val) < 0:
+            band_combo.addItem(band_val)
+        band_combo.setCurrentText(band_val)
         band_combo.currentTextChanged.connect(self._mark_dirty)
         self.table.setCellWidget(r, self.COL_BAND, band_combo)
         band_combo.setMinimumContentsLength(5)
@@ -3070,6 +3363,9 @@ class NetScheduleTab(QWidget):
         early_combo.addItems(["0", "5", "10", "15"])
         early_val = str(row_data.get("early_checkin", "0"))
         idx = early_combo.findText(early_val)
+        if idx < 0:
+            early_combo.addItem(early_val)
+            idx = early_combo.findText(early_val)
         if idx >= 0:
             early_combo.setCurrentIndex(idx)
         early_combo.currentTextChanged.connect(self._mark_dirty)
@@ -3106,26 +3402,49 @@ class NetScheduleTab(QWidget):
         auto_layout.addWidget(auto_chk)
         self.table.setCellWidget(r, self.COL_AUTOTUNE, auto_wrap)
 
+        # Participation is a local decision for this FLDigi schedule row.
+        js8_participates = QCheckBox()
+        js8_participates.setAccessibleName("JS8 participates in this FLDigi net")
+        js8_participates.setToolTip(
+            "Allow JS8 to participate in this FLDigi net when TX Coordination is on."
+        )
+        is_fldigi_net = not str(row_data.get("primary_js8call_group") or "").strip()
+        js8_participates.setEnabled(is_fldigi_net)
+        js8_participates.setChecked(
+            is_fldigi_net and self._is_truthy(row_data.get("tx_coordination_js8", False))
+        )
+        js8_participates.stateChanged.connect(self._mark_dirty)
+        participates_wrap = QWidget()
+        participates_layout = QHBoxLayout(participates_wrap)
+        participates_layout.setContentsMargins(0, 0, 0, 0)
+        participates_layout.setAlignment(Qt.AlignCenter)
+        participates_layout.addWidget(js8_participates)
+        self.table.setCellWidget(r, self.COL_TX_COORDINATION_JS8, participates_wrap)
+
         target_scope_combo = QComboBox()
         target_scope_combo.setToolTip(self._target_scope_tooltip())
         target_value_combo = QComboBox()
         target_value_combo.setToolTip(self._target_scope_tooltip())
-        target_scope, target_device_profile_id, target_operating_profile_id = normalize_schedule_target(
-            row_data.get("target_scope"),
-            target_device_profile_id=row_data.get("target_device_profile_id"),
-            target_operating_profile_id=row_data.get("target_operating_profile_id"),
-        )
+        target_scope = str(row_data.get("target_scope") or TARGET_SCOPE_STATION)
+        target_device_profile_id = row_data.get("target_device_profile_id")
+        target_operating_profile_id = row_data.get("target_operating_profile_id")
         for label, value in SCHEDULE_TARGET_SCOPE_ITEMS:
             target_scope_combo.addItem(label, value)
         idx = target_scope_combo.findData(target_scope)
-        if idx >= 0:
-            target_scope_combo.setCurrentIndex(idx)
-        self._populate_target_value_combo(
-            target_value_combo,
-            target_scope,
-            target_device_profile_id=target_device_profile_id,
-            target_operating_profile_id=target_operating_profile_id,
-        )
+        if idx < 0:
+            target_scope_combo.addItem(f"Unsupported target ({target_scope})", target_scope)
+            idx = target_scope_combo.count() - 1
+        target_scope_combo.setCurrentIndex(idx)
+        if target_scope not in {TARGET_SCOPE_STATION, TARGET_SCOPE_DEVICE_PROFILE, TARGET_SCOPE_OPERATING_PROFILE}:
+            target_value_combo.addItem("Review target", None)
+            target_value_combo.setEnabled(False)
+        else:
+            self._populate_target_value_combo(
+                target_value_combo,
+                target_scope,
+                target_device_profile_id=target_device_profile_id,
+                target_operating_profile_id=target_operating_profile_id,
+            )
         target_scope_combo.currentIndexChanged.connect(
             lambda _idx, scope_combo=target_scope_combo, value_combo=target_value_combo: self._populate_target_value_combo(
                 value_combo,
@@ -3167,19 +3486,8 @@ class NetScheduleTab(QWidget):
 
         group_combo.currentTextChanged.connect(on_group_changed)
         band_combo.currentTextChanged.connect(on_band_changed)
-        # Ensure initial mode/freq selection is synced to operating group data
-        self._update_mode_freq(r, preserve_frequency=bool(str(row_data.get("frequency") or "").strip()))
-        # For rows loaded without explicit FLDigi fields, seed defaults from matching OG.
-        if not str(row_data.get("fldigi_mode") or "").strip() and not str(row_data.get("fldigi_offset") or "").strip():
-            d_mode, d_offset = self._default_fldigi_for_row(
-                group_combo.currentText().strip(),
-                band_combo.currentText().strip(),
-                self._get_combo_value(r, self.COL_MODE, ""),
-            )
-            if d_mode:
-                fldigi_mode_combo.setCurrentText(d_mode)
-            if d_offset:
-                fldigi_offset_edit.setText(d_offset)
+        # The captured row is authoritative during hydration. Group-derived
+        # tuning changes require an operator edit; drafts never launch software.
         self._update_delete_button_state()
         self._mark_dirty()
         self._queue_net_geometry_refresh()
@@ -3381,11 +3689,10 @@ class NetScheduleTab(QWidget):
             combo.addItems(modes)
         else:
             combo.addItems(MODES)
-        if preferred_mode and preferred_mode in modes:
-            combo.setCurrentText(preferred_mode)
-        elif modes:
-            combo.setCurrentIndex(0)
-        combo.setEnabled(len(modes) > 1 or not modes)
+        if combo.findText(preferred_mode) < 0:
+            combo.addItem(preferred_mode)
+        combo.setCurrentText(preferred_mode)
+        combo.setEnabled(True)
         combo.currentTextChanged.connect(lambda _m, r=row: self._update_mode_freq(r, preserve_frequency=True))
         combo.currentTextChanged.connect(self._mark_dirty)
         self.table.setCellWidget(row, self.COL_MODE, combo)
@@ -3395,6 +3702,7 @@ class NetScheduleTab(QWidget):
         combo = QComboBox()
         options = _fldigi_mode_options()
         combo.setEditable(True)
+        combo.addItem("")
         combo.addItems(options)
         combo.setInsertPolicy(QComboBox.NoInsert)
         completer = QCompleter(options, combo)
@@ -3444,9 +3752,8 @@ class NetScheduleTab(QWidget):
             or previous_frequency != str(selected.row.get("frequency") or "").strip()
         ))
         self._set_fldigi_from_operating_group(row, selected.row if selected.resolved else None, force=selection_changed)
-        # trigger autostart if mode changes
-        if mode_val:
-            self._on_mode_changed(row, mode_val)
+        # Schedule drafts never launch radio software; explicit launch and
+        # runtime owners decide activation after a schedule is saved.
 
     def _frequency_value(self, row: int) -> str:
         widget = self.table.cellWidget(row, self.COL_FREQ)
@@ -3695,6 +4002,7 @@ class NetScheduleTab(QWidget):
             fldigi_offset_widget = self.table.cellWidget(r, self.COL_FLDIGI_OFFSET)
             net_edit: QLineEdit = self.table.cellWidget(r, self.COL_NETNAME)  # type: ignore
             auto_widget = self.table.cellWidget(r, self.COL_AUTOTUNE)
+            participates_widget = self.table.cellWidget(r, self.COL_TX_COORDINATION_JS8)
             select_widget = self.table.cellWidget(r, self.COL_SELECT)
 
             day = self._get_combo_value(r, self.COL_DAY, "")
@@ -3722,6 +4030,16 @@ class NetScheduleTab(QWidget):
                 chk = auto_widget.findChild(QCheckBox)
                 if chk is not None:
                     auto_tune = chk.isChecked()
+            participates_check = (
+                participates_widget.findChild(QCheckBox)
+                if isinstance(participates_widget, QWidget) else None
+            )
+            js8_participates = bool(participates_check and participates_check.isEnabled()
+                                    and participates_check.isChecked())
+            primary_js8call_group = (
+                str(select_widget.property("primary_js8call_group") or "").strip()
+                if isinstance(select_widget, QWidget) else ""
+            )
             resource_id = None
             resource_set = ""
             if isinstance(select_widget, QWidget):
@@ -3735,10 +4053,10 @@ class NetScheduleTab(QWidget):
                 if rs not in (None, ""):
                     resource_set = str(rs).strip()
                 fm = select_widget.property("fldigi_mode")
-                if not fldigi_mode and fm not in (None, ""):
+                if not isinstance(fldigi_mode_widget, QComboBox) and fm not in (None, ""):
                     fldigi_mode = str(fm).strip()
                 fo = select_widget.property("fldigi_offset")
-                if not fldigi_offset and fo not in (None, ""):
+                if not isinstance(fldigi_offset_widget, QLineEdit) and fo not in (None, ""):
                     fldigi_offset = str(fo).strip()
                 tuning_json = str(select_widget.property("fldigi_tuning_json") or "{}")
                 subscription_values = {
@@ -3763,17 +4081,20 @@ class NetScheduleTab(QWidget):
             if not (day or band or freq or start_txt or end_txt or net_name):
                 continue
 
-            if not day:
-                raise ValueError(f"Row {r+1}: Day is required.")
-            if recurrence == "Daily":
-                day = "ALL"
+            from freqinout.core.hf_net_draft_validation import validate_published_hf_calendar
+            validate_published_hf_calendar(subscription_values, f"Row {r+1}: ")
+
+            if day not in DAY_OPTIONS:
+                raise ValueError(f"Row {r+1}: Choose a supported day.")
+            if recurrence not in ("Weekly", "Daily", "Periodic", "Bi-Weekly"):
+                raise ValueError(f"Row {r+1}: Choose a supported recurrence.")
             if recurrence == "Periodic" and day == "ALL":
                 raise ValueError(f"Row {r+1}: Periodic nets require a specific day.")
             if band == "--":
                 raise ValueError(f"Row {r+1}: '--' is not a valid band.")
-            if band and band not in BAND_ORDER:
+            if band not in BAND_ORDER:
                 raise ValueError(f"Row {r+1}: Unknown band '{band}'.")
-            if mode and mode not in MODES:
+            if mode not in MODES:
                 raise ValueError(f"Row {r+1}: Unknown mode '{mode}'.")
 
             # Frequency validation
@@ -3796,17 +4117,13 @@ class NetScheduleTab(QWidget):
                     band = f"{band}M"
 
             if band == "60M":
-                key = f"{freq_mhz:.4f}".rstrip("0").rstrip(".")
-                allowed = {c.rstrip("0").rstrip(".") for c in SIXTY_M_CHANNELS}
-                if key not in allowed:
-                    raise ValueError(
-                        "Row %d: 60M must be one of 5.332, 5.348, 5.3585, 5.373, 5.405 MHz."
-                        % (r + 1)
-                    )
+                if not is_us_60m_frequency_hz(normalize_frequency_hz(freq_norm)):
+                    raise ValueError(f"Row {r+1}: {US_60M_FREQUENCY_GUIDANCE}")
             else:
                 # Treat JS8 and Tri as Digi for band limits.
                 # USB/LSB voice modes share SSB ranges in this table.
-                mode_for_limits = mode
+                from freqinout.core.hf_net_draft_validation import hf_validation_mode
+                mode_for_limits = hf_validation_mode({**subscription_values, "mode": mode, "band": band, "frequency": freq})
                 if mode_for_limits in ("JS8", "Tri"):
                     mode_for_limits = "Digi"
                 elif mode_for_limits in ("USB", "LSB"):
@@ -3829,22 +4146,34 @@ class NetScheduleTab(QWidget):
             try:
                 early_int = int(early)
             except ValueError:
-                raise ValueError(f"Row {r+1}: Early check-in must be 0, 5, 10, or 15.")
+                raise ValueError(f"Row {r+1}: Early check-in must be from 0 to 1440 minutes.")
 
-            if early_int not in (0, 5, 10, 15):
-                raise ValueError(f"Row {r+1}: Early check-in must be 0, 5, 10, or 15.")
+            if not 0 <= early_int <= 1440:
+                raise ValueError(f"Row {r+1}: Early check-in must be from 0 to 1440 minutes.")
 
-            recurrence = recurrence if recurrence in ("Weekly", "Daily", "Periodic") else "Weekly"
             if recurrence != "Periodic":
                 month_weeks = []
-            biweekly_offset = 0
+            try:
+                full_row = json.loads(str(select_widget.property("full_row_json") or "{}")) if isinstance(select_widget, QWidget) else {}
+            except (TypeError, ValueError):
+                full_row = {}
+            biweekly_offset = full_row.get("biweekly_offset_weeks", 0) if recurrence == "Bi-Weekly" else 0
+            if recurrence == "Bi-Weekly":
+                try:
+                    if isinstance(biweekly_offset, bool) or (isinstance(biweekly_offset, float) and not biweekly_offset.is_integer()):
+                        raise ValueError
+                    int(biweekly_offset or 0)
+                except (TypeError, ValueError, OverflowError):
+                    raise ValueError(f"Row {r+1}: Bi-Weekly offset must be an integer.")
+            if str(full_row.get("vfo", "A") or "") not in ("A", "B"):
+                raise ValueError(f"Row {r+1}: Choose VFO A or B.")
+            month_value = full_row.get("month_weeks", "") if full_row.get("recurrence") == recurrence else ""
             if recurrence == "Periodic":
-                if not month_weeks:
-                    month_weeks = [1]
-                if isinstance(month_weeks_widget, QLineEdit):
-                    month_weeks_widget.setText(",".join(str(w) for w in month_weeks))
-                if not month_weeks:
+                raw_weeks = month_weeks_widget.text().strip() if isinstance(month_weeks_widget, QLineEdit) else ""
+                tokens = [token.strip() for token in raw_weeks.split(",")]
+                if not tokens or any(token not in {"1", "2", "3", "4", "5"} for token in tokens):
                     raise ValueError(f"Row {r+1}: Weeks of Month must be 1-5.")
+                month_value = raw_weeks
 
             # If viewing local, convert back to UTC before storing
             if self._show_local:
@@ -3853,21 +4182,29 @@ class NetScheduleTab(QWidget):
                 _, end_txt = self._convert_day_time(orig_day, end_txt, to_local=False)
 
             target_scope, target_device_profile_id, target_operating_profile_id = self._selected_schedule_target(r)
-            if target_scope == TARGET_SCOPE_DEVICE_PROFILE and target_device_profile_id is None:
-                raise ValueError(f"Row {r+1}: Device-targeted rows require a device profile.")
-            if target_scope == TARGET_SCOPE_OPERATING_PROFILE and target_operating_profile_id is None:
-                raise ValueError(f"Row {r+1}: Frequency Plan-targeted rows require a Frequency Plan.")
+            if target_scope not in {TARGET_SCOPE_STATION, TARGET_SCOPE_DEVICE_PROFILE, TARGET_SCOPE_OPERATING_PROFILE}:
+                raise ValueError(f"Row {r+1}: Choose a supported target scope.")
+            target_id = target_device_profile_id if target_scope == TARGET_SCOPE_DEVICE_PROFILE else target_operating_profile_id
+            if target_scope != TARGET_SCOPE_STATION:
+                try:
+                    if (isinstance(target_id, bool)
+                            or (isinstance(target_id, float) and not target_id.is_integer())
+                            or int(target_id) <= 0):
+                        raise ValueError
+                except (TypeError, ValueError, OverflowError):
+                    raise ValueError(f"Row {r+1}: Choose a valid target for this scope.")
 
             row = normalize_schedule_target_fields(
                 {
                     "day_utc": day,
                     "recurrence": recurrence,
                     "biweekly_offset_weeks": biweekly_offset,
-                    "month_weeks": ",".join(str(w) for w in month_weeks) if month_weeks else "",
+                    "month_weeks": month_value,
                     "group_name": group_name,
                     "band": band,
                     "mode": mode,
-                    "vfo": "A",
+                    "vfo": full_row.get("vfo", "A"),
+                    "comment": full_row.get("comment", ""),
                     "frequency": str(freq).strip(),
                     "operating_group_frequency_key": self._frequency_key(r),
                     "start_utc": start_txt,
@@ -3875,6 +4212,8 @@ class NetScheduleTab(QWidget):
                     "early_checkin": str(early_int),
                     "net_name": net_name,
                     "auto_tune": bool(auto_tune),
+                    "tx_coordination_js8": js8_participates,
+                    "primary_js8call_group": primary_js8call_group,
                     "fldigi_mode": fldigi_mode,
                     "fldigi_offset": fldigi_offset,
                     "fldigi_tuning_json": _normalized_fldigi_tuning_json(tuning_json, strict=True),
@@ -3883,6 +4222,22 @@ class NetScheduleTab(QWidget):
                     "target_operating_profile_id": target_operating_profile_id,
                 }
             )
+            # Retain fields the compact table does not expose, including source identities.
+            merged = dict(full_row)
+            merged.update(row)
+            for key in ("fldigi_mode", "fldigi_offset", "operating_group_frequency_key"):
+                if not row.get(key):
+                    if key not in full_row:
+                        merged.pop(key, None)
+                    elif full_row[key] is None:
+                        merged[key] = None
+            if participates_check is not None and not participates_check.isEnabled():
+                merged["tx_coordination_js8"] = False
+            elif "tx_coordination_js8" not in full_row and not js8_participates:
+                merged.pop("tx_coordination_js8", None)
+            elif full_row.get("tx_coordination_js8") is None and not js8_participates:
+                merged["tx_coordination_js8"] = None
+            row = merged
             if resource_id is not None:
                 row["_resource_id"] = resource_id
             if resource_set:
@@ -3981,6 +4336,7 @@ class NetScheduleTab(QWidget):
                             target_scope,
                             target_device_profile_id,
                             target_operating_profile_id
+                            {', COALESCE(tx_coordination_js8, 0)' if 'tx_coordination_js8' in new_columns else ', 0'}
                             {', fldigi_tuning_json' if 'fldigi_tuning_json' in new_columns else ''}
                         FROM net_schedule_tab
                         """
@@ -4015,7 +4371,8 @@ class NetScheduleTab(QWidget):
                         target_operating_profile_id,
                         *tuning_value,
                     ) in cur.fetchall():
-                        fldigi_tuning_json = tuning_value[0] if tuning_value else "{}"
+                        tx_coordination_js8 = tuning_value[0] if tuning_value else 0
+                        fldigi_tuning_json = tuning_value[1] if len(tuning_value) > 1 else "{}"
                         rows.append(
                             self._normalize_loaded_schedule_row(
                                 {
@@ -4031,6 +4388,7 @@ class NetScheduleTab(QWidget):
                                     "end_utc": end_utc or "",
                                     "early_checkin": str(early if early is not None else 0),
                                     "auto_tune": bool(auto_tune),
+                                    "tx_coordination_js8": self._is_truthy(tx_coordination_js8) and not bool(group),
                                     "primary_js8call_group": group or "",
                                     "comment": comment or "",
                                     "net_name": net_name or "",
@@ -4185,6 +4543,7 @@ class NetScheduleTab(QWidget):
                             target_scope,
                             target_device_profile_id,
                             target_operating_profile_id
+                            {', COALESCE(tx_coordination_js8, 0)' if 'tx_coordination_js8' in legacy_columns else ', 0'}
                             {', fldigi_tuning_json' if 'fldigi_tuning_json' in legacy_columns else ''}
                         FROM net_schedule
                         """
@@ -4212,7 +4571,8 @@ class NetScheduleTab(QWidget):
                         target_operating_profile_id,
                         *tuning_value,
                     ) in cur.fetchall():
-                        fldigi_tuning_json = tuning_value[0] if tuning_value else "{}"
+                        tx_coordination_js8 = tuning_value[0] if tuning_value else 0
+                        fldigi_tuning_json = tuning_value[1] if len(tuning_value) > 1 else "{}"
                         rows.append(
                             self._normalize_loaded_schedule_row(
                                 {
@@ -4228,6 +4588,7 @@ class NetScheduleTab(QWidget):
                                     "end_utc": end_utc or "",
                                     "early_checkin": str(early if early is not None else 0),
                                     "auto_tune": bool(auto_tune),
+                                    "tx_coordination_js8": self._is_truthy(tx_coordination_js8) and not bool(group),
                                     "primary_js8call_group": group or "",
                                     "comment": comment or "",
                                     "net_name": net_name or "",
@@ -5060,6 +5421,10 @@ class NetScheduleTab(QWidget):
                 normalized.get("target_scope"), normalized.get("target_device_profile_id"),
                 normalized.get("target_operating_profile_id"),
             ]
+            if "tx_coordination_js8" in new_columns or "tx_coordination_js8" in legacy_columns:
+                fields.append("tx_coordination_js8")
+                values.append(int(self._is_truthy(normalized.get("tx_coordination_js8", False))
+                                  and not str(normalized.get("primary_js8call_group") or "").strip()))
             if "fldigi_tuning_json" in new_columns:
                 fields.append("fldigi_tuning_json")
                 values.append(_normalized_fldigi_tuning_json(normalized.get("fldigi_tuning_json", "{}"), strict=True))
@@ -5426,6 +5791,7 @@ class NetScheduleTab(QWidget):
             resource_id=resource_id,
             update_existing=update_existing,
             synchronize=False,
+            match_source_type=True,
         )
 
     def _dedupe_net_resources(self, conn: sqlite3.Connection) -> int:
@@ -5437,55 +5803,65 @@ class NetScheduleTab(QWidget):
         conn: sqlite3.Connection,
         *,
         force: bool = False,
-    ) -> int:
+    ) -> tuple:
         try:
             current_version = int(self.settings.get("net_resources_builtin_sync_version", 0) or 0)
         except Exception:
             current_version = 0
         if not force and current_version >= BUILTIN_NET_RESOURCES_SYNC_VERSION:
-            return 0
+            return ()
 
-        updated_sets = 0
+        inserted_ids = []
         for path, resource_set in self._builtin_resource_files():
-            if not path.exists():
-                continue
-            rows = self._parse_schedule_json(path)
-            if not rows:
-                continue
-            existing_ids = conn.execute(
-                """SELECT id FROM net_resources
-                     WHERE LOWER(TRIM(COALESCE(source_type, ''))) = 'builtin'
-                       AND TRIM(COALESCE(resource_set, '')) = TRIM(?)""",
+            # A lost/old Settings checkpoint is not authority to replace an
+            # existing library. Keep IDs, other deliveries and operator edits.
+            populated = conn.execute(
+                """SELECT 1 FROM net_resources
+                   WHERE LOWER(TRIM(COALESCE(source_type,'')))='builtin'
+                     AND TRIM(COALESCE(resource_set,''))=TRIM(?) LIMIT 1""",
                 (resource_set,),
-            ).fetchall()
-            delete_legacy_resources(conn, (item[0] for item in existing_ids), synchronize=False)
-            for row in rows:
-                self._upsert_resource_row(
-                    conn,
-                    row,
-                    resource_set=resource_set,
-                    source_type="builtin",
-                    source_ref=path.name,
-                    readonly=1,
-                    resource_id=None,
+            ).fetchone()
+            if populated or not path.exists():
+                continue
+            for row in self._parse_schedule_json(path):
+                inserted_ids.append(self._upsert_resource_row(
+                    conn, row, resource_set=resource_set, source_type="builtin",
+                    source_ref=path.name, readonly=1, resource_id=None,
                     update_existing=False,
-                )
-            updated_sets += 1
-
-        if updated_sets > 0:
-            self.settings.set("net_resources_builtin_sync_version", BUILTIN_NET_RESOURCES_SYNC_VERSION)
-        return updated_sets
+                ))
+        return tuple(inserted_ids)
 
     def _bootstrap_net_resources(self) -> None:
+        from freqinout.core.hf_net_library_times import (
+            TIMING_REVISION, TIMING_REVISION_KEY, apply_library_time_corrections,
+        )
+        self._library_bootstrap_error = None
         db_path = self._db_path()
         conn = sqlite3.connect(db_path)
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            # Read only our durable checkpoints, not a stale worker cache or
+            # the complete Settings form (which may contain unsaved drafts).
+            checkpoint_keys = ("net_resources_builtin_sync_version",
+                               "net_resources_migrated_v1", TIMING_REVISION_KEY)
+            marker_conn = sqlite3.connect(Path(self.settings.db_path).resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                checkpoints = {}
+                for key, value in marker_conn.execute(
+                    "SELECT key,value FROM kv WHERE key IN (?,?,?)", checkpoint_keys):
+                    try:
+                        checkpoints[key] = json.loads(value)
+                    except (ValueError, TypeError):
+                        checkpoints[key] = None
+            finally:
+                marker_conn.close()
+            def version(key):
+                value = checkpoints.get(key)
+                return value if type(value) is int and value >= 0 else 0
+            builtin_pending = version(checkpoint_keys[0]) < BUILTIN_NET_RESOURCES_SYNC_VERSION
             current_count = int(conn.execute("SELECT COUNT(*) FROM net_resources").fetchone()[0] or 0)
-            updated_builtin_sets = self._sync_builtin_resource_sets(conn, force=(current_count == 0))
-            if updated_builtin_sets:
-                log.info("NetSchedule: refreshed %d builtin net resource set(s)", updated_builtin_sets)
-
-            migrated = bool(self.settings.get("net_resources_migrated_v1", False))
+            builtin_ids = self._sync_builtin_resource_sets(conn, force=builtin_pending or current_count == 0)
+            migrated = checkpoints.get("net_resources_migrated_v1") is True
             if not migrated:
                 active_rows = self._load_from_db()
                 if not active_rows:
@@ -5504,13 +5880,24 @@ class NetScheduleTab(QWidget):
                         readonly=1,
                         resource_id=None,
                     )
-                self.settings.set("net_resources_migrated_v1", True)
-            removed = self._dedupe_net_resources(conn)
-            if removed:
-                log.info("NetSchedule: deduped %d net resource rows during bootstrap", removed)
-            finalize_legacy_resource_projection(conn)
+            timing_pending = version(TIMING_REVISION_KEY) < TIMING_REVISION
+            timing_ids = apply_library_time_corrections(conn) if timing_pending else ()
+            changed_ids = tuple(builtin_ids) + tuple(timing_ids)
+            if not migrated:
+                finalize_legacy_resource_projection(conn)
+            elif changed_ids:
+                finalize_legacy_resource_projection(conn, changed_resource_ids=changed_ids)
             conn.commit()
+            # Settings owns a separate database. Never advance its markers until
+            # the complete resource/catalog transaction has committed.
+            if builtin_pending:
+                self.settings.set("net_resources_builtin_sync_version", BUILTIN_NET_RESOURCES_SYNC_VERSION)
+            if not migrated:
+                self.settings.set("net_resources_migrated_v1", True)
+            if timing_pending:
+                self.settings.set(TIMING_REVISION_KEY, TIMING_REVISION)
         except Exception as e:
+            self._library_bootstrap_error = str(e)
             log.error("NetSchedule: failed bootstrapping net resources: %s", e)
             try:
                 conn.rollback()
@@ -6257,7 +6644,7 @@ class NetScheduleTab(QWidget):
                                    "group_name", "band", "mode", "recurrence", "month_weeks",
                                    "early_checkin", "target_scope", "target_device_profile_id",
                                    "target_operating_profile_id", "auto_tune", "fldigi_mode",
-                                   "fldigi_offset", "fldigi_tuning_json")
+                                   "fldigi_offset", "fldigi_tuning_json", "tx_coordination_js8")
                 edited = current_rows[candidates[0]]
                 for field in editable_fields:
                     if field in edited:

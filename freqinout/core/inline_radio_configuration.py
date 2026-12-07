@@ -3,20 +3,29 @@ from copy import deepcopy
 import json
 
 from freqinout.core.configuration_edit_session import ConfigurationConflict
-from freqinout.core.operator_radio_configuration import load_operator_radio_context, save_operator_radio
+from freqinout.core.operator_radio_configuration import (
+    RIGCTLD_DEFAULT_PORT, RIGCTLD_ENDPOINT_FIELDS, load_operator_radio_context,
+    reviewed_rigctld_endpoint, save_operator_radio, verify_rigctld_endpoint,
+)
 
-PORTS = {'flrig_port': 12345, 'rig_port': 4532, 'js8_port': 2442}
+PORTS = {'flrig_port': 12345, 'rig_port': RIGCTLD_DEFAULT_PORT, 'js8_port': 2442}
 CONTROL_FIELDS = frozenset(('control_backend', 'flrig_host', 'flrig_port', 'rig_host',
                             'rig_port', 'js8_host', 'js8_port', 'use_flrig', 'use_js8call'))
 USE_FIELDS = frozenset(f'use_{name}' for name in ('flrig', 'fldigi', 'flmsg', 'flamp',
                        'js8call', 'js8spotter', 'external_js8spotter', 'commstat', 'varac'))
+APPLICATION_LINK_FIELDS = {
+    'js8_instance_id': {'js8_host', 'js8_port', 'use_js8call'},
+    'fast_light_config_id': {'flrig_host', 'flrig_port', 'use_flrig', 'use_fldigi', 'use_flmsg', 'use_flamp'},
+    'varac_node_id': {'use_varac'},
+}
 METADATA_FIELDS = frozenset(('name', 'radio_manufacturer', 'radio_model', 'radio_catalog_id',
     'device_class', 'deployment_mode', 'enabled', 'ptt_group', 'antenna_group',
     'antenna_supported_bands', 'antenna_band_guard_mode', 'band_overlap_guard_group',
     'band_overlap_guard_mode', 'advanced_frequency_guard_group', 'advanced_frequency_guard_mode',
     'advanced_frequency_guard_window_hz', 'frontend_group', 'amplifier_group', 'notes',
     'scheduler_enabled', 'schedule_hold_minutes_default', 'freq_enforcement_mode',
-    'freq_prompt_interval', 'fldigi_enforcement_mode', 'fldigi_prompt_interval',
+    'freq_prompt_interval', 'fldigi_enforcement_mode', 'fldigi_prompt_interval', 'fldigi_quiet_minutes',
+    'fldigi_rx_clear_hours', 'fldigi_rx_clear_before_net', 'fldigi_rx_clear_lead_minutes',
     'js8_enforcement_mode', 'js8_prompt_interval'))
 
 
@@ -60,24 +69,43 @@ def save_inline_radio_profile(store, expected, values, *, scope):
     radio_id = int(requested.pop('id'))
     if radio_id != int(expected['id']) or set(requested) - allowed:
         raise ValueError('This radio edit contains fields owned by another configuration section.')
+    rigctld_endpoint = None
+    backend = str(requested.get('control_backend', expected.get('control_backend')) or '').strip().lower()
+    if scope == 'control' and backend == 'rigctld':
+        rigctld_endpoint = reviewed_rigctld_endpoint({**expected, **requested})
+        requested.update(rigctld_endpoint)
     if scope == 'control':
         for key, default in PORTS.items():
             if key in requested:
                 requested[key] = strict_port(requested[key], key, expected.get(key) or default)
+    active_app_fields = {'flrig': ('flrig_host', 'flrig_port'), 'js8call': ('js8_host', 'js8_port')}.get(backend, ())
+    def baseline(profile, key):
+        if rigctld_endpoint is not None and key in RIGCTLD_ENDPOINT_FIELDS:
+            return profile.get(key)
+        saved_key = f'saved_{key}'
+        if scope == 'control' and key in active_app_fields and saved_key in profile:
+            return profile[saved_key]
+        return _field(profile, key)
+
     changed = {key: value for key, value in requested.items()
-               if not _equivalent(value, _field(expected, key))}
+               if not _equivalent(value, baseline(expected, key))}
     with store.configuration_save_transaction() as transaction:
         current = store.get_device_profile(radio_id)
         if current is None:
             raise ConfigurationConflict('This radio no longer exists. Reopen the radio list.')
         watch = set(changed)
+        if rigctld_endpoint is not None:
+            watch.update(RIGCTLD_ENDPOINT_FIELDS)
+        if scope == 'control' and watch.intersection(active_app_fields):
+            watch.update(active_app_fields)
         # A role or runtime-authority transition needs a new review, even when
         # another field is being edited. Metadata never replays cached app links.
         watch.update(('device_class', 'runtime_active', 'runtime_primary'))
         if scope != 'metadata':
-            watch.update(('control_backend', 'js8_instance_id', 'fast_light_config_id', 'varac_node_id'))
+            watch.add('control_backend')
+            watch.update(link for link, fields in APPLICATION_LINK_FIELDS.items() if fields.intersection(changed))
         for key in watch:
-            if not _equivalent(_field(current, key), _field(expected, key)):
+            if not _equivalent(baseline(current, key), baseline(expected, key)):
                 raise ConfigurationConflict(f'{key.replace("_", " ")} changed after this editor opened. Reopen the radio to review it.')
         if not changed:
             saved = current
@@ -136,5 +164,7 @@ def save_inline_radio_profile(store, expected, values, *, scope):
                 if result['result'].state != 'saved':
                     raise ValueError(' '.join(str(issue) for issue in result['result'].issues))
                 saved = store.get_device_profile(radio_id)
+        if rigctld_endpoint is not None:
+            verify_rigctld_endpoint(store.get_device_profile(radio_id) or {}, rigctld_endpoint)
         transaction.complete()
     return saved

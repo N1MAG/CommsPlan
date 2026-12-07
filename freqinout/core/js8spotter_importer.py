@@ -400,7 +400,8 @@ def _archive_source_row(
 
 def _upsert_operator_grid_from_spotter(conn, row: Mapping[str, Any]) -> bool:
     callsign = str(row.get("grid_callsign", "") or "").strip().upper()
-    grid = str(row.get("grid_grid", "") or "").strip().upper()
+    from freqinout.core.operator_location_evidence import valid_station_grid
+    grid = valid_station_grid(row.get("grid_grid"))
     if not callsign or not grid:
         return False
     _ts, last_seen = _parse_spotter_timestamp(row.get("grid_timestamp"))
@@ -412,7 +413,7 @@ def _upsert_operator_grid_from_spotter(conn, row: Mapping[str, Any]) -> bool:
         INSERT INTO operator_checkins (callsign, grid, first_seen_utc, last_seen_utc, checkin_count, trusted)
         VALUES (?, ?, ?, ?, 0, 0)
         ON CONFLICT(callsign) DO UPDATE SET
-            grid=COALESCE(NULLIF(excluded.grid, ''), operator_checkins.grid),
+            grid=COALESCE(NULLIF(operator_checkins.grid, ''), excluded.grid),
             first_seen_utc=COALESCE(NULLIF(operator_checkins.first_seen_utc, ''), excluded.first_seen_utc),
             last_seen_utc=CASE
                 WHEN COALESCE(excluded.last_seen_utc, '') > COALESCE(operator_checkins.last_seen_utc, '')

@@ -342,6 +342,8 @@ class StationOverviewTab(QWidget):
                 name,
                 str(info.get("state", "idle") or "idle"),
                 str(info.get("tooltip", "") or ""),
+                str(info.get("label", "") or ""),
+                str(info.get("evidence_state", "") or ""),
             )
             for name, info in sorted(service_states.items())
         )
@@ -417,11 +419,7 @@ class StationOverviewTab(QWidget):
             [
                 snap
                 for snap in snaps
-                if (
-                    str(snap.overall_state or "").strip().lower() in {"warn", "error"}
-                    or snap.warning_text
-                    or snap.shared_ptt_blocked
-                )
+                if self._profile_has_warning(snap)
             ]
         )
         swap_active = any(str(snap.swap_role or "").strip() for snap in snaps)
@@ -450,10 +448,16 @@ class StationOverviewTab(QWidget):
         self._sync_source_tab_badges(snaps)
 
     @staticmethod
+    def _profile_has_warning(snapshot: DeviceRuntimeSnapshot) -> bool:
+        return (str(snapshot.overall_state or "").strip().lower() in {"warn", "error"}
+                or bool(snapshot.warning_text) or bool(snapshot.shared_ptt_blocked)
+                or any(str(info.get("state") or "").strip().lower() in {"warn", "error"}
+                       for info in snapshot.service_states.values() if isinstance(info, Mapping)))
+
+    @staticmethod
     def _source_tab_label(snapshot: DeviceRuntimeSnapshot) -> str:
         name = str(snapshot.name or f"Device {snapshot.device_profile_id}").strip()
-        state = str(snapshot.overall_state or "idle").strip().lower()
-        marker = " !" if state in {"warn", "error"} or snapshot.warning_text or snapshot.shared_ptt_blocked else ""
+        marker = " !" if StationOverviewTab._profile_has_warning(snapshot) else ""
         role = " SDR" if snapshot.device_class == "observer" else ""
         return f"{name}{role}{marker}"
 
@@ -567,9 +571,18 @@ class StationOverviewTab(QWidget):
             family = family.replace("JS8CALL", "JS8").replace("VARAC", "VA")
             state_code = str(state or "idle").strip().lower()
             marker = "ok" if state_code == "ok" else ("!" if state_code in {"warn", "error"} else "-")
-            services.append(f"{family} {marker}")
+            info = snapshot.service_states.get("VarAC", {}) if label == "VarAC" else {}
+            varac_label = str(info.get("label") or "").strip() if info.get("evidence_state") else ""
+            services.append(f"{family} {varac_label or marker}")
         if services:
-            return " | ".join(services[:4])
+            # Keep the configured VarAC projection visible even when more than
+            # four services are present in the compact overview.
+            varac = next((entry for entry in services if entry.startswith("VA ")), None)
+            visible = services[:4]
+            if (varac and varac not in visible
+                    and snapshot.service_states.get("VarAC", {}).get("evidence_state")):
+                visible = visible[:3] + [varac]
+            return " | ".join(visible)
         if snapshot.overall_state:
             return str(snapshot.overall_state).title()
         return "No health data"
@@ -601,7 +614,10 @@ class StationOverviewTab(QWidget):
                     item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
                 item.setToolTip(str(value or ""))
                 if col_idx == self.CONTROL_CENTER_HEALTH_COLUMN:
-                    item.setToolTip(str(value or "") + "\nOpen Health Details for this radio or SDR.")
+                    varac = self._control_center_snapshots[row_idx].service_states.get("VarAC", {})
+                    detail = str(varac.get("tooltip") or "").strip() if varac.get("evidence_state") else ""
+                    extra = f"\nVarAC: {detail}" if detail else ""
+                    item.setToolTip(str(value or "") + extra + "\nOpen Health Details for this radio or SDR.")
                 table.setItem(row_idx, col_idx, item)
         table.resizeRowsToContents()
         table.request_column_fit()
@@ -631,7 +647,11 @@ class StationOverviewTab(QWidget):
             (
                 str(name or "").replace("_API", "") or "Service",
                 str(info.get("state", "idle") or "idle"),
-                str(info.get("tooltip", "") or "").strip(),
+                (" · ".join(part for part in (
+                    str(info.get("label") or "").strip(),
+                    str(info.get("tooltip") or "").strip(),
+                ) if part) if name == "VarAC" and info.get("evidence_state")
+                 else str(info.get("tooltip", "") or "").strip()),
             )
             for name, info in sorted((service_states or {}).items())
         ]

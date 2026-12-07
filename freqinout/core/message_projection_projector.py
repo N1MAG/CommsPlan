@@ -281,6 +281,8 @@ def _projection_bundle(
         metadata=_external_metadata(row, payload, summary),
     )
     artifacts = _artifact_records(message_id, source_id, external_key, payload, family)
+    from freqinout.core.message_intelligence_item_store import attach_message_intelligence
+    projection = attach_message_intelligence(projection, body_complete=False)
     return source, projection, ref, artifacts
 
 

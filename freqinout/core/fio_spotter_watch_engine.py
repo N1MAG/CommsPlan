@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from freqinout.core.message_status import message_status_label
+
 """Pure, bounded matching primitives for FIO Spotter watches.
 
 This module deliberately has no SQLite or Qt dependencies.  Callers load a
@@ -52,6 +54,8 @@ def _canonical_pattern(kind: str, pattern: object) -> str:
     value = " ".join(_text(pattern).split())
     if kind in {"callsign", "group"}:
         value = value.lstrip("@").upper()
+    elif kind == "status":
+        value = message_status_label(value)
     elif kind == "kind":
         value = " ".join(re.sub(r"[_/:-]+", " ", value).split())
     return value.casefold() if kind not in {"callsign", "group"} else value
@@ -110,6 +114,8 @@ def _condition_values(kind: str, candidate: Mapping[str, Any]) -> list[str]:
         values.extend(_flatten(candidate.get(field)))
     if kind in {"callsign", "group"}:
         values = [value.lstrip("@").upper() for value in values]
+    elif kind == "status":
+        values = [message_status_label(value) for value in values]
     return values
 
 

@@ -728,6 +728,7 @@ def save_expect_allow_policy(
     values: Mapping[str, Any],
     *,
     db_path: Optional[Path] = None,
+    expected_reference: Optional[Mapping[str, Any]] = None,
 ) -> ExpectAllowPolicySaveResult:
     path = Path(db_path) if db_path is not None else default_expect_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -738,6 +739,9 @@ def save_expect_allow_policy(
     conn = connect_sqlite(path, row_factory=sqlite3.Row)
     try:
         _ensure_js8_expect_tables(conn)
+        if expected_reference is not None:
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
         explicit_id = int(values.get("id", 0) or 0)
         row = conn.execute("SELECT id FROM js8_expect_allow_policies WHERE id=?", (explicit_id,)).fetchone() if explicit_id > 0 else None
         if row is None:
@@ -745,6 +749,8 @@ def save_expect_allow_policy(
                 "SELECT id FROM js8_expect_allow_policies WHERE name=? ORDER BY id ASC LIMIT 1",
                 (name,),
             ).fetchone()
+        from freqinout.core.settings_editor_references import verify_editor_write
+        verify_editor_write(conn, 'expect_policy', expected_reference, explicit_id, natural_match=row)
         payload = {
             "name": name,
             "allowed_callsigns_json": _json_list(values.get("allowed_callsigns")),
@@ -1120,11 +1126,17 @@ def update_expect_entry_controls(
     values: Mapping[str, Any],
     *,
     db_path: Optional[Path] = None,
+    expected_reference: Optional[Mapping[str, Any]] = None,
 ) -> ExpectEntryUpdateResult:
     path = Path(db_path) if db_path is not None else default_expect_db_path()
     conn = connect_sqlite(path, row_factory=sqlite3.Row)
     try:
         _ensure_js8_expect_tables(conn)
+        if expected_reference is not None:
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+        from freqinout.core.settings_editor_references import verify_editor_write
+        verify_editor_write(conn, 'expect_entry', expected_reference, int(entry_id))
         row = conn.execute(
             "SELECT * FROM js8_expect_entries WHERE id=?",
             (int(entry_id),),

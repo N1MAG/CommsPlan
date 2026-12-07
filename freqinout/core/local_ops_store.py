@@ -100,6 +100,91 @@ def _ensure_columns(conn: sqlite3.Connection, table: str, columns: Dict[str, str
         cur.execute(f"ALTER TABLE {table} ADD COLUMN {name} {col_type}")
 
 
+def ensure_local_report_schema(conn: sqlite3.Connection) -> None:
+    """Ensure local report storage on the caller-owned connection without committing."""
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS local_operator_reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_utc TEXT NOT NULL,
+            updated_utc TEXT,
+            source_kind TEXT,
+            source_channel TEXT,
+            net_session_id TEXT,
+            callsign TEXT,
+            operator_id TEXT,
+            from_name TEXT,
+            city TEXT,
+            county TEXT,
+            state TEXT,
+            grid TEXT,
+            lat REAL,
+            lon REAL,
+            location_source TEXT,
+            location_confidence TEXT,
+            status TEXT,
+            topics_json TEXT,
+            topic_evidence_json TEXT,
+            subject TEXT,
+            body TEXT,
+            confirmed_state TEXT,
+            followup_state TEXT,
+            exercise_flag INTEGER DEFAULT 0,
+            source_radio_id INTEGER,
+            source_app TEXT,
+            raw_reference TEXT,
+            created_by TEXT,
+            updated_by TEXT
+        )
+        """
+    )
+    _ensure_columns(
+        conn,
+        "local_operator_reports",
+        {
+            "created_utc": "TEXT",
+            "updated_utc": "TEXT",
+            "source_kind": "TEXT",
+            "source_channel": "TEXT",
+            "net_session_id": "TEXT",
+            "callsign": "TEXT",
+            "operator_id": "TEXT",
+            "from_name": "TEXT",
+            "city": "TEXT",
+            "county": "TEXT",
+            "state": "TEXT",
+            "grid": "TEXT",
+            "lat": "REAL",
+            "lon": "REAL",
+            "location_source": "TEXT",
+            "location_confidence": "TEXT",
+            "status": "TEXT",
+            "topics_json": "TEXT",
+            "topic_evidence_json": "TEXT",
+            "subject": "TEXT",
+            "body": "TEXT",
+            "confirmed_state": "TEXT",
+            "followup_state": "TEXT",
+            "exercise_flag": "INTEGER DEFAULT 0",
+            "source_radio_id": "INTEGER",
+            "source_app": "TEXT",
+            "raw_reference": "TEXT",
+            "created_by": "TEXT",
+            "updated_by": "TEXT",
+            "reported_condition": "TEXT",
+            "affected_state": "TEXT",
+            "affected_area": "TEXT",
+            "net_name": "TEXT",
+        },
+    )
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_created ON local_operator_reports(created_utc)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_callsign ON local_operator_reports(callsign)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_state ON local_operator_reports(state)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_grid ON local_operator_reports(grid)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_status ON local_operator_reports(status)")
+
+
 def ensure_tables() -> None:
     global _SCHEMA_READY, _SCHEMA_READY_DB
     db_path = _db_path()
@@ -193,82 +278,7 @@ def ensure_tables() -> None:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_local_ncs_checkins_ts ON local_ncs_checkins(checkin_utc)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_local_ncs_checkins_callsign ON local_ncs_checkins(callsign)")
 
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS local_operator_reports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_utc TEXT NOT NULL,
-                updated_utc TEXT,
-                source_kind TEXT,
-                source_channel TEXT,
-                net_session_id TEXT,
-                callsign TEXT,
-                operator_id TEXT,
-                from_name TEXT,
-                city TEXT,
-                county TEXT,
-                state TEXT,
-                grid TEXT,
-                lat REAL,
-                lon REAL,
-                location_source TEXT,
-                location_confidence TEXT,
-                status TEXT,
-                topics_json TEXT,
-                topic_evidence_json TEXT,
-                subject TEXT,
-                body TEXT,
-                confirmed_state TEXT,
-                followup_state TEXT,
-                exercise_flag INTEGER DEFAULT 0,
-                source_radio_id INTEGER,
-                source_app TEXT,
-                raw_reference TEXT,
-                created_by TEXT,
-                updated_by TEXT
-            )
-            """
-        )
-        _ensure_columns(
-            conn,
-            "local_operator_reports",
-            {
-                "created_utc": "TEXT",
-                "updated_utc": "TEXT",
-                "source_kind": "TEXT",
-                "source_channel": "TEXT",
-                "net_session_id": "TEXT",
-                "callsign": "TEXT",
-                "operator_id": "TEXT",
-                "from_name": "TEXT",
-                "city": "TEXT",
-                "county": "TEXT",
-                "state": "TEXT",
-                "grid": "TEXT",
-                "lat": "REAL",
-                "lon": "REAL",
-                "location_source": "TEXT",
-                "location_confidence": "TEXT",
-                "status": "TEXT",
-                "topics_json": "TEXT",
-                "topic_evidence_json": "TEXT",
-                "subject": "TEXT",
-                "body": "TEXT",
-                "confirmed_state": "TEXT",
-                "followup_state": "TEXT",
-                "exercise_flag": "INTEGER DEFAULT 0",
-                "source_radio_id": "INTEGER",
-                "source_app": "TEXT",
-                "raw_reference": "TEXT",
-                "created_by": "TEXT",
-                "updated_by": "TEXT",
-            },
-        )
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_created ON local_operator_reports(created_utc)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_callsign ON local_operator_reports(callsign)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_state ON local_operator_reports(state)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_grid ON local_operator_reports(grid)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_local_reports_status ON local_operator_reports(status)")
+        ensure_local_report_schema(conn)
         conn.commit()
         _SCHEMA_READY = True
         _SCHEMA_READY_DB = db_key
@@ -799,13 +809,24 @@ def record_local_report(
     raw_reference: str = "",
     created_by: str = "",
     created_utc: Optional[str] = None,
+    reported_condition: str = "",
+    affected_state: str = "",
+    affected_area: str = "",
+    net_name: str = "",
 ) -> Optional[int]:
+    if str(source_app or "").strip() == "Local NCS" and str(source_kind or "").strip().lower() == "intelligence_entry":
+        return None
+    from freqinout.core.regional_intelligence import STATE_TO_FEMA_REGION
+    if affected_state and str(affected_state).strip().upper() not in STATE_TO_FEMA_REGION:
+        return None
+    condition = str(reported_condition or "").strip().upper()
+    if condition not in {"", "RED", "YELLOW", "GREEN"}:
+        return None
     ensure_tables()
     stamp = (created_utc or _utc_now_iso()).strip()
     cs = _norm_callsign(callsign)
     topic_values = _norm_topics(topics)
-    topic_evidence = collect_topic_evidence(
-        (
+    topic_inputs = (
             ("manual_topics", " ".join(topic_values)),
             ("subject", subject),
             ("body", body),
@@ -814,7 +835,7 @@ def record_local_report(
             ("state", state),
             ("grid", grid),
         )
-    )
+    topic_evidence = collect_topic_evidence(topic_inputs[:3] if str(source_app or "").strip() == "Local NCS" else topic_inputs)
     if topic_values:
         merged = {topic: list(topic_evidence.get(topic, ())) for topic in topic_values}
         for topic in topic_values:
@@ -907,6 +928,8 @@ def record_local_report(
                 ),
             )
             report_id = int(cur.lastrowid or 0)
+            conn.execute("UPDATE local_operator_reports SET reported_condition=?, affected_state=?, affected_area=?, net_name=? WHERE id=?",
+                         (condition, str(affected_state or "").strip().upper(), str(affected_area or "").strip(), str(net_name or '').strip(), report_id))
         if cs:
             upsert_operator(
                 cs,
@@ -920,6 +943,9 @@ def record_local_report(
         _mirror_local_report_to_observation(
             {
                 "id": report_id,
+                "reported_condition": condition,
+                "affected_state": str(affected_state or "").strip().upper(),
+                "affected_area": str(affected_area or "").strip(),
                 "created_utc": stamp,
                 "updated_utc": stamp,
                 "source_kind": str(source_kind or "voice").strip().lower() or "voice",
@@ -1027,7 +1053,7 @@ def list_local_reports(
                 source_app,
                 raw_reference,
                 created_by,
-                updated_by
+                updated_by, reported_condition, affected_state, affected_area
             FROM local_operator_reports
             {where}
             ORDER BY created_utc DESC, id DESC
@@ -1036,6 +1062,31 @@ def list_local_reports(
             tuple(params),
         )
         return [_report_row_to_dict(row) for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def get_local_report(report_id: int, *, db_path=None) -> Optional[Dict[str, Any]]:
+    """Read one saved report by identity; called by background detail workers."""
+    from freqinout.core.sqlite_utils import connect_sqlite_readonly
+    conn = connect_sqlite_readonly(db_path or _db_path())
+    try:
+        conn.row_factory = sqlite3.Row
+        columns = [r[1] for r in conn.execute('PRAGMA table_info(local_operator_reports)')]
+        projection = []
+        for name in columns:
+            quoted = '"' + name.replace('"', '""') + '"'
+            projection.append(f'substr(CAST({quoted} AS BLOB),1,1048576) AS {quoted}' if name == 'body' else quoted)
+        projection.append('length(CAST(body AS BLOB))>1048576 AS _body_truncated')
+        row = conn.execute('SELECT ' + ','.join(projection) + ' FROM local_operator_reports WHERE id=?', (int(report_id),)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        if isinstance(result.get("body"), bytes):
+            result["body"] = result["body"].decode("utf-8", "ignore")
+        result["topics"] = _json_loads(result.get("topics_json"), [])
+        result["topic_evidence"] = _json_loads(result.get("topic_evidence_json"), {})
+        return result
     finally:
         conn.close()
 
@@ -1052,17 +1103,32 @@ def delete_local_reports(report_ids: List[int]) -> int:
     placeholders = ",".join("?" for _ in ids)
     conn = sqlite3.connect(_db_path())
     try:
-        ref_rows = conn.execute(
-            f"SELECT id, raw_reference FROM local_operator_reports WHERE id IN ({placeholders})",
-            tuple(ids),
-        ).fetchall()
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ref_rows = conn.execute(
+                f"SELECT id, raw_reference, source_app FROM local_operator_reports WHERE id IN ({placeholders}) "
+                "AND LOWER(TRIM(COALESCE(source_kind, ''))) != 'intelligence_entry'",
+                tuple(ids),
+            ).fetchall()
+            legacy_refs = []
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='observation_projection'").fetchone():
+                for report_id, raw_ref, app in ref_rows:
+                    if app != 'Local NCS' or not raw_ref:
+                        continue
+                    proven = conn.execute("""SELECT 1 FROM observation_projection WHERE source_family='local_report'
+                        AND source_app='Local NCS' AND source_ref=? AND CAST(CASE WHEN json_valid(provenance_json)
+                        THEN json_extract(provenance_json,'$.report_id') END AS TEXT)=?""", (raw_ref, str(report_id))).fetchone()
+                    if proven:
+                        legacy_refs.append(raw_ref)
             cur = conn.execute(
-                f"DELETE FROM local_operator_reports WHERE id IN ({placeholders})",
+                f"DELETE FROM local_operator_reports WHERE id IN ({placeholders}) "
+                "AND LOWER(TRIM(COALESCE(source_kind, ''))) != 'intelligence_entry'",
                 tuple(ids),
             )
         deleted = int(cur.rowcount or 0)
-        refs = [row[1] or f"local_operator_reports:{int(row[0] or 0)}" for row in ref_rows]
+        refs = [f"local_operator_reports:{int(row[0])}" if str(row[2] or '').strip() == 'Local NCS'
+                else row[1] or f"local_operator_reports:{int(row[0] or 0)}" for row in ref_rows]
+        refs.extend(legacy_refs)
         _delete_local_report_observations(refs)
         return deleted
     finally:
@@ -1246,4 +1312,7 @@ def _report_row_to_dict(row: Any) -> Dict[str, Any]:
         "raw_reference": row[27] or "",
         "created_by": row[28] or "",
         "updated_by": row[29] or "",
+        "reported_condition": (row[30] or "") if len(row)>30 else "",
+        "affected_state": (row[31] or "") if len(row)>31 else "",
+        "affected_area": (row[32] or "") if len(row)>32 else "",
     }

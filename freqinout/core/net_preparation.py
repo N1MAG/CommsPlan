@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any, Mapping
 
-from freqinout.core.net_source_identity import net_source_identity
+from freqinout.core.net_source_identity import fldigi_net_includes_js8, net_source_identity
 from freqinout.core.schedule_targeting import SUPPORTED_TARGET_SCOPES
 
 
@@ -71,7 +71,10 @@ class NetValues:
         keys = ("net_name", "group_name", "primary_js8call_group", "frequency", "band",
                 "mode", "vfo", "fldigi_mode", "fldigi_offset", "auto_tune",
                 "fldigi_tuning_json", "early_checkin")
-        return cls(encode_value({key: row[key] for key in keys if key in row}))
+        values = {key: row[key] for key in keys if key in row}
+        if fldigi_net_includes_js8(row):
+            values["tx_coordination_js8"] = True
+        return cls(encode_value(values))
 
     def values(self) -> dict[str, Any]:
         return json.loads(self.payload)
