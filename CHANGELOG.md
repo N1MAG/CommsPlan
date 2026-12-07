@@ -1,7 +1,7 @@
 # Changelog
 
 ## [2.1.1]
-- Fixed saved radios, operating models and schedule assignments failing to load with older SQLite versions on Linux. Existing settings and drafts are preserved; no database migration or SQLite update is required.
+- Fixed saved radios, operating models and schedule assignments failing to load with older SQLite libraries, including the library bundled with the Linux 2.1.0 package. Existing settings and drafts are preserved; no database migration or SQLite update is required.
 
 ## [2.1.0]
 - Kept Inbox Type, Status, From and To filters compact and wrapping, placed Hide Types beside Type, and moved Clear keywords beside the keyword set.
