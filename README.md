@@ -10,13 +10,13 @@
 
 CommsPlan helps radio operators build practical communications plans and put them into action. It brings planning and station operation together, helping operators make better use of radio communications to support themselves, their families, and their communities.
 
-I welcome contributors who share that purpose. Before starting a separate fork to add an idea, please consider bringing it to the CommsPlan project. Working together helps keep useful improvements, operating experience, and maintenance effort available to everyone.
+I welcome contributors who share that purpose. Forking CommsPlan to prepare a pull request is welcome. For substantial ideas, please open an issue first so we can discuss the approach and develop useful improvements together. Bringing those changes back into CommsPlan helps keep improvements, operating experience, and maintenance effort available to everyone.
 
 AI makes it easier for more people to turn ideas into software. Turning those ideas into dependable tools still requires thoughtful design, testing at real stations, clear documentation, and ongoing maintenance. CommsPlan welcomes AI-assisted contributions with that same commitment to quality and practical value.
 
 You don’t need to be a developer to contribute. Report a problem, suggest a better workflow, test a release, improve the documentation, or share what you’ve learned on the air. Every contribution can help make CommsPlan more useful to the amateur radio community.
 
-For feedback, [report a problem or suggest an improvement](https://github.com/N1MAG/CommsPlan/issues/new/choose).
+For feedback, [report a problem or suggest an improvement](https://github.com/N1MAG/CommsPlan/issues/new/choose). For code, documentation, and testing contributions, read [Contributing to CommsPlan](CONTRIBUTING.md).
 
 ## Working with CommsPlan
 
