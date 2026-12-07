@@ -3,7 +3,7 @@
 #error Inno Setup 6.7.1 or newer is required to update supported baseline uninstall code.
 #endif
 #define MyAppName "CommsPlan"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.1.1"
 #define MyAppExeName "CommsPlan.exe"
 
 [Setup]

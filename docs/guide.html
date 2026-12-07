@@ -32,13 +32,18 @@
 
   <h1 id="guide-home">CommsPlan User Guide</h1>
   <p><strong>Helping radio operators turn station capability into practical communications plans—for themselves, their families, and their communities.</strong></p>
-  <p><strong>Current version</strong>: 2.1.0. The supported Mac target is macOS 15 or later, on Intel or Apple Silicon; native package qualification is separate from this target.</p>
+  <p><strong>Current version</strong>: 2.1.1. The supported Mac target is macOS 15 or later, on Intel or Apple Silicon; native package qualification is separate from this target.</p>
   <p>This guide uses <strong>JS8</strong> for the software family and <strong>JS8 Subspace</strong> for that edition. Some CommsPlan controls still use <code>JS8Call</code>; quoted control labels and native filenames retain their exact spelling.</p>
   <h2 id="purpose-contributing">Purpose and contributing</h2>
   <p>CommsPlan helps radio operators build practical communications plans and put them into action. It brings planning and station operation together, helping operators make better use of radio communications to support themselves, their families, and their communities.</p>
   <p>I welcome contributors who share that purpose. Before starting a separate fork to add an idea, please consider bringing it to the CommsPlan project. Working together helps keep useful improvements, operating experience, and maintenance effort available to everyone.</p>
   <p>AI makes it easier for more people to turn ideas into software. Turning those ideas into dependable tools still requires thoughtful design, testing at real stations, clear documentation, and ongoing maintenance. CommsPlan welcomes AI-assisted contributions with that same commitment to quality and practical value.</p>
   <p>You don’t need to be a developer to contribute. Report a problem, suggest a better workflow, test a release, improve the documentation, or share what you’ve learned on the air. Every contribution can help make CommsPlan more useful to the amateur radio community.</p>
+
+  <h2 id="whats-new-211">What’s New in 2.1.1</h2>
+  <ul class="section-list">
+    <li>Fixed saved radios, operating models and schedule assignments failing to load on Linux systems with older SQLite versions. Existing settings and drafts are preserved; there is no need to recreate radios or update SQLite.</li>
+  </ul>
 
   <h2 id="whats-new-2012">What’s New in 2.1.0</h2>
   <ul class="section-list">

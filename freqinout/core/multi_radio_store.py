@@ -5270,6 +5270,7 @@ def _resolve_device_profile_links_conn(conn: sqlite3.Connection, profile: Mappin
                AND m.cluster_id = (
                    SELECT MIN(cluster_id) FROM varac_cluster_members
                     WHERE device_profile_id = :radio_id AND enabled = 1
+                   GROUP BY device_profile_id
                    HAVING COUNT(*) = 1
                )
          LEFT JOIN varac_clusters c ON c.id = m.cluster_id
