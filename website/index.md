@@ -25,8 +25,8 @@ hero:
 
 <div class="home-shell">
   <div class="home-callout">
-    <div><h2>CommsPlan 2.1.1</h2><p>The Linux hotfix restores saved radio and assignment loading with the bundled SQLite library. GitHub Releases provides packages, checksums, signing notices and release notes.</p></div>
-    <a href="./guide/whats-new">See what’s new in 2.1.1 and release history →</a>
+    <div><h2>CommsPlan 2.1.1</h2><p>Plan your operating week, coordinate your radio applications, and turn received traffic into useful reports. Version 2.1.1 also fixes saved radio and assignment loading on affected Linux installations.</p></div>
+    <a href="./guide/whats-new">Explore the current release →</a>
   </div>
   <p class="home-intro">Bring your frequency plans, operating schedules, radio tools, and message intelligence together in one place. Spend less time keeping track of the pieces and more time putting your plan to work.</p>
   <section aria-labelledby="put-your-plan-into-action" class="home-section">
@@ -51,39 +51,42 @@ hero:
       </a>
     </div>
     <figure class="product-frame">
-      <a href="./ops-center.png" aria-label="Open full-size ops center screenshot"><img src="/ops-center.png" alt="CommsPlan Ops Center demonstration with two radios, current operating windows, and upcoming schedule changes" width="1600" height="900" fetchpriority="high"></a>
-      <figcaption>Ops Center keeps your radios, current activity, and next operating windows in view.</figcaption>
+      <a href="./plan-builder.png" aria-label="Open full-size plan builder screenshot"><img src="/plan-builder.png" alt="CommsPlan 2.1 weekly plan showing seven days of HF coverage, net times, VHF check-ins, and Mesh reminders" width="1920" height="1000" loading="lazy"></a>
+      <figcaption>See the whole week: daily HF coverage, scheduled nets, and local VHF or Mesh reminders, with activity details beside the plan.</figcaption>
     </figure>
-    <p class="screenshot-note">Select a screenshot for a closer look. These screenshots use a demonstration station, scrambled identities, and fictional exercise messages. Radio readbacks and Mesh connection indicators are simulated; no live radio or Mesh connection was used.</p>
+    <p class="screenshot-note">Select a screenshot for a closer look. These screenshots show demonstration plans and fictional exercise traffic. JS8 signal readings are simulated. No live radio or Mesh connection was used.</p>
   </section>
   <section aria-labelledby="a-plan-you-can-use" class="home-section">
     <p class="section-kicker">Where and when</p>
     <h2 id="a-plan-you-can-use" class="home-heading">Make the plan part of your day.</h2>
     <p class="home-lead">Build a frequency plan from your daily schedule, nets, and standard operating procedures. Assign it to a radio and review how the pieces fit together. When plans change, you can see which operating windows are affected.</p>
-    <figure class="product-frame">
-      <a href="./plan-builder.png" aria-label="Open full-size plan builder screenshot"><img src="/plan-builder.png" alt="CommsPlan 2.1 weekly plan showing seven days of HF coverage, net times, VHF check-ins, and Mesh reminders" width="1920" height="1000" loading="lazy"></a>
-      <figcaption>See the whole week: daily HF coverage, scheduled nets, and local VHF or Mesh reminders, with activity details beside the plan.</figcaption>
-    </figure>
     <p class="section-link"><a href="./guide/operating-picture#plans-and-scheduling">Explore plans and scheduling →</a></p>
     <div class="home-assurance">
       <h3>You stay in control.</h3>
       <p>Assign a reviewed Frequency Plan to follow its schedule. Holds, busy checks, and manual controls help you manage changes while you operate.</p>
     </div>
   </section>
+  <section aria-labelledby="tx-coordinator" class="home-section">
+    <p class="section-kicker">TX Coordinator</p>
+    <h2 id="tx-coordinator" class="home-heading">Help your radio apps take turns.</h2>
+    <p class="home-lead">Coordinate FLDigi, JS8, and VarAC on the same radio. During protected activity, TX Coordinator can pause supported JS8 automatic replies and hold new VarAC transmissions, helping keep one application from interrupting another.</p>
+    <p>JS8 automatic-reply protection requires the supported <a href="https://github.com/avantol/Subspace-MAGTG/releases/tag/v4.1.0.524">JS8 Subspace build</a>. Each radio has its own setting; you choose when to enable coordination.</p>
+    <p class="section-link"><a href="./guide/operating-picture#tx-coordinator">Set up TX Coordinator →</a></p>
+  </section>
   <section aria-labelledby="js8-net-control" class="home-section">
     <p class="section-kicker">JS8 net control</p>
     <h2 id="js8-net-control" class="home-heading">Collect the information. Direct the net.</h2>
     <p class="home-lead">Scan decoded Spotter and CommStat summaries, filter stations by group, state or region, and follow up with the right station. Switch between Traffic and Compose while keeping your working context.</p>
     <figure class="product-frame">
-      <a href="./js8-ncs.png" aria-label="Open full-size JS8 NCS screenshot"><img src="/js8-ncs.png" alt="CommsPlan 2.0.9 JS8 NCS with simulated RX SNR, decoded exercise reports and station filters" width="1699" height="785" loading="lazy"></a>
-      <figcaption>Fictional demonstration traffic and simulated RX SNR in the current JS8 NCS interface. Queries, saved announcements and submission history support operator decisions.</figcaption>
+      <a href="./js8-ncs.png" aria-label="Open full-size JS8 NCS screenshot"><img src="/js8-ncs.png" alt="CommsPlan JS8 net control with fictional exercise stations, received reports, and net-control tools" width="1470" height="895" loading="lazy"></a>
+      <figcaption>Current JS8 net-control workspace reviewing fictional exercise traffic. Station summaries and report details help you choose follow-up actions; RX SNR values are simulated.</figcaption>
     </figure>
     <p class="section-link"><a href="./guide/operating-picture#js8-net-control">Explore JS8 net control →</a></p>
   </section>
   <section aria-labelledby="message-intelligence" class="home-section">
     <p class="section-kicker">Message Intelligence</p>
     <h2 id="message-intelligence" class="home-heading">See what the traffic is telling you.</h2>
-    <p class="home-lead">Bring supported traffic into one inbox. Scan summaries, topics, locations, and status to find what needs attention. In 2.1.0, build a report from retained traffic, review its sources, revise and save the draft locally, then use a separate Compose review. Original traffic and provenance remain available.</p>
+    <p class="home-lead">Bring supported traffic into one inbox. Scan summaries, topics, locations, and status to find what needs attention. Build a report from received traffic, review its sources, revise and save the draft locally, then open it in Compose for a final review. Original traffic and provenance remain available.</p>
     <figure class="product-frame">
       <a href="./message-inbox.png" aria-label="Open full-size message inbox screenshot"><img src="/message-inbox.png" alt="CommsPlan 2.1 Inbox with fictional multi-source exercise traffic, condition controls, keyword matching, and compact advanced filters" width="1470" height="850" loading="lazy"></a>
       <figcaption>Find the messages that matter, then review the original before deciding what to do next.</figcaption>
@@ -94,10 +97,6 @@ hero:
     <p class="section-kicker">Comms Unity</p>
     <h2 id="comms-unity" class="home-heading">Bring the pieces together.</h2>
     <p class="home-lead">Your plans, radios, applications, and traffic all have a part to play. CommsPlan connects them in one workspace, so you can move from the schedule to a message to the map without losing track of the task.</p>
-    <figure class="product-frame">
-      <a href="./operational-map.png" aria-label="Open full-size operational map screenshot"><img src="/operational-map.png" alt="CommsPlan offline map demonstration showing sample stations and regional information alongside map controls" width="1450" height="1000" loading="lazy"></a>
-      <figcaption>The offline map adds location and regional context to your operating picture. Check each item’s source and age as you review it.</figcaption>
-    </figure>
     <div class="capability-grid">
       <a class="capability-card" href="./guide/first-radio">
         <span class="capability-icon">YOUR STATION</span>

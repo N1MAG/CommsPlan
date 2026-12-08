@@ -91,6 +91,9 @@ for (const actual of actualHtmlPages) {
 for (const file of allFiles) {
   if (!/\.(?:html|js|css|json|txt|xml)$/i.test(file)) continue;
   const source = fs.readFileSync(file, "utf8");
+  if (path.relative(siteRoot, file) === "index.html" && /<pre\b/i.test(source)) {
+    failures.push("Homepage contains an unexpected code block; check raw HTML spacing.");
+  }
   if (legacyProductName.test(source)) {
     failures.push(`${path.relative(siteRoot, file)} contains a retired product name`);
   }

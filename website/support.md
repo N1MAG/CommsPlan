@@ -12,7 +12,7 @@ station database.
 
 - CommsPlan version and whether this is a new installation or an upgrade.
 - Operating system and architecture.
-- CommsPlan version and affected companion application versions. If an
+- Affected companion application names and versions. If an
   application runs on a remote computer or inside Wine, include that host or
   Wine version context when it may affect the problem.
 - Package installation or source installation.
@@ -31,11 +31,12 @@ files are not normally needed unless support specifically requests them.
 
 - Review the [repository README](https://github.com/N1MAG/CommsPlan#readme).
 - Check the [latest release notes](https://github.com/N1MAG/CommsPlan/releases/latest).
-- Report a reproducible software defect through [GitHub Issues](https://github.com/N1MAG/CommsPlan/issues).
+- Use [Report a problem](https://github.com/N1MAG/CommsPlan/issues/new?template=report-problem.yml) for an unexpected result or error.
+- Use [Suggest an improvement](https://github.com/N1MAG/CommsPlan/issues/new?template=suggest-improvement.yml) to share an idea or describe a workflow you would like to improve.
 - Use the [CommsPlan website](https://n1mag.github.io/CommsPlan/) for setup and operating guidance.
 
-When community Discussions are enabled, this page can direct setup and
-operating questions there while reserving Issues for confirmed defects.
+If you are unsure whether something is a defect, describe the steps and what
+you expected in a problem report. You do not need to diagnose the cause first.
 
 ## Purpose and contributing
 

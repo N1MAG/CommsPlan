@@ -1,6 +1,6 @@
 ---
 title: Operating Picture
-description: Understand CommsPlan's Message Intelligence, Spotter forms, Call Finder, plans, schedules, Messages, Map, and Local Mesh workflows.
+description: Explore CommsPlan 2.1.1 planning, TX Coordinator, Message Intelligence, Compose, FLAMP signing and relay, net control, Call Finder, Map, and Local Mesh.
 ---
 
 # The CommsPlan operating picture
@@ -16,16 +16,12 @@ keeps those three questions connected. Your radio and schedule stay in view
 while you review traffic, prepare a message, or explore the map. One radio is
 enough, and each additional radio can have its own tools and schedule.
 
-This guide includes the CommsPlan 2.1.0 report workflow. Older versions may have different controls.
+This guide describes CommsPlan 2.1.1. Download the current package from
+[GitHub Releases](https://github.com/N1MAG/CommsPlan/releases/latest), and open
+**Help** inside CommsPlan for the complete control reference.
 
-The JS8 NCS view below shows the 2.0.9 interface; other images illustrate the individual workspaces. Find available downloads on the
-[GitHub Releases page](https://github.com/N1MAG/CommsPlan/releases/latest).
-
-![CommsPlan Ops Center demonstration showing two radios and their operating windows](/ops-center.png)
-
-*Demonstration screenshots use scrambled identities and fictional exercise
-messages. Radio readbacks and Mesh connection indicators are simulated; no
-live radio or Mesh connection was used. Detail images show individual workspaces.*
+*Screenshots show demonstration plans and fictional exercise messages. JS8 signal
+readings are simulated; no live radio or Mesh connection was used.*
 
 ## Where, when, and what
 
@@ -74,17 +70,9 @@ VarAC coordination have separate readiness requirements.
    Review the reported status before relying on a hold. Open **Help** inside
    CommsPlan for the complete TX Coordination and VarAC setup reference.
 
-::: info Supported builds and qualification
-CommsPlan 2.1 admits exact Autoreply builds **4.1.0.521** and **4.1.0.524**, then
-verifies the connected endpoint and a correlated readback. An unavailable or
-unqualified Autoreply capability shows **Partial** and leaves that switch alone.
-Other connection and readiness problems show their own reason.
-
-The .524 hold qualification used an RF-disabled Mac source build; publisher
-Windows and Linux binaries still need native hold qualification. The separate,
-supplementary JS8 Subspace SWR transmitter-stop path remains qualified only for
-**4.1.0.521**.
-:::
+CommsPlan shows coordination readiness for the selected radio. If it reports
+**Partial** or another issue, read the reason and review that application’s
+connection and supported build before relying on its protection.
 
 ## Import frequencies and build a Local Comms Group
 
@@ -233,8 +221,8 @@ that link; a retained reading is not proof of current reachability.
 
 ![JS8 NCS station intelligence with fictional regional exercise traffic](/js8-ncs.png)
 
-*Current 2.0.9 UI with fictional station labels, exercise reports and simulated RX
-SNR values. No live radio, RF transmission or confirmed delivery is represented.*
+*Demonstration net-control workspace with fictional station labels, exercise
+reports, and simulated RX SNR values.*
 
 Choose Expect forms and group/station targets as the net develops. Compose
 switches back to Traffic without losing the draft. A separate saved-message
@@ -267,7 +255,7 @@ manage changes while you operate.
 
 ![CommsPlan 2.1 weekly schedule showing daily HF coverage, net overlays, local VHF check-ins, and Mesh reminders](/plan-builder.png)
 
-*Demonstration weekly plan in CommsPlan 2.1.0. Seven day columns bring HF coverage,
+*Demonstration weekly plan in CommsPlan 2.1. Seven day columns bring HF coverage,
 net overlays, and local station activities together. Select an activity to see
 where, when, what, and its source. Local VHF and Mesh activities are reminders;
 they do not automatically tune or transmit. All names and operating data are fabricated.*
@@ -275,6 +263,23 @@ they do not automatically tune or transmit. All names and operating data are fab
 Use **Plan View → Week canvas** for the weekly picture. The detailed table views
 and HF Daily source editor remain available when you need to review individual
 source rows.
+
+### Share schedules and find common operating times
+
+Use **HF Daily → Import/Export** to exchange daily schedules, or **HF Nets →
+Export Net Schedule** to share net times. In **HF Peer Scheds**, import another
+operator’s schedule or enter rows manually. Review overlaps with your station’s
+plan and use **Peer Sched Now** on the Map to see who is scheduled to be active.
+Schedules and SOP timing are stored in UTC, with Local/UTC display choices.
+
+### Today and SOP Builder
+
+**Today** brings upcoming work and station-local reminders together. Select an
+item to review its source. **SOP Builder** helps turn operating procedures into
+reusable HF and Local actions, with instructions, timing, and destinations.
+Review an imported procedure, save your revision, and explicitly register the
+reminders you want. Record work as it is prepared or performed for each
+destination; opening Compose prepares a message without marking the work done.
 
 ## Message Intelligence report review
 
@@ -292,12 +297,42 @@ Use **Messages** to review incoming traffic and **Compose** to prepare an
 outgoing message. Filter by source, age, group, or topic, or search for a word
 or callsign. Open a message to see its original content and useful context.
 
-Compose offers the actions supported by your selected radio application or
-connection. These include supported forms, JS8Call messages, CommStat radio
-messages, VarAC files, and Local Mesh messages after setup.
+Choose a Compose mode for **FLMsg / FLAmp**, **JS8Call**, **CommsPlan Spotter**,
+**CommStat RF**, or **Local Mesh**. Prepare a form, a text message, or a
+CommStat status report for the selected radio or connection. For FLMsg / FLAmp,
+choose the form family, template, priority, destination, and report title, then
+stage the files for the companion application.
+
+Use **Copy to VarAC → Outbox** for a direct file transfer, or **Add to BBS** to
+make a file available through the managed BBS library. The **BBS** workspace
+lets you organize files into locations, review access, and preview what a visitor
+will see in the selected radio’s live VarAC BBS folder.
 
 Opening Compose does not send anything. Review the radio, recipient, and
-message before choosing the final send action.
+message before choosing the final action.
+
+### Sign and verify FLAMP files
+
+Select **Sign FLAmp Copy** when staging a signed copy from Compose. With an
+FLMsg-only destination selected, this changes the destination to **Both**, so
+the signed FLAmp copy is included. Manage your signing identity and received-file
+verification under **Configuration → Main → Message Auth (Key/Hash)**.
+
+In the Inbox, the authentication symbol shows the available verification result.
+Open the message to review the details. A valid signature checks the file’s
+authentication; it does not establish that its contents are accurate.
+
+### Make a received FLAMP transfer available for relay
+
+Select a FLAMP item in the Inbox and choose **Add to Relay**. CommsPlan uses the
+original saved FLAMP relay data, preserving its queue ID and native blocks.
+For a decoded RX file, it looks for an unambiguous matching saved transfer in
+the same FLAMP instance. It leaves the received original intact.
+
+In FLAMP, use **File → Load Relay Files** to restore the transfer. If its native
+relay data has not been saved, use **File → Save Relay Files** while the original
+transfer remains in FLAMP’s Receive queue, then try Add to Relay again. Adding
+a file makes it available for relay; transmission is a separate FLAMP action.
 
 ## Map and Call Finder
 
@@ -312,15 +347,18 @@ and age.
 **Call Finder** searches locally loaded US amateur and GMRS license records,
 plus Canadian amateur records. Optional postal data can help estimate a
 location. These estimates do not show where an operator is right now.
-See [What’s new in 2.0.11](/guide/whats-new) for release updates and details.
+Open **Operators → Call Finder → Sources…** to load reference data from the
+internet or official local files. The five sources cover US Amateur and GMRS
+licenses, Canadian amateur callsigns, and US and Canadian postal grid points.
+You can update one source or choose **Update all**; imports run one at a time.
+A failed or cancelled replacement keeps the previous usable data available.
+
+Search and inspect a result, then choose **Add to Operators…** when you want
+to review and save an entry in your HF or Local Callsigns roster. Searching a
+reference dataset alone does not add an operator.
 
 Use the map to support your decisions. A marker or path does not guarantee
 that a station is reachable or that a message will be delivered.
-
-![CommsPlan offline operational map with stations, status, and regional context](/operational-map.png)
-
-*Demonstration map: station markers and regional context are illustrative;
-they do not disclose a live operator location or guarantee current reachability.*
 
 ## Local Mesh
 

@@ -11,7 +11,7 @@ description: Connect MeshCore or Meshtastic to CommsPlan and deliberately enable
   <span class="doc-badge">Receive and optional send</span>
 </div>
 
-Local Mesh connects station-level MeshCore or Meshtastic services to CommsPlan. Received text and position evidence can join the Inbox and Map without treating the mesh device as an HF radio profile. CommsPlan 2.0.8 also supports explicit, reviewed forwarding between an Inbox message and JS8Call or Mesh. Saved drafts never send automatically, and forwarding does not guarantee delivery.
+Local Mesh connects a **MeshCore** or **Meshtastic** device to your station. Bring received text into the Inbox and available node positions onto the Map. Prepare a new Local Mesh message in Compose, or forward an existing Inbox message to a reviewed Mesh or JS8Call destination. Mesh devices have their own settings alongside your HF radios.
 
 ## Add a saved device
 
@@ -41,11 +41,10 @@ If Bluetooth is powered off, the pairing is cancelled, or the device stops adver
 
 Open a received message in the Inbox reader and choose its forwarding action.
 Select the exact JS8Call or Mesh connection and recipient, review the addressed
-payload and byte count, then explicitly choose **Send now**. You can save an
-inert draft for later review. There is no automatic cross-transport bridge or
-background relay. A submitted message is not proof that its recipient received
-or read it. See [What’s new in CommsPlan 2.0.8](/guide/whats-new#commsplan-2-0-8)
-for the workflow, privacy rules, and qualification limits.
+payload and byte count, then choose **Send now**. **Save draft** keeps the message
+for later review without sending it. Forwarding is a manual action; it does not
+create an automatic bridge between transports. Review the displayed result
+after sending.
 
 ## Enable outbound messages
 
@@ -70,7 +69,7 @@ Receiving data does not automatically authorize transmission.
 |---|---|
 | **Inbox** | Store received mesh text in CommsPlan's message pipeline. |
 | **Map** | Allow available node positions to contribute map context. |
-| **Allow Send** | Authorize outbound use of this specific qualified saved connection. Off by default. |
+| **Allow Send** | Enable outbound use of this saved connection. Off by default. |
 | **Connect** | Start or resume the saved connection. |
 | **Check Configuration** | Validate visible settings without silently connecting, sending, or reconfiguring the device. |
 

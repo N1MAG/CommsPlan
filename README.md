@@ -30,16 +30,15 @@ CommsPlan works with FLRig, FLDigi, FLMsg, FLAmp, JS8, VarAC, VARA,
 MeshCore and Meshtastic. Each companion keeps its own controls.
 
 <p align="center">
-  <img src="docs/images/readme-2.0/ops-center.png" alt="CommsPlan Ops Center showing multi-radio activity, schedules, traffic, and operational awareness">
+  <img src="docs/images/readme-2.0/plan-builder.png" alt="CommsPlan weekly plan showing HF coverage, nets, local activities, and activity details">
 </p>
 
-*Screenshots show a demonstration station with scrambled identities and fictional
-exercise messages. Radio readbacks and green Mesh connection status are simulated
-for illustration; no live radio or Mesh connection was used. Detail images show
-the individual workspaces.*
+*Screenshots show demonstration plans and fictional exercise messages. No live
+radio or Mesh connection was used.*
 
-## CommsPlan 2.1.0 overview
+## CommsPlan 2.1.1 overview
 
+- **Saved radio loading:** restores radios and schedule assignments on affected Linux installations using the bundled SQLite library. Existing settings and drafts are preserved.
 - **Call Finder imports:** corrected Windows reference-cache publication for all five source datasets while retaining the previous cache on failure.
 - **Inbox FLAMP Relay:** make original saved FLAMP relay data available while preserving its queue ID and native AMP blocks. Decoded RX files require an unambiguous matching saved original; missing or conflicting data is explained without creating a replacement transfer. Originals remain intact, and adding a file does not transmit.
 
@@ -135,20 +134,10 @@ requirements; selecting JS8 in CommsPlan does not install Subspace.
 in **Configuration → Main → Preferences → TX Coordination**. Verify each radio's
 application endpoints and status before relying on a hold. The feature starts Off.
 
-<details>
-<summary>Supported builds and qualification limits</summary>
+CommsPlan checks the connected JS8 build and coordination readiness. A **Partial**
+status explains which protection is unavailable. Open **Help** inside CommsPlan
+and find **TX Coordination** for the complete reference.
 
-CommsPlan 2.1 admits exact Autoreply builds **4.1.0.521** and **4.1.0.524**, then
-verifies the connected endpoint and a correlated readback. An unavailable or
-unqualified Autoreply capability shows **Partial** and leaves that switch alone.
-Other connection and readiness problems show their own reason.
-
-The .524 hold qualification used an RF-disabled Mac source build; publisher
-Windows and Linux binaries still need native hold qualification. The separate,
-supplementary JS8 Subspace SWR transmitter-stop path remains qualified only for
-**4.1.0.521**. Open **Help** inside CommsPlan and find **TX Coordination** for the full reference.
-
-</details>
 
 ## Station setup: Main, Radios, and Local Mesh
 
@@ -176,8 +165,6 @@ layers into a named Frequency Plan. Assignments remain explicit, so operators
 can see which radio and plan own a scheduled window. Ops Center shows the live
 effective context, while the scheduler applies guarded changes with visible
 holds, busy deferral, and manual-control boundaries.
-
-![CommsPlan 2.1 weekly plan with HF coverage, net overlays, VHF check-ins, Mesh reminders, and activity details](docs/images/readme-2.0/plan-builder.png)
 
 The weekly view brings seven days of planned activity together. Select an activity
 to review where, when, what, and its source. Local VHF and Mesh activities are
@@ -227,8 +214,6 @@ evidence, message-derived context, and MeshCore/Meshtastic nodes or positions.
 Layers and inspectors keep the source and age of evidence visible; the map is
 decision support rather than a guarantee of current propagation or delivery.
 
-![Offline operational map with station and regional context](docs/images/readme-2.0/operational-map.png)
-
 ## Offline reference and station setup tools
 
 - **Call Finder:** search offline FCC amateur and GMRS records and Canadian
@@ -243,8 +228,9 @@ decision support rather than a guarantee of current propagation or delivery.
   through radio, application, operating behavior, schedule, and final review.
   Radio and software editors save their own scope, retain the last committed
   view if saving fails, and show Complete, Review, Not checked, Unsaved, or
-  Optional status with a reason. Review scheduling per radio before explicitly
-  enabling it; disable is available from that radio's schedule controls.
+  Optional status with a reason. Review and assign a Frequency Plan per radio;
+  valid assignments follow after validation. Use Pause/Resume and hold controls
+  when the radio needs to stay under manual control.
 - **Forms Library:** preview selected forms or a folder, then explicitly import
   valid new forms into the station library. Existing duplicates are reported
   and skipped; merely browsing a folder does not copy its files.
@@ -259,23 +245,11 @@ decision support rather than a guarantee of current propagation or delivery.
 
 ### Release qualification
 
-Local 2.1.0 qualification includes four-platform package startup and 19 bounded
-upgrade/recovery groups for the tested package hashes. Later Help-only package
-refreshes require separate exact-byte checks; earlier results do not certify
-changed packages. Installed Linux operator acceptance, native VarAC enforcement,
-live SWR RF-off, live FLAmp RF delivery and sustained Mint performance remain
-separate from automated package qualification.
-
-For published releases, native package availability and automated build,
-install/upgrade and startup results are reported on the release page. Those checks do not establish every
-physical-radio, operating-system or display configuration. Python 3.11 is the
-tested and recommended interpreter; the broader Python 3.10 through 3.13
-compatibility range has not been clean-host qualified in full.
-
-A macOS/PySide test covering Compose comment wrapping and preserving oversized
-saved text reproduced a segmentation fault. The cause of an earlier low-zoom
-map grid failure remains unconfirmed after it passed a follow-up run. See the
-[changelog](CHANGELOG.md) for release-specific qualification and limits.
+The [current release notes](https://github.com/N1MAG/CommsPlan/releases/latest)
+identify the published packages, changes, and signing notices. Build and upgrade
+checks apply to their exact package versions; they do not establish every
+physical-radio or display configuration. Python 3.11 is the tested and
+recommended source-install interpreter.
 
 ## Supported systems
 
@@ -383,16 +357,16 @@ the [detailed source installation reference](docs/Installation.md).
 ## Upgrade an existing station
 
 CommsPlan carries an existing single-radio station forward and updates an
-existing 2.0 installation through the verified installer. Follow the platform
+existing installation through the verified installer. Follow the platform
 procedures and operator checks in the migration guide.
 Before upgrading:
 
 1. Close CommsPlan and affected companion applications.
 2. Create and verify a restorable backup of the existing station profile.
 3. Update the application using the documented platform procedure.
-4. Review the proposed default-radio conversion before confirming it.
+4. Review any offered station setup or migration summary before accepting it.
 5. Verify software paths, endpoints, schedules, and Launch Control after the
-   first 2.0 start.
+   first start after the upgrade.
 
 The first frozen-package start also records guarded backup evidence before
 station schema or database writes. Keep the actual backup path from

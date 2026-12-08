@@ -76,10 +76,12 @@ git checkout v2.1.1
 bash install-commsplan.sh setup
 ```
 
-For an established source checkout, use `bash install-commsplan.sh update` to
-update the current checkout and refresh its environment and launcher. Use
-`bash install-commsplan.sh desktop` to refresh the launcher without updating
-code or dependencies. See `bash install-commsplan.sh --help` for options.
+For the release-tag installation above, fetch tags, check out the published
+release you want, then rerun `bash install-commsplan.sh setup` to verify its
+environment and launcher. `bash install-commsplan.sh update` is for an established
+branch with a configured upstream; it does not update a detached release-tag
+checkout. Use `bash install-commsplan.sh desktop` to refresh the launcher without
+updating code or dependencies. See `bash install-commsplan.sh --help` for options.
 
 ## Upgrade an established station
 

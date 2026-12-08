@@ -6,7 +6,7 @@ description: Choose the right CommsPlan setup path for a new station, an upgrade
 # Start here
 
 <div class="doc-badge-row">
-  <span class="doc-badge">CommsPlan 2.1.0</span>
+  <span class="doc-badge">CommsPlan 2.1.1</span>
   <span class="doc-badge">Windows · Linux · macOS</span>
   <span class="doc-badge">Choose the right path</span>
 </div>
@@ -29,7 +29,7 @@ The Station Control Bar keeps your radio and schedule in view while you work.
 Message Intelligence helps you find useful information in the traffic, with the
 original messages available when you need the details.
 
-This walkthrough follows CommsPlan 2.1.0. Use the installation guide and GitHub Releases to select the package for your platform. Review the [2.1.0 overview and release history](/guide/whats-new) for new report workflows and the earlier VarAC BBS and diagnostics updates. Existing reviewed manual Mesh ↔ JS8 forwarding remains available. Older versions can have different controls.
+This walkthrough follows CommsPlan 2.1.1. Use the [installation guide](/install/) to choose the package for your computer. Explore the [operating picture](/guide/operating-picture) for planning, TX Coordinator, Message Intelligence, message preparation, and Local Mesh. The [release notes](/guide/whats-new) explain the latest changes.
 
 ## Which path fits your station?
 
@@ -70,7 +70,7 @@ The recommended order is:
 2. Enter your operator details and the groups you work with.
 3. Choose a radio and review its software, connections, operating choices, and schedule.
 4. Review the saved setup summary. A valid assigned plan follows after validation; use Pause/Resume or source choices to control schedule participation.
-5. Open Ops Center, Messages, and Map to get to know your station’s workspace.
+5. Open **Plan Builder → Plan View → Week canvas** to review the week, then explore **Ops Center**, **Messages**, and **Map**.
 
 <div class="expectation">
   <strong>Expected result</strong>
@@ -80,8 +80,10 @@ The recommended order is:
 ## Bring it together
 
 Build a plan, assign it to your radio, and review your operating windows in
-Ops Center. Then use Messages and Map to understand incoming traffic and decide
-what to do next. Your familiar radio applications keep their own controls.
+Ops Center. Use **Today** for upcoming work and reminders. In **Messages**, review
+received traffic, build an intelligence report, or open **Compose** to prepare
+a message or form. **TX Coordinator** helps supported radio applications take
+turns on a shared radio. Your familiar applications keep their own controls.
 
 [See the connected operating workspace →](/guide/operating-picture)
 
