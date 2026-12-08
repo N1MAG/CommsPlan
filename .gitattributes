@@ -10,3 +10,6 @@ SPEC.md export-ignore
 
 # Preserve stock Windows FLAMP text-mode expansion in the native regression.
 tests/fixtures/flamp_windows_2_2_13_native_save.relay binary
+
+# Keep downloadable documents byte-exact across platform checkouts.
+*.pdf binary

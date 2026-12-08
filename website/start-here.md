@@ -19,6 +19,8 @@ New here? Start with the three questions below, then choose the setup path that
 fits your station. The [GitHub Releases page](https://github.com/N1MAG/CommsPlan/releases/latest)
 has the latest downloads and release notes.
 
+For the full feature overview, [download the CommsPlan capability guide (PDF)](/downloads/CommsPlan-2.1.1-Capability-Guide.pdf). This eight-page guide groups the current capabilities by topic.
+
 ## Where, when, and what
 
 - **Where to be:** Choose the frequency, mode, and radio for the group you want to reach.

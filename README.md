@@ -29,6 +29,10 @@ applications and operating settings for several radios.
 CommsPlan works with FLRig, FLDigi, FLMsg, FLAmp, JS8, VarAC, VARA,
 MeshCore and Meshtastic. Each companion keeps its own controls.
 
+**[Download the CommsPlan capability guide (PDF)](https://n1mag.github.io/CommsPlan/downloads/CommsPlan-2.1.1-Capability-Guide.pdf)**
+for an eight-page overview of station setup, planning, messages, net control,
+and station services.
+
 <p align="center">
   <img src="docs/images/readme-2.0/plan-builder.png" alt="CommsPlan weekly plan showing HF coverage, nets, local activities, and activity details">
 </p>

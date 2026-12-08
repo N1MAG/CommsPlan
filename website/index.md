@@ -29,6 +29,7 @@ hero:
     <a href="./guide/whats-new">Explore the current release →</a>
   </div>
   <p class="home-intro">Bring your frequency plans, operating schedules, radio tools, and message intelligence together in one place. Spend less time keeping track of the pieces and more time putting your plan to work.</p>
+  <p class="section-link"><a href="./downloads/CommsPlan-2.1.1-Capability-Guide.pdf" download>Download the capability guide (PDF) →</a> · Eight pages covering station setup, planning, messages, net control, and station services.</p>
   <section aria-labelledby="put-your-plan-into-action" class="home-section">
     <p class="section-kicker">From plan to action</p>
     <h2 id="put-your-plan-into-action" class="home-heading">Three questions. One connected workspace.</h2>
